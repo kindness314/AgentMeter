@@ -4,9 +4,26 @@
 
 ## Windows 独立只读监控
 
-在项目目录运行 `bun install` 和 `bun run build:monitor-worker`，再用 `bun run monitor` 打开独立窗口。更新采集代码后需重新构建。当前为开发版，启动脚本需要 Bun，采集程序可独立运行，无需安装 omp。
+解压 Windows x64 安装包后双击 `Install.cmd`，从桌面的“本地用量监控”启动。安装到当前用户的 `%LOCALAPPDATA%\Programs\OmpSeeMonitor`，不需要安装 omp、Bun 或 Node.js。升级前从托盘退出，再运行新包的安装脚本。初版未签名，使用前请核对压缩包随附的 SHA-256。
 
-独立入口只展示本机历史事件、已知 Token 总量和覆盖数。真实来源适配器尚未接入，首次启动会显示“无可用来源”。历史库保存在 `%APPDATA%\omp-see-monitor\history\history.db`。关闭窗口后进程留在托盘，单击图标恢复，右键选择“退出”停止采集。独立窗口不连接旧面板服务，也不提供配置和模型修改功能。
+独立版会扫描当前用户下的已知来源，按本地自然日统计。关闭窗口后进程留在托盘，单击图标恢复，右键选择“退出”停止采集。在“设置”中可添加会话目录、移除自定义目录、重扫索引、启用桌面浮窗和托盘速览。速览的占比以今日已知 Token 为分母，不代表剩余额度。
+
+在“统计”里组合筛选工具、模型、供应商、项目和来源，点分组进入会话，点时间查看原事件标识。用量覆盖仅计有用量记录的事件，未知显示为 `—`。“确认新开的主会话”需要明确的开始记录。历史状态依据最后一条可识别的状态事件，不能据此断定进程仍在线。报告支持复制和保存 Markdown、CSV、JSON，请选择新的文件名。
+
+| 工具 | 默认读取位置（相对用户目录） | 已知限制 |
+|---|---|---|
+| omp、Pi | `.omp/agent/sessions`、`.omp/profiles/*/agent/sessions`、`.pi/agent/sessions` | omp 按会话优先使用日志，缺失的会话从统计库补录。费用按估算标记 |
+| Codex | `.codex/sessions`、`.codex/archived_sessions` | 支持 JSONL 和已封存的 gzip，缓存读取不重复相加 |
+| Claude Code | `.claude/projects`、`.claude/transcripts` | 同一响应的分段保留首条已观测用量 |
+| OpenCode | `.local/share/opencode` | 识别 SQLite 和旧版消息 JSON |
+| Gemini CLI | `.gemini/tmp` 下的 `chats` | 使用源文件报告的总量 |
+| Cursor | `.cursor/projects` 下的 `agent-transcripts` | 仅提取文件名、项目和修改时间线索，无用量或费用 |
+| Antigravity | `.gemini/antigravity*/conversations` 和 CLI 的 `cache` | 支持部分 SQLite 步骤元数据及会话索引，不解密 `.pb` |
+| dsh | `.dsh/sessions` | 支持原始及 Zstandard JSONL、部分 SQLite 分段库，旧格式可能仅有会话信息 |
+
+上述格式按合成样本验证，真实版本兼容性仍待逐工具核对。含活跃 WAL 的数据库使用内存快照，镜像与 WAL 合计上限 256 MiB。对话日志仅在本机解析，历史库保留统计字段、标识、项目路径和采集位置。移除目录或清理源文件不会删除历史。数据库位于 `%APPDATA%\omp-see-monitor\history\history.db`。独立版不提供旧面板的模型、配置和会话控制接口。
+
+从源码开发时，在项目目录运行 `bun install`、`bun run build:monitor-worker` 和 `bun run monitor`。采集代码更新后需重新构建。用 PowerShell 执行 `scripts/monitor-release.ps1` 生成 `.tmp/release/` 中的安装包和校验文件。
 
 ## omp 插件快速开始
 
