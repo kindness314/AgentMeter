@@ -1,0 +1,236 @@
+import { Database } from "bun:sqlite";
+import { afterEach, expect, test } from "bun:test";
+import { closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { basename } from "node:path";
+import { exclude, matches, read } from "./databases";
+
+mkdirSync(".tmp", { recursive: true });
+const dirs: string[] = [];
+const time = 1_750_000_000_000;
+const conversation = "11111111-1111-4111-8111-111111111111.db";
+function fixture(tool: string, relative: string, sql?: string) {
+	const dir = mkdtempSync(".tmp/db #%-");
+	dirs.push(dir);
+	const file = `${dir}/${basename(relative)}`;
+	if (sql) {
+		const db = new Database(file);
+		try { db.exec(sql); } finally { db.close(); }
+	}
+	return {
+		file,
+		snapshot: () => readdirSync(dir).map(name => {
+			const path = `${dir}/${name}`, { size, mtimeMs } = statSync(path);
+			if (!name.endsWith("-shm")) return [name, readFileSync(path), mtimeMs];
+			// SQLite reserves bytes 120..127 for mandatory Windows file locks.
+			const bytes = Buffer.alloc(size), fd = openSync(path, "r");
+			try {
+				expect(readSync(fd, bytes, 0, 120, 0)).toBe(120);
+				expect(readSync(fd, bytes, 128, size - 128, 128)).toBe(size - 128);
+			} finally { closeSync(fd); }
+			return [name, bytes, mtimeMs];
+		}),
+		collect: () => read({ tool, file, relative, offset: 0, size: statSync(file).size, modified: time + 999 }),
+	};
+}
+afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true }); });
+
+test("only native stores and legacy message records qualify, never auth, config, arbitrary db, sidecars or encrypted conversations", () => {
+	for (const [tool, accepted, excluded] of [
+		["opencode", ["opencode.db", "opencode-next.db", "storage/message/ses_a/msg_b.json"], ["auth.json", "opencode-auth.db", "opencode.db-wal", "storage/message/ses_a/credentials.json", "storage/part/msg_a/prt_b.json"]],
+		["dsh", [".segments/sessions.sqlite", "sessions/.segments/sessions.sqlite"], ["auth/sessions.sqlite", ".segments/sessions.sqlite.cold/a.zst"]],
+		["antigravity", [conversation, `conversations/${conversation}`], ["settings.db", "auth.db", "conversation_summaries.db", "config/token.db", "conversations/auth.db", "old.pb"]],
+		["omp", ["stats.db", "profiles/work/stats.db"], ["agent.db", "config/stats.db", "profiles/../stats.db"]],
+	] as const) {
+		for (const path of accepted) expect(matches(tool, path)).toBe(true);
+		for (const path of excluded) expect(matches(tool, path)).toBe(false);
+	}
+});
+
+test("discovery avoids unrelated OpenCode repository snapshots and dsh cold payload trees", () => {
+	expect(exclude("opencode", "snapshot")).toBe(true);
+	expect(exclude("opencode", "storage/part")).toBe(true);
+	expect(exclude("opencode", "storage/message/ses_x")).toBe(false);
+	expect(exclude("dsh", ".segments/sessions.sqlite.cold")).toBe(true);
+	expect(exclude("dsh", ".segments")).toBe(false);
+	expect(exclude("dsh", "id/session")).toBe(false);
+});
+
+const openSchema = `CREATE TABLE message(id TEXT, session_id TEXT, data TEXT);`;
+const assistant = {
+	role: "assistant", modelID: "test-model", providerID: "test-provider", time: { created: time, completed: time + 321 },
+	tokens: { input: 4, output: 7, reasoning: 2, cache: { read: 8, write: 1 } }, cost: 0.12,
+	path: { root: "D:/demo" }, credentialID: "PRIVATE_SENTINEL", text: "PRIVATE_SENTINEL",
+};
+
+test("reads committed WAL frames while a writer is live, ignores cumulative sessions, and never touches sidecars or row payloads", async () => {
+	const source = fixture("opencode", "opencode.db");
+	const writer = new Database(source.file);
+	try {
+		writer.exec(`PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; ${openSchema}
+			CREATE TABLE session(id TEXT, parent_id TEXT, time_created INTEGER, directory TEXT, tokens_input INTEGER);
+			INSERT INTO session VALUES ('ses_a','ses_parent',${time - 100},'D:/demo',900);
+			INSERT INTO message VALUES ('msg_user','ses_a','{"role":"user","text":"PRIVATE_SENTINEL"}');`);
+		writer.run("INSERT INTO message VALUES ('msg_a','ses_a',?)", [JSON.stringify(assistant)]);
+		writer.exec("BEGIN IMMEDIATE; DELETE FROM message;");
+		const before = source.snapshot();
+		const { events, next } = await source.collect();
+		expect(source.snapshot()).toEqual(before);
+		expect(next).toBe(statSync(source.file).size);
+		expect(events).toHaveLength(2);
+		expect(events.find(e => e.kind === "session")).toMatchObject({ session: "ses_a", time: time - 100, parent: "ses_parent" });
+		expect(events.find(e => e.kind === "usage")).toMatchObject({ session: "ses_a", id: "msg_a", time, parent: "ses_parent", origin: "child", model: "test-model", provider: "test-provider", project: "D:/demo", input: 4, output: 9, cacheRead: 8, cacheWrite: 1, total: 22, durationMs: 321, amount: 0.12, amountType: "estimated", currency: "USD" });
+		expect(JSON.stringify(events)).not.toContain("PRIVATE_SENTINEL");
+		writer.exec("ROLLBACK");
+	} finally { writer.close(); }
+	const closed = source.snapshot();
+	expect((await source.collect()).events.find(e => e.kind === "usage")?.total).toBe(22);
+	expect(source.snapshot()).toEqual(closed);
+});
+
+test("a WAL without an SHM remains intact, including an incomplete trailing frame", async () => {
+	const source = fixture("opencode", "opencode.db"), copy = fixture("opencode", "opencode.db");
+	const writer = new Database(source.file);
+	try {
+		writer.exec(`PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; ${openSchema}`);
+		writer.run("INSERT INTO message VALUES ('msg_a','ses_a',?)", [JSON.stringify(assistant)]);
+		writeFileSync(copy.file, readFileSync(source.file));
+		writeFileSync(`${copy.file}-wal`, Buffer.concat([readFileSync(`${source.file}-wal`), Buffer.alloc(23, 1)]));
+	} finally { writer.close(); }
+	const before = copy.snapshot();
+	expect((await copy.collect()).events[0]?.total).toBe(22);
+	expect(copy.snapshot()).toEqual(before);
+});
+
+test("OpenCode v2 migrated assistants and legacy JSON keep one identity, error metadata excludes private details", async () => {
+	const source = fixture("opencode", "opencode-next.db", `${openSchema}
+		CREATE TABLE session_message(id TEXT, session_id TEXT, type TEXT, data TEXT);
+		INSERT INTO message VALUES ('msg_a','ses_a','${JSON.stringify(assistant)}');
+		INSERT INTO session_message VALUES ('msg_a','ses_a','assistant','{"model":{"id":"test-model","providerID":"test-provider"},"tokens":{"input":4,"output":7,"reasoning":2,"cache":{"read":8,"write":1}},"time":{"created":${time},"completed":${time+321}},"cost":0.12}');
+		INSERT INTO session_message VALUES ('msg_e','ses_a','assistant','{"time":{"created":${time+500}},"error":{"status":429,"message":"PRIVATE_SENTINEL"}}');
+		INSERT INTO session_message VALUES ('msg_i','ses_a','idle','{"time":{"created":${time+512}},"outcome":"failed"}');`);
+	const { events } = await source.collect();
+	expect(events.filter(e => e.kind === "usage")).toHaveLength(1);
+	expect(events.find(e => e.kind === "error")).toMatchObject({ errorClass: "限流", time: time + 500 });
+	expect(events.find(e => e.kind === "failed")?.time).toBe(time + 512);
+	const legacy = fixture("opencode", "storage/message/ses_a/msg_a.json");
+	writeFileSync(legacy.file, JSON.stringify({ ...assistant, sessionID: "ses_a", id: "msg_a" }));
+	const old = await legacy.collect();
+	expect(old.events[0]).toMatchObject({ id: "msg_a", session: "ses_a", total: 22 });
+	expect(events.find(e => e.kind === "usage")).toMatchObject({ id: "msg_a", session: "ses_a", total: 22, model: "test-model", provider: "test-provider" });
+	expect(JSON.stringify([events, old.events])).not.toContain("PRIVATE_SENTINEL");
+});
+
+test("dsh reads physical derived calls including archived metadata and excludes inherited fork prefixes and tool bodies", async () => {
+	const source = fixture("dsh", ".segments/sessions.sqlite", `
+		CREATE TABLE sessions(session_id TEXT, head_segment_id INTEGER, parent_session TEXT, created_at INTEGER, cwd TEXT, inherited_count INTEGER);
+		INSERT INTO sessions VALUES ('a',1,NULL,${time},'/demo',0),('b',2,'a',${time+10},'/demo',4);
+		CREATE TABLE llm_calls(segment_id INTEGER, seq INTEGER, time INTEGER, turn INTEGER, step INTEGER, provider TEXT, model TEXT, input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER, cache_write_tokens INTEGER, reasoning_tokens INTEGER);
+		INSERT INTO llm_calls VALUES (1,2,${time+2},1,1,'company','model',2,3,5,0,2),(2,2,${time+2},1,1,'company','model',2,3,5,0,2),(2,4,${time+12},2,1,'p','m',6,7,NULL,NULL,4);
+		CREATE TABLE tool_results(segment_id INTEGER, seq INTEGER, time INTEGER, is_error INTEGER, call_seq INTEGER, error_code TEXT);
+		INSERT INTO tool_results VALUES (2,6,${time+14},1,5,'PRIVATE_SENTINEL');
+		CREATE TABLE events(segment_id INTEGER, seq INTEGER, time INTEGER, type TEXT, codec INTEGER, data BLOB);
+		INSERT INTO events VALUES (1,2,${time+2},'assistant/message',254,X''),(2,4,${time+12},'assistant/message',1,X'001122');`);
+	const { events } = await source.collect();
+	expect(events.filter(e => e.kind === "usage").map(e => e.total).sort((a,b) => a! - b!)).toEqual([10,13]);
+	expect(events.find(e => e.kind === "usage" && e.session === "b")).toMatchObject({ parent: "a", origin: "child", input: 6, output: 7, cacheRead: null, model: "m", provider: "p" });
+	expect(events.find(e => e.kind === "tool_error")).toMatchObject({ session: "b", time: time + 14 });
+	expect(JSON.stringify(events)).not.toContain("PRIVATE_SENTINEL");
+});
+
+test("dsh reconciles compressed attempts with settled calls, keeps errors and turn status, and distinguishes a rewind", async () => {
+	const source = fixture("dsh", "sessions.sqlite", `
+		CREATE TABLE sessions(session_id TEXT, head_segment_id INTEGER, parent_session TEXT, created_at INTEGER, cwd TEXT, inherited_count INTEGER, origin TEXT);
+		INSERT INTO sessions VALUES ('b',2,'a',${time},'D:/work/demo',0,'rewind');
+		CREATE TABLE llm_calls(segment_id INTEGER, seq INTEGER, time INTEGER, turn INTEGER, step INTEGER, provider TEXT, model TEXT, input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER, cache_write_tokens INTEGER);
+		INSERT INTO llm_calls VALUES (2,4,${time+4},1,1,'p','m',20,1,5,NULL);
+		CREATE TABLE events(segment_id INTEGER, seq INTEGER, time INTEGER, type TEXT, codec INTEGER, data ANY);
+		INSERT INTO events VALUES (2,2,${time+2},'llm/retry-started',0,'{"turn":1,"step":1}'),
+			(2,3,${time+3},'assistant/attempt',0,'{"turn":1,"step":1,"stream":[{"type":"chunk","chunk":{"type":"usage","usage":{"inputTokens":20,"outputTokens":1}}}]}'),
+			(2,4,${time+4},'assistant/message',0,'{"turn":1,"step":1,"usage":{"inputTokens":20,"outputTokens":1,"cacheReadTokens":5}}'),
+			(2,5,${time+5},'turn/end',0,'{"turn":1,"reason":{"kind":"completed"}}');`);
+	const attempt = { turn: 1, step: 1, stream: [
+		{ type: "chunk", chunk: { type: "usage", usage: { inputTokens: 4, outputTokens: 1 } } },
+		{ type: "chunk", chunk: { type: "finish", reason: { kind: "error", failure: { status: 429, message: "PRIVATE_SENTINEL" } } } },
+	] };
+	const writer = new Database(source.file);
+	try { writer.run(`INSERT INTO events VALUES (2,1,${time+1},'assistant/attempt',1,?)`, [Bun.zstdCompressSync(JSON.stringify(attempt))]); }
+	finally { writer.close(); }
+	const { events } = await source.collect();
+	expect(events.find(e => e.kind === "session")).toMatchObject({ parent: "a", origin: "main", project: "demo" });
+	expect(events.filter(e => e.kind === "usage").map(e => [e.id, e.attempt, e.total])).toEqual([["usage:1",1,5],["usage:4",2,26]]);
+	expect(events.find(e => e.kind === "error")).toMatchObject({ id: "error:1", request: "1:1", attempt: 1, errorClass: "限流" });
+	expect(events.find(e => e.kind === "completed")?.time).toBe(time + 5);
+	expect(JSON.stringify(events)).not.toContain("PRIVATE_SENTINEL");
+});
+
+test("OpenCode skips incomplete and duplicated tool states, reports settled tool errors with no arguments", async () => {
+	const source = fixture("opencode", "opencode.db", `${openSchema}
+		CREATE TABLE part(id TEXT, session_id TEXT, message_id TEXT, data TEXT);
+		INSERT INTO part VALUES ('prt_1','ses_a','msg_1','{"type":"tool","callID":"call_x","state":{"status":"error","input":"PRIVATE_SENTINEL","time":{"end":${time}}}}');
+		CREATE TABLE session_part(call_id TEXT, session_id TEXT, message_id TEXT, type TEXT, data TEXT);
+		INSERT INTO session_part VALUES ('call_x','ses_a','msg_1','tool','{"state":{"status":"error"},"time":{"completed":${time}}}'),
+			('call_y','ses_a','msg_2','tool','{"state":{"status":"running"}}');`);
+	const { events } = await source.collect();
+	expect(events).toHaveLength(1);
+	expect(events[0]).toMatchObject({ request: "msg_1", time, kind: "tool_error", errorClass: "工具" });
+	expect(JSON.stringify(events)).not.toContain("PRIVATE_SENTINEL");
+});
+
+test("omp stats fallback collapses Windows path aliases, preserves measured totals and excludes unpriced cost and error text", async () => {
+	const id = conversation.slice(0, -3);
+	const source = fixture("omp", "stats.db", `
+		CREATE TABLE messages(session_file TEXT, entry_id TEXT, timestamp INTEGER, input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER, cache_write_tokens INTEGER, total_tokens INTEGER, provider TEXT, model TEXT, cost_total REAL, cost_unpriced INTEGER, agent_type TEXT, error_message TEXT, duration INTEGER, api TEXT);
+		INSERT INTO messages VALUES ('C:\\Sessions\\test_${id}.jsonl','a',${time},5,2,1,1,9,'p','m',0,1,'sub','PRIVATE_SENTINEL',33,'protocol');
+		INSERT INTO messages SELECT 'c:/sessions/test_${id}.jsonl',entry_id,timestamp,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,total_tokens,provider,model,cost_total,cost_unpriced,agent_type,error_message,duration,api FROM messages;
+		CREATE TABLE tool_calls(session_file TEXT, tool_call_id TEXT, timestamp INTEGER, is_error INTEGER);
+		INSERT INTO tool_calls VALUES ('c:/sessions/test_${id}.jsonl','x',${time+1},1);`);
+	const { events } = await source.collect();
+	expect(events).toHaveLength(2);
+	expect(events.find(e => e.id === "a")).toMatchObject({ session: id, kind: "error", protocol: "protocol", origin: "child", amount: null, total: 9, durationMs: 33 });
+	expect(events.find(e => e.kind === "tool_error")?.session).toBe(id);
+	expect(JSON.stringify(events)).not.toContain("PRIVATE_SENTINEL");
+});
+
+// Synthetic Google protobuf wire fields. 1,750,000,000 seconds, 12 input, 7 output (3 reasoning), 1 write and 5 read.
+const stamp = [8, 128, 195, 187, 194, 6];
+const counters = [16, 12, 24, 7, 32, 1, 40, 5, 72, 3, 90, 2, 65, 66];
+const step = Buffer.from([10, stamp.length, ...stamp, 74, counters.length, ...counters]);
+const agSchema = "CREATE TABLE steps(idx INTEGER, step_type INTEGER, status INTEGER, metadata BLOB, step_payload TEXT);";
+
+test("Antigravity step usage accepts completed model steps only, with native timestamps and no thinking double count", async () => {
+	const source = fixture("antigravity", conversation, agSchema);
+	const writer = new Database(source.file);
+	try {
+		for (const [idx, type, state] of [[0,15,3],[1,15,2],[2,14,3]]) writer.run("INSERT INTO steps VALUES (?,?,?,?,'PRIVATE_SENTINEL')", [idx,type,state,step]);
+	} finally { writer.close(); }
+	const { events } = await source.collect();
+	expect(events).toHaveLength(1);
+	expect(events[0]).toMatchObject({ kind: "usage", input: 12, output: 7, cacheWrite: 1, cacheRead: 5, total: 25, time });
+	expect(JSON.stringify(events)).not.toContain("PRIVATE_SENTINEL");
+});
+
+test("Antigravity generation metadata joins step time by response ID without replaying steps, estimates or duplicated responses", async () => {
+	const source = fixture("antigravity", conversation, `${agSchema} CREATE TABLE gen_metadata(idx INTEGER, data BLOB);`);
+	const chat = [34,counters.length,...counters,154,1,3,97,98,99];
+	const writer = new Database(source.file);
+	try {
+		writer.run("INSERT INTO steps VALUES (3,15,3,?,NULL)", [step]);
+		for (const idx of [4,5]) writer.run("INSERT INTO gen_metadata VALUES (?,?)", [idx,Buffer.from([10,chat.length,...chat])]);
+		writer.run("INSERT INTO gen_metadata VALUES (6,?)", [Buffer.from([10,6,74,4,82,2,8,99])]);
+	} finally { writer.close(); }
+	const { events } = await source.collect();
+	expect(events).toHaveLength(1);
+	expect(events[0]).toMatchObject({ total: 25, time, model: "abc" });
+});
+
+test("unrecognized schema, malformed data and concurrent rollback journals fail without leaking file names or creating files", async () => {
+	const foreign = fixture("omp", "stats.db", "CREATE TABLE unrelated(key TEXT);");
+	await expect(foreign.collect()).rejects.toThrow(/^unsupported$/);
+	const corrupt = fixture("antigravity", conversation, `${agSchema} INSERT INTO steps VALUES (1,15,3,X'4A0518',NULL);`);
+	await expect(corrupt.collect()).rejects.toThrow(/^malformed$/);
+	const rollback = fixture("opencode", "opencode.db", openSchema);
+	writeFileSync(`${rollback.file}-journal`, Buffer.alloc(1024,1));
+	const before = rollback.snapshot();
+	await expect(rollback.collect()).rejects.toThrow(/^locked$/);
+	expect(rollback.snapshot()).toEqual(before);
+});

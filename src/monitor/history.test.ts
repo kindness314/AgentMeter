@@ -52,7 +52,20 @@ test("conflict rolls back the batch, aliases deduplicate and instances remain in
 	db.close();
 });
 
-for (const version of [0, 2]) test(`preserves existing data on migration failure v${version}`, () => {
+test("a migrated source fills missing dimensions without downgrading or double-counting", () => {
+	const db = openHistory(file());
+	const key = { ...stream, tool: "opencode" };
+	const enriched = { ...first, model: "M", provider: "P" };
+	db.record(key, { from: 0, to: 1, events: [first] }, "a", "");
+	db.record({ ...key, stream: "sql" }, { from: 0, to: 2, events: [enriched, child] }, "b", "");
+	db.record({ ...key, generation: 2 }, { from: 0, to: 1, events: [first] }, "c", "");
+	expect(db.event(key, "root", "e1")).toMatchObject({ model: "M", provider: "P", total: 12 });
+	expect(db.summary()).toEqual({ count: 2, known: 1, total: 12 });
+	expect(() => db.record({ ...key, stream: "bad" }, { from: 0, to: 1, events: [{ ...first, total: 15 }] }, "d", "")).toThrow("conflict");
+	db.close();
+});
+
+for (const version of [0, 3]) test(`preserves existing data on migration failure v${version}`, () => {
 	const path = file();
 	let raw = new Database(path);
 	raw.exec(`CREATE TABLE positions (n INTEGER); INSERT INTO positions VALUES (42); PRAGMA user_version=${version}`);

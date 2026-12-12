@@ -1,33 +1,54 @@
 import { isAbsolute } from "node:path";
+import { discover, type Catalog } from "./discovery";
 import { startMonitor } from "./service";
 
-function command(line: string) {
-	try {
-		const input = JSON.parse(line);
-		if (input && typeof input === "object" && Object.keys(input).length === 1) return input.type;
-	} catch (error) {
-		if (!(error instanceof SyntaxError)) throw error;
-	}
+function parse(line: string) {
+	let input;
+	try { input = JSON.parse(line); } catch { return; }
+	if (!input || typeof input !== "object" || Array.isArray(input)) return;
+	const count = Object.keys(input).length;
+	if (count === 1 && ["snapshot", "shutdown", "events", "rebuild"].includes(input.type)) return input;
+	if (count !== 3 || typeof input.tool !== "string") return;
+	if (input.type === "add" && typeof input.root === "string" && !input.root.includes("\0")) return input;
+	if (input.type === "remove" && typeof input.instance === "string") return input;
 }
 
-export async function serve(path: string, sources: Parameters<typeof startMonitor>[1]) {
+export async function serve(path: string, catalog: Catalog) {
 	if (!path || !isAbsolute(path)) throw new Error("Invalid storage path");
-	const monitor = startMonitor(path, sources);
+	const monitor = startMonitor(path, catalog);
 	try {
-		await monitor.refresh();
+		const initial = monitor.refresh();
 		console.log('{"type":"ready"}');
 		let line = "";
+		process.stdin.setEncoding("utf8");
 		for await (const chunk of process.stdin) {
-			for (const byte of chunk) {
-				if (byte !== 10) {
-					if (line.length <= 1024) line += String.fromCharCode(byte);
+			for (const char of chunk) {
+				if (char !== "\n") {
+					if (line.length <= 4096) line += char;
 					continue;
 				}
-				const type = line.length <= 1024 && command(line);
+				const request = line.length <= 4096 && parse(line);
 				line = "";
-				if (type === "shutdown") return;
-				if (type === "snapshot") console.log(JSON.stringify({ type: "summary", ...monitor.snapshot() }));
-				else console.log('{"type":"invalid"}');
+				if (!request) { console.log('{"type":"invalid"}'); continue; }
+				if (request.type === "shutdown") return;
+				await initial;
+				if (request.type === "snapshot") {
+					console.log(JSON.stringify({ type: "summary", ...monitor.snapshot() }));
+				} else if (request.type === "events") {
+					const rows = monitor.events();
+					for (let i = 0; i < rows.length; i += 512) {
+						console.log(JSON.stringify({ type: "page", rows: rows.slice(i, i + 512) }));
+					}
+					console.log('{"type":"end"}');
+				} else {
+					let ok = false;
+					try {
+						if (request.type === "add") ok = await monitor.add(request.tool, request.root);
+						else if (request.type === "remove") ok = await monitor.remove(request.tool, request.instance);
+						else ok = await monitor.rebuild();
+					} catch { /* A selected directory can disappear before the scan. Never return a raw path error. */ }
+					console.log(JSON.stringify({ type: "result", ok }));
+				}
 			}
 		}
 	} finally {
@@ -38,7 +59,9 @@ export async function serve(path: string, sources: Parameters<typeof startMonito
 
 if (import.meta.main) {
 	try {
-		await serve(process.argv[2], []);
+		const home = process.env.USERPROFILE || process.env.HOME;
+		if (!home || !isAbsolute(home)) throw new Error("Home unavailable");
+		await serve(process.argv[2], discover(home));
 	} catch {
 		console.error("Monitor unavailable");
 		process.exitCode = 1;

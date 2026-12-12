@@ -1,0 +1,147 @@
+import { createHash } from "node:crypto";
+import { open, readdir, realpath, stat } from "node:fs/promises";
+import { basename, isAbsolute, join, relative, sep } from "node:path";
+import type { Catalog, Reader } from "./discovery";
+import type { History, Registration } from "./history";
+
+type Candidate = { reader: Reader; file: string; relative: string };
+export interface Report extends Registration {
+	custom: boolean;
+	status: "active" | "failed" | "missing" | "empty" | "scanning";
+	error: string | null;
+	lastSuccess: number | null;
+	capabilities: string[];
+}
+
+export function contains(root: string, path: string) {
+	const part = relative(root, path);
+	return !isAbsolute(part) && part !== ".." && !part.startsWith(".." + sep);
+}
+
+const forbidden = /^(?:\.git|node_modules|credentials?|\.credentials|auth|tokens?|secrets?|cookies?|accounts?|\.env|config|settings|models|keys?|passwords?)(?:[._-]|$)/i;
+const knownErrors: Record<string, string> = {
+	malformed: "记录格式不完整或已损坏", unsupported: "暂不支持此数据格式", locked: "数据库正忙",
+	"Event conflict": "同一事件标识存在不同内容", overlap: "来源与历史库目录重叠",
+};
+
+async function list(root: string, readers: Reader[], tool: string, files: Candidate[], stopped: () => boolean) {
+	const info = await stat(root);
+	function push(file: string, relative: string) {
+		const reader = readers.find(r => r.matches(tool, relative));
+		if (reader) files.push({ file, relative, reader });
+	}
+	if (info.isFile()) {
+		if (!forbidden.test(basename(root))) push(root, basename(root));
+		return;
+	}
+	const pending = [""];
+	while (pending.length && !stopped()) {
+		const dir = pending.pop()!;
+		for (const entry of await readdir(join(root, dir), { withFileTypes: true })) {
+			if (entry.isSymbolicLink() || forbidden.test(entry.name)) continue;
+			const rel = dir ? `${dir}/${entry.name}` : entry.name;
+			if (entry.isDirectory()) {
+				if (tool === "omp" && rel === "profiles") continue;
+				if (!readers.some(r => r.exclude?.(tool, rel))) pending.push(rel);
+			} else if (entry.isFile()) push(join(root, rel), rel);
+		}
+	}
+}
+
+// Detect truncation followed by regrowth even when the new file is longer than the saved cursor.
+async function anchor(file: string, end: number) {
+	const handle = await open(file, "r");
+	try {
+		const length = Math.min(end, 4096);
+		const buffer = Buffer.allocUnsafe(length);
+		const { bytesRead } = await handle.read(buffer, 0, length, end - length);
+		if (bytesRead !== length) throw new Error("malformed");
+		return createHash("sha256").update(buffer).digest("hex");
+	} finally { await handle.close(); }
+}
+
+async function ingest(history: History, source: Report, item: Candidate, force: boolean) {
+	const { reader, file, relative } = item;
+	const { tool, instance } = source;
+	const info = await stat(file);
+	const key = { tool, instance, stream: file, generation: 0 };
+	const previous = history.checkpoint(key);
+	const incremental = reader.incremental && relative.endsWith(".jsonl");
+	let stamp = `${info.ino}/${info.size}/${info.mtimeMs}/${info.ctimeMs}`;
+	if (/\.(?:sqlite3?|db)$/i.test(file)) {
+		try {
+			const wal = await stat(file + "-wal");
+			const header = await anchor(file + "-wal", Math.min(32, wal.size));
+			stamp += `/${wal.ino}/${wal.size}/${wal.mtimeMs}/${header}/${await anchor(file + "-wal", wal.size)}`;
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+		}
+	}
+	if (!force && previous?.stamp === stamp) return false;
+	let offset = 0;
+	if (previous) {
+		key.generation = previous.generation + 1;
+		if (!force && incremental && info.size > previous.offset && previous.anchor === await anchor(file, previous.offset)) {
+			offset = previous.offset;
+			key.generation = previous.generation;
+		}
+	}
+	const batch = await reader.read({ tool, file, relative, offset, size: info.size, modified: info.mtimeMs });
+	const next = batch.next;
+	let events = batch.events;
+	// A remaining live transcript does not imply the index contains no older sessions.
+	if ((tool === "omp" && /stats\.db$/i.test(file)) || (tool === "antigravity" && file.endsWith(".json"))) {
+		const sessions = new Map<string, boolean>();
+		events = events.filter(event => {
+			if (!sessions.has(event.session)) sessions.set(event.session, !!history.event(key, event.session, "session"));
+			return !sessions.get(event.session);
+		});
+	}
+	if (next === offset && events.length === 0) return false;
+	const mark = incremental ? await anchor(file, next) : "";
+	history.record(key, { from: offset, to: next, events }, stamp, mark);
+	return events.length > 0;
+}
+
+export async function scan(history: History, catalog: Catalog, directory: string, report: Report, roots: Registration[],
+	seen: Set<string>, force: boolean, stopped: () => boolean) {
+	let changed = false, present = false;
+	const files: Candidate[] = [];
+	const fail = (error: unknown) => {
+		const code = (error as Error).message;
+		report.error = Object.hasOwn(knownErrors, code) ? knownErrors[code] : "无法读取来源，请检查权限或文件格式";
+	};
+	report.error = null;
+	for (const entry of roots) {
+		try {
+			const root = await realpath(entry.root);
+			if (contains(directory, root) || contains(root, directory)) throw new Error("overlap");
+			await list(root, catalog.readers, report.tool, files, stopped);
+			present = true;
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "ENOENT") fail(error);
+		}
+	}
+	if (report.tool === "omp" || report.tool === "antigravity") {
+		const fallback = (file: Candidate) => report.tool === "omp" ? file.file.endsWith("stats.db") : file.file.endsWith(".json");
+		files.sort((a, b) => Number(fallback(a)) - Number(fallback(b)));
+	}
+	let accepted = 0;
+	for (const item of files) {
+		if (stopped()) break;
+		const identity = process.platform === "win32" ? item.file.toLowerCase() : item.file;
+		if (seen.has(identity)) continue;
+		seen.add(identity);
+		try {
+			changed = await ingest(history, report, item, force) || changed;
+			accepted++;
+		} catch (error) { fail(error); }
+	}
+	report.status = report.error ? "failed" : accepted ? "active" : present ? "empty" : "missing";
+	if (accepted) {
+		const time = Date.now();
+		if (changed || !report.lastSuccess || time - report.lastSuccess >= 60000) history.markSuccess(report, time);
+		report.lastSuccess = time;
+	}
+	return changed;
+}

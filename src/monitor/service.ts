@@ -1,68 +1,99 @@
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, realpathSync } from "node:fs";
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { openHistory } from "./history";
-import type { Batch, StreamKey } from "./events";
+import { realpath, stat } from "node:fs/promises";
+import { dirname, isAbsolute, resolve } from "node:path";
+import { openHistory, type Registration } from "./history";
+import { contains, scan, type Report } from "./indexer";
+import type { Catalog } from "./discovery";
 
-interface Source {
-	root: string;
-	key: StreamKey;
-	read(position: number): Promise<Batch | null>;
-}
+const capabilities: Record<string, string[]> = {
+	omp: ["会话", "用量", "模型", "费用", "错误"], pi: ["会话", "用量", "模型", "费用", "错误"],
+	codex: ["会话", "用量", "缓存", "模型"], claude: ["会话", "用量", "缓存", "模型"],
+	gemini: ["会话", "用量", "模型"], cursor: ["会话线索"], antigravity: ["会话元数据", "部分版本用量"],
+	opencode: ["会话", "用量", "模型", "费用"], dsh: ["会话", "用量", "模型"],
+};
 
-function canonical(path: string): string {
-	if (existsSync(path)) return realpathSync.native(path);
-	const parent = dirname(path);
-	if (parent === path) throw new Error("Invalid root");
-	return join(canonical(parent), basename(path));
-}
-
-function contains(root: string, path: string) {
-	const part = relative(root, path);
-	return !isAbsolute(part) && part !== ".." && !part.startsWith(".." + sep);
-}
-
-export function startMonitor(path: string, sources: Source[]) {
-	const directory = canonical(dirname(resolve(path)));
-	for (const source of sources) {
-		const root = realpathSync.native(source.root);
-		if (contains(root, directory) || contains(directory, root) || contains(root, canonical(resolve(path)))) {
-			throw new Error("Storage overlap");
-		}
-	}
-	mkdirSync(directory, { recursive: true });
+export function startMonitor(path: string, catalog: Catalog) {
+	mkdirSync(dirname(path), { recursive: true });
+	const directory = realpathSync.native(dirname(resolve(path)));
+	if (existsSync(path) && !contains(directory, realpathSync.native(path))) throw new Error("Storage overlap");
 	const history = openHistory(path);
-	let status = sources.length ? "starting" : "empty";
 	let pending: Promise<void> | undefined;
 	let closing: Promise<void> | undefined;
 	let summary = history.summary();
-	async function collect() {
-		let failed = false;
-		let changed = false;
-		for (const source of sources) {
-			if (closing) break;
-			try {
-				const batch = await source.read(history.position(source.key));
-				if (batch) {
-					history.appendBatch(source.key, batch);
-					changed = true;
-				}
-			} catch {
-				failed = true;
-			}
+	let reports: Report[] = [];
+	let revision = 0;
+	let timer: ReturnType<typeof setTimeout>;
+	const stopped = () => closing !== undefined;
+
+	async function collect(force: boolean) {
+		const groups = new Map<string, Registration[]>();
+		const defaults = await catalog.defaults();
+		const custom = history.registrations();
+		for (const source of [...defaults, ...custom]) {
+			const id = `${source.tool}/${source.instance}`;
+			const entries = groups.get(id);
+			if (entries) entries.push(source);
+			else groups.set(id, [source]);
 		}
-		if (changed) summary = history.summary();
-		status = failed ? "failed" : "active";
+		const seen = new Set<string>();
+		const next: Report[] = [];
+		for (const entries of groups.values()) {
+			if (stopped()) break;
+			const item = entries[0];
+			const report: Report = { ...item, custom: custom.includes(item), status: "scanning", error: null,
+				lastSuccess: history.lastSuccess(item), capabilities: capabilities[item.tool] ?? [] };
+			if (await scan(history, catalog, directory, report, entries, seen, force, stopped)) {
+				summary = history.summary();
+				revision++;
+			}
+			next.push(report);
+		}
+		reports = next;
 	}
-	function refresh() {
-		if (closing || !sources.length) return closing ?? Promise.resolve();
-		return pending ??= collect().finally(() => { pending = undefined; });
+	function refresh(force = false): Promise<void> {
+		if (closing) return closing;
+		if (pending) return force ? pending.then(() => refresh(true)) : pending;
+		clearTimeout(timer);
+		pending = collect(force).finally(() => {
+			pending = undefined;
+			if (!closing) timer = setTimeout(() => void refresh(), 3000);
+		});
+		return pending;
 	}
-	const timer = sources.length ? setInterval(refresh, 1000) : undefined;
+	async function add(tool: string, path: string) {
+		if (closing || !Object.hasOwn(capabilities, tool) || !isAbsolute(path)) return false;
+		const root = await realpath(path);
+		if (!(await stat(root)).isDirectory() || contains(root, directory) || contains(directory, root)) return false;
+		const defaults = await catalog.defaults();
+		if (closing) return false;
+		for (const entry of [...defaults, ...history.registrations()]) {
+			const other = existsSync(entry.root) ? realpathSync.native(entry.root) : entry.root;
+			if (contains(root, other) || contains(other, root)) return false;
+		}
+		const identity = process.platform === "win32" ? root.toLowerCase() : root;
+		const instance = createHash("sha256").update(identity).digest("hex").slice(0, 16);
+		history.register({ tool, instance, root });
+		await refresh(true);
+		return true;
+	}
+	async function remove(tool: string, instance: string) {
+		if (closing) return false;
+		const entry = history.registrations().find(item => item.tool === tool && item.instance === instance);
+		if (!entry) return false;
+		history.unregister(entry);
+		await refresh(true);
+		return true;
+	}
 	return {
-		refresh,
-		snapshot: () => ({ status, ...summary }),
+		refresh, add, remove, events: history.events,
+		async rebuild() { await refresh(true); return !reports.some(r => r.status === "failed"); },
+		snapshot() {
+			const status = reports.some(r => r.status === "failed") ? "failed" : reports.some(r => r.status === "active") ? "active" : "empty";
+			return { status, ...summary, sources: reports, revision: String(revision) };
+		},
 		stop() {
-			clearInterval(timer);
+			clearTimeout(timer);
 			return closing ??= Promise.resolve(pending).finally(() => history.close());
 		},
 	};

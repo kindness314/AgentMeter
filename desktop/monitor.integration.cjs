@@ -18,14 +18,14 @@ async function run() {
 			console.log("7317 already occupied by another service");
 		}
 		for (const script of ["monitor-smoke.cjs", "monitor-launch-check.cjs"]) {
-			const env = { ...process.env, APPDATA: root, LOCALAPPDATA: root, TEMP: root, TMP: root };
+			const env = { ...process.env, APPDATA: root, LOCALAPPDATA: root, USERPROFILE: root, HOME: root, TEMP: root, TMP: root };
 			if (script === "monitor-launch-check.cjs") env.PATH = root;
-			const child = spawn(electron, [path.join(__dirname, script), path.basename(root)], { env, timeout: 18000, stdio: "inherit" });
+			const child = spawn(electron, [path.join(__dirname, script), path.basename(root)], { env, timeout: 30000, stdio: "inherit" });
 			const [code] = await once(child, "close");
 			assert.equal(code, 0, script);
 		}
 		const parent = spawn(electron, [path.join(__dirname, "monitor-smoke.cjs"), path.basename(root), "parent-loss"], {
-			env: { ...process.env, APPDATA: root, LOCALAPPDATA: root, TEMP: root, TMP: root }, timeout: 10000, stdio: "inherit",
+			env: { ...process.env, APPDATA: root, LOCALAPPDATA: root, USERPROFILE: root, HOME: root, TEMP: root, TMP: root }, timeout: 10000, stdio: "inherit",
 		});
 		const [exit] = await once(parent, "close");
 		assert.equal(exit, 0);

@@ -14,13 +14,16 @@ const invalid = [...routes.map(route => JSON.stringify({ type: `/api/${route}` }
 for (const shutdown of [false, true]) {
 	const lines = [...invalid, '{"type":"snapshot"}'];
 	if (shutdown) lines.push('{"type":"shutdown"}');
-	const result = spawnSync(resolve(".tmp/monitor-worker.exe"), [file], { cwd: dir, input: lines.join("\n") + "\n", encoding: "utf8", timeout: 3000,
+	const result = spawnSync(resolve(".tmp/monitor-worker.exe"), [file], { cwd: dir, input: lines.join("\n") + "\n", encoding: "utf8", timeout: 10000,
 		env: { PATH: dir, HOME: dir, USERPROFILE: dir, TEMP: dir, TMP: dir, SystemRoot: process.env.SystemRoot } });
 	assert.ifError(result.error);
 	assert.equal(result.stderr, "");
 	assert.equal(result.status, 0);
-	assert.deepEqual(result.stdout.trim().split(/\r?\n/).map(line => JSON.parse(line)), [
-		{ type: "ready" }, ...invalid.map(() => ({ type: "invalid" })),
-		{ type: "summary", status: "empty", count: 1, known: 1, total: 0 }, { type: "stopped" },
-	]);
+	const messages = result.stdout.trim().split(/\r?\n/).map(line => JSON.parse(line));
+	assert.deepEqual(messages.pop(), { type: "stopped" });
+	const { sources, revision, ...summary } = messages.pop();
+	assert.equal(new Set(sources.map(source => source.tool)).size, 9);
+	assert.ok(sources.every(source => source.root.startsWith(dir)));
+	assert.deepEqual(summary, { type: "summary", status: "empty", count: 1, known: 1, total: 0 });
+	assert.deepEqual(messages, [{ type: "ready" }, ...invalid.map(() => ({ type: "invalid" }))]);
 }
