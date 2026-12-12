@@ -1,0 +1,174 @@
+const path = require('node:path');
+const { pathToFileURL } = require('node:url');
+const tools = ['omp','codex','claude','opencode','gemini','cursor','antigravity','pi','dsh'];
+const modes = [{width: 286,height: 134}, {width: 330,height: 318}, {width: 378,height: 476}];
+const tab = {width: 56,height: 64};
+const quickSize = {width: 374,height: 520};
+const ratio = value => Math.max(0, Math.min(1, value));
+
+function drop(work, size, point) {
+	const dx = point.x - work.x;
+	const span = Math.max(1, work.width - size.width);
+	const side = dx <= 12 ? 'left' : span - dx <= 12 ? 'right' : null;
+	return {side, x: side ? Number(side === 'right') : ratio(dx / span),
+		y: ratio((point.y - work.y) / Math.max(1, work.height - size.height))};
+}
+
+function place(work, size, state) {
+	const width = Math.min(work.width, size.width);
+	const height = Math.min(work.height, size.height);
+	return {width,height, x: work.x + Math.round((work.width - width) * state.x),
+		y: work.y + Math.round((work.height - height) * state.y)};
+}
+
+function stats(group) {
+	return {total: group?.total ?? null, sessions: group?.sessions ?? 0, children: group?.children ?? 0,
+		unknown: group?.unknownSessions ?? 0, active: group?.active ?? 0, failed: group?.failed ?? 0,
+		errors: group?.errorCount ?? 0, count: group?.count ?? 0, known: group?.known ?? 0,
+		input: group?.input ?? null, output: group?.output ?? null};
+}
+
+function summarize(snapshot, result) {
+	const rows = new Map(result.groups.map(group => [group.key, {tool:group.key, ...stats(group), status:'active'}]));
+	for (const {tool,status,lastSuccess} of snapshot.sources) {
+		if (status === 'missing' && !rows.has(tool)) continue;
+		const row = rows.get(tool) ?? {tool,...stats(),status};
+		if (status === 'failed' || row.status !== 'failed' && status === 'active') row.status = status;
+		if (lastSuccess) row.updated = Math.max(row.updated ?? 0, lastSuccess);
+		rows.set(tool,row);
+	}
+	return {status:snapshot.status, ...stats(result.totals), tools:[...rows.values()]};
+}
+
+function createSurfaces({snapshot,events,open,settings,save}) {
+	const {BrowserWindow,ipcMain,screen} = require('electron');
+	const file = path.join(__dirname,'../web/monitor-hud.html');
+	const url = pathToFileURL(file).href;
+	let hud, quick, drag, cache, pending;
+	let mode = [0,1,2].includes(settings.hudMode) ? settings.hudMode : 1;
+	let position = settings.hudPosition;
+	if (!Number.isFinite(position?.x) || !Number.isFinite(position?.y)) position = {x:0.96,y:0.1,side:null};
+	position = {...position,x:ratio(position.x),y:ratio(position.y)};
+	const display = () => screen.getAllDisplays().find(d => d.id === position.display) ?? screen.getPrimaryDisplay();
+	const bounds = () => place(display().workArea, position.side ? tab : modes[mode], position);
+	function quickBounds() {
+		const cursor = screen.getCursorScreenPoint();
+		const work = screen.getDisplayNearestPoint(cursor).workArea;
+		return place(work,quickSize,drop(work,quickSize,{x:cursor.x-quickSize.width/2,y:cursor.y-quickSize.height-8}));
+	}
+	async function today() {
+		const current = await snapshot();
+		const {range,analyze} = await import('../web/analytics.js');
+		const period = range('today');
+		if (!cache || cache.revision !== current.revision || cache.from !== period.from) {
+			const {totals,groups} = analyze(await events(),{...period,groupBy:'tool'});
+			cache = {revision:current.revision, from:period.from, totals, groups};
+		}
+		return summarize(current,cache);
+	}
+	function make(rect) {
+		const win = new BrowserWindow({...rect,frame:false,transparent:true,alwaysOnTop:true,skipTaskbar:true,
+			resizable:false,maximizable:false,fullscreenable:false,show:false,hasShadow:false,
+			webPreferences:{sandbox:true,contextIsolation:true,nodeIntegration:false,preload:path.join(__dirname,'monitor-hud-preload.cjs')}});
+		if (process.platform === 'win32') win.setBackgroundMaterial('acrylic');
+		win.webContents.setWindowOpenHandler(() => ({action:'deny'}));
+		win.webContents.on('will-navigate', e => e.preventDefault());
+		win.on('close', e => {
+			e.preventDefault();
+			if (win === hud) toggleHud(); else win.hide();
+		});
+		win.loadFile(file);
+		return win;
+	}
+	function showHud() {
+		hud ??= make(bounds());
+		hud.setBounds(bounds());
+		hud.showInactive();
+	}
+	function toggleHud() {
+		settings.hud = !settings.hud;
+		drag = null;
+		if (settings.hud) showHud(); else hud?.hide();
+		save();
+		return settings.hud;
+	}
+	function toggleQuick() {
+		settings.quick = !settings.quick;
+		if (!settings.quick) quick?.hide();
+		save();
+		return settings.quick;
+	}
+	function trayClick() {
+		if (!settings.quick) return false;
+		if (!quick) {
+			quick = make(quickBounds());
+			quick.on('blur', () => quick?.hide());
+		} else {
+			quick.setBounds(quickBounds());
+			quick.webContents.send('surface:overview');
+		}
+		quick.show();
+		quick.focus();
+		return true;
+	}
+	function sender(event) {
+		if (event.senderFrame?.url !== url || event.senderFrame !== event.sender.mainFrame) return;
+		return [hud,quick].find(win => win?.webContents === event.sender);
+	}
+	ipcMain.handle('surface:read', async event => {
+		const win = sender(event);
+		if (!win) return;
+		pending ??= today().finally(() => { pending = null; });
+		return {...await pending,quick:win === quick,mode,docked:!!position.side};
+	});
+	function command(event,action,value) {
+		const win = sender(event);
+		if (!win?.isVisible()) return;
+		if (action === 'open' && (value === '' || tools.includes(value))) {
+			quick?.hide();
+			open(value);
+		} else if (action === 'hide') {
+			if (win === hud) toggleHud(); else quick.hide();
+		} else if (win === hud) {
+			if (action === 'start') {
+				const cursor = screen.getCursorScreenPoint();
+				const rect = hud.getBounds();
+				drag = {x:cursor.x-rect.x,y:cursor.y-rect.y};
+				return;
+			}
+			if (drag && (action === 'move' || action === 'end')) {
+				const cursor = screen.getCursorScreenPoint();
+				const point = {x:cursor.x-drag.x,y:cursor.y-drag.y};
+				if (action === 'move') return hud.setPosition(point.x,point.y);
+				const target = screen.getDisplayNearestPoint(cursor);
+				position = {...drop(target.workArea,modes[mode],point),display:target.id};
+				drag = null;
+			} else if (action === 'mode') settings.hudMode = mode = (mode+1)%3;
+			else if (action === 'restore') position.side = null;
+			else if (action === 'dock') {
+				position.x = Math.round(position.x);
+				position.side = position.x ? 'right' : 'left';
+			} else return;
+			settings.hudPosition = position;
+			hud.setBounds(bounds());
+			hud.webContents.send('surface:refresh');
+			save();
+		}
+	}
+	ipcMain.on('surface:command',command);
+	function reposition() {
+		if (!drag && hud?.isVisible()) hud.setBounds(bounds());
+		if (quick?.isVisible()) quick.setBounds(quickBounds());
+	}
+	const changes = ['display-added','display-removed','display-metrics-changed'];
+	for (const name of changes) screen.on(name,reposition);
+	if (settings.hud) showHud();
+	return {toggleHud,toggleQuick,trayClick,destroy() {
+		for (const name of changes) screen.off(name,reposition);
+		ipcMain.removeHandler('surface:read');
+		ipcMain.off('surface:command',command);
+		hud?.destroy();
+		quick?.destroy();
+	}};
+}
+module.exports = {createSurfaces,place,drop,summarize};

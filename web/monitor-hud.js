@@ -1,0 +1,167 @@
+const api = window.surface;
+const $ = id => document.getElementById(id);
+const footer = document.querySelector('footer');
+const names = {omp:'omp',codex:'Codex',claude:'Claude',opencode:'OpenCode',gemini:'Gemini',cursor:'Cursor',antigravity:'Antigravity',pi:'Pi',dsh:'dsh'};
+const compact = new Intl.NumberFormat('zh-CN',{notation:'compact',maximumFractionDigits:1});
+const exact = n => n == null ? '未知' : n.toLocaleString('zh-CN');
+const number = n => n == null ? '未知' : compact.format(n);
+const health = r => `活跃 ${r.active} · 异常 ${r.failed}`;
+let selected = '', detail = false, ordering = false, data, last = '', scroll = 0;
+let percent = localStorage.getItem('surfacePercent') === '1';
+let order = (localStorage.getItem('surfaceOrder') || '').split(',').filter(Boolean);
+function element(tag,text,action) {
+	const node = document.createElement(tag);
+	node.textContent = text;
+	if (action) node.onclick = action;
+	return node;
+}
+function usage(row) {
+	if (!data.quick || !percent) return number(row.total);
+	if (row.total == null) return '未知';
+	if (!data.total) return '—';
+	return `${+(100*row.total/data.total).toFixed(1)}%`;
+}
+function state(row) {
+	if (row.status === 'failed') return '采集异常';
+	if (row.status === 'scanning') return '扫描中';
+	if (row.updated && Date.now()-row.updated > 300000) return '数据过期';
+	if (row.status === 'empty') return '暂无数据';
+	return '';
+}
+function render() {
+	const {quick,mode,docked,tools} = data;
+	const current = detail && tools.find(t => t.tool === selected);
+	if (!current) detail = false;
+	const summary = current || data;
+	const tiny = !quick && mode === 0;
+	document.body.className = quick ? 'quick' : ['tiny','standard','expanded'][mode];
+	$('restore').hidden = quick || !docked;
+	document.querySelector('main').hidden = !quick && docked;
+	$('restore').textContent = `今日\n${number(data.total)}`;
+	$('handle').textContent = current ? names[selected] : quick ? '今日速览' : '今日用量';
+	$('handle').title = quick ? '本地时间' : '按住拖动，靠近左右边缘停靠';
+	$('mode').hidden = $('dock').hidden = quick;
+	$('mode').textContent = ['极简','简洁','详细'][mode];
+	$('mode').title = `切换至${['简洁','详细','极简'][mode]}`;
+	$('unit').hidden = !quick;
+	$('unit').textContent = percent ? '切换为 Token' : '切换为占比';
+	$('back').hidden = !detail;
+	footer.hidden = !quick;
+	$('order').hidden = detail || tools.length < 2;
+	$('order').textContent = ordering ? '完成排序' : '调整顺序';
+	$('total').textContent = `${usage(summary)}${quick && percent ? '' : ' Token'}`;
+	$('total').title = `今日已知 Token ${exact(summary.total)}，打开完整统计`;
+	$('health').textContent = health(summary);
+	const warning = data.status === 'stopped' ? '采集已停止' : data.status === 'failed' ? '采集异常' : !tools.length ? '无可用来源' : state(summary);
+	const note = quick && percent ? (data.total ? '占今日已知用量' : '今日无正数用量，无法计算占比') : summary.known < summary.count ? `已知 ${summary.known}/${summary.count}` : '';
+	$('status').textContent = [warning,note].filter(Boolean).join(' · ');
+	const list = $('rows');
+	const focused = list.contains(document.activeElement) ? document.activeElement.id : '';
+	const offset = detail ? list.scrollTop : scroll;
+	list.replaceChildren();
+	if (current) {
+		for (const [label,value] of [['主会话',current.sessions],['子会话',current.children],['类型未知的会话',current.unknown],['已知 Token',current.total],['输入',current.input],['输出',current.output],['错误事件',current.errors]]) {
+			const line = element('div',label);
+			line.append(element('b',exact(value)));
+			list.append(line);
+		}
+	} else {
+		const ids = [...new Set([...order,...tools.map(t=>t.tool)])];
+		const sorted = [...tools].sort((a,b)=>ids.indexOf(a.tool)-ids.indexOf(b.tool));
+		for (const [index,row] of sorted.entries()) {
+			const tool = row.tool;
+			const label = names[tool];
+			const line = element('div','');
+			const button = element('button','',()=>{
+				if (!quick) return api.open(tool);
+				selected = tool;
+				detail = true;
+				ordering = false;
+				scroll = list.scrollTop;
+				render();
+				list.scrollTop = 0;
+				$('back').focus();
+			});
+			button.id = `tool-${tool}`;
+			button.className = 'tool';
+			button.setAttribute('aria-pressed',String(tool === selected));
+			button.title = `${label} · ${row.sessions} 主会话 · ${exact(row.total)} Token · ${health(row)} ${state(row)}`;
+			button.append(element('b',label),element('span',`${row.sessions} 会话`),element('strong',usage(row)));
+			if (!tiny && (quick || mode === 2 || state(row))) button.append(element('small',[state(row),health(row)].filter(Boolean).join(' · ')));
+			if (quick && data.total && row.total != null) {
+				const bar = element('progress','');
+				bar.max = data.total;
+				bar.value = row.total;
+				bar.setAttribute('aria-label','占今日已知用量');
+				button.append(bar);
+			}
+			line.append(button);
+			if (ordering && quick) for (const shift of [-1,1]) {
+				const neighbor = sorted[index+shift];
+				const arrow = element('button',shift<0?'↑':'↓',()=>{
+					const a = ids.indexOf(tool), b = ids.indexOf(neighbor.tool);
+					[ids[a],ids[b]] = [ids[b],ids[a]];
+					order = ids;
+					localStorage.setItem('surfaceOrder',ids.join(','));
+					render();
+				});
+				arrow.id = `${tool}-${shift}`;
+				arrow.title = `${shift<0?'上移':'下移'} ${label}`;
+				arrow.disabled = !neighbor;
+				line.append(arrow);
+			}
+			list.append(line);
+		}
+		list.scrollTop = offset;
+	}
+	if (focused) $(focused)?.focus({preventScroll:true});
+}
+function overview() {
+	detail = ordering = false;
+	if (data) render();
+	$(`tool-${selected}`)?.focus();
+}
+$('rows').onscroll = () => { if (!detail) scroll = $('rows').scrollTop; };
+$('total').onclick = $('all').onclick = () => api.open(detail ? selected : '');
+$('mode').onclick = () => api.mode();
+$('dock').onclick = () => api.dock();
+$('restore').onclick = () => api.restore();
+$('close').onclick = () => api.hide();
+$('back').onclick = overview;
+$('unit').onclick = () => {
+	percent = !percent;
+	localStorage.setItem('surfacePercent',percent?'1':'0');
+	render();
+};
+$('order').onclick = () => {ordering = !ordering; render();};
+window.onkeydown = e => { if (e.key === 'Escape') detail || ordering ? overview() : api.hide(); };
+const handle = $('handle');
+handle.onpointerdown = e => {
+	if (!data || data.quick || e.button !== 0) return;
+	handle.setPointerCapture(e.pointerId);
+	api.start();
+};
+handle.onpointermove = e => { if (handle.hasPointerCapture(e.pointerId)) api.move(); };
+handle.onlostpointercapture = () => api.end();
+let request = 0;
+async function refresh() {
+	if (document.hidden) return;
+	const token = ++request;
+	try {
+		const result = await api.read();
+		if (token !== request) return;
+		const key = JSON.stringify(result)+Math.floor(Date.now()/60000);
+		if (key === last) return;
+		data = result;
+		render();
+		last = key;
+	} catch {
+		last = '';
+		$('status').textContent = '读取失败，正在重试';
+	}
+}
+api.onOverview(overview);
+api.onRefresh(refresh);
+document.addEventListener('visibilitychange',refresh);
+setInterval(refresh,3000);
+refresh();
