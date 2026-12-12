@@ -1,5 +1,6 @@
 const { app, BrowserWindow } = require("electron");
 const path = require("node:path");
+const fs = require("node:fs");
 const assert = require("node:assert/strict");
 const { spawn } = require("node:child_process");
 const { once } = require("node:events");
@@ -22,6 +23,39 @@ async function inspect(win) {
 	assert.equal(win.isVisible(), true);
 	assert.equal(BrowserWindow.getAllWindows().length, 1);
 	console.log("Independent startup and single-instance restore verified");
+	const root = path.resolve(__dirname, "../.tmp", name);
+	assert.equal(process.env.USERPROFILE, root);
+	const evaluate = script => win.webContents.executeJavaScript(script);
+	const click = selector => evaluate(`document.querySelector(${JSON.stringify(selector)}).click()`);
+	const now = Date.now();
+	for (const [tool, factor] of [["omp", 2], ["pi", 1]]) {
+		const dir = path.join(root, `.${tool}`, "agent", "sessions");
+		fs.mkdirSync(dir, { recursive: true });
+		for (let i = 0; i < 7; i++) {
+			const timestamp = new Date(now - (6 - i) * 86400000).toISOString();
+			const rows = [{ type: "session", id: `session-${i}`, timestamp, cwd: "D:/example" },
+				{ type: "message", timestamp, id: "answer", message: { role: "assistant", model: "sample", provider: "fixture", stopReason: "stop",
+					content: "DO_NOT_FORWARD", usage: { input: (i + 1) * factor * 100, output: 50, cacheRead: 20, cacheWrite: 5 } } }];
+			fs.writeFileSync(path.join(dir, `${i}.jsonl`), rows.map(row => JSON.stringify(row)).join("\n") + "\n");
+		}
+	}
+	for (let i = 0; i < 80 && !/14 \/ 14/.test(await read()); i++) await delay(100);
+	assert.match(await read(), /14 \/ 14/);
+	assert.equal(await evaluate('document.querySelector("#total").textContent'), '9,450');
+	assert.equal(await evaluate('window.monitor.events().then(rows=>JSON.stringify(rows).includes("DO_NOT_FORWARD"))'), false);
+	fs.writeFileSync(path.resolve(__dirname, "../.tmp/monitor-overview.png"), (await win.webContents.capturePage()).toPNG());
+	await click('[data-group="omp"]');
+	await click('[data-session]');
+	await click('#session-dialog [data-event]');
+	assert.equal(await evaluate('document.querySelector("#event-dialog").open'), true);
+	await evaluate('document.querySelector("#event-dialog").close();document.querySelector("#session-dialog").close()');
+	assert.equal(await evaluate('document.querySelector("#filter-tool").value'), 'omp');
+	win.setSize(800, 600);
+	await click('[data-tab="stats"]');
+	await evaluate('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))');
+	assert.equal(await evaluate('document.documentElement.scrollWidth <= innerWidth'), true);
+	fs.writeFileSync(path.resolve(__dirname, "../.tmp/monitor-small.png"), (await win.webContents.capturePage()).toPNG());
+	console.log("Native samples, usage coverage, total, privacy, event drilldown and compact layout verified");
 	app.quit();
 }
 app.once("browser-window-created", (_, win) => inspect(win).catch(error => { console.error(error); app.exit(1); }));

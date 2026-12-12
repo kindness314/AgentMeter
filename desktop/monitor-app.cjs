@@ -1,4 +1,7 @@
-const { app, BrowserWindow, ipcMain, Menu, nativeImage, Tray } = require("electron");
+const { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, Tray } = require("electron");
+const { existsSync, readFileSync, renameSync, writeFileSync } = require("node:fs");
+const { writeFile } = require("node:fs/promises");
+const { createSurfaces } = require("./monitor-hud.cjs");
 const { spawn } = require("node:child_process");
 const { createInterface } = require("node:readline");
 const path = require("node:path");
@@ -10,15 +13,17 @@ const worker = path.resolve(__dirname, "../.tmp/monitor-worker.exe");
 
 function connect(command) {
 	const [executable, ...args] = command;
-	const child = spawn(executable, args, { windowsHide: true, stdio: ["pipe", "pipe", "ignore"] });
-	let ready, pending, failed = false;
+	const { USERPROFILE, HOME, PATH, SystemRoot, TEMP, TMP } = process.env;
+	const child = spawn(executable, args, { windowsHide: true, stdio: ["pipe", "pipe", "ignore"],
+		env: { USERPROFILE, HOME, PATH, SystemRoot, TEMP, TMP } });
+	const queue = [];
+	let ready, failed = false;
 	const startup = new Promise((resolve, reject) => { ready = { resolve, reject }; });
 	const closed = new Promise(resolve => child.once("close", resolve));
 	function fail() {
 		failed = true;
 		ready.reject(new Error("Worker unavailable"));
-		pending?.resolve({ status: "stopped" });
-		pending = null;
+		for (const item of queue.splice(0)) item.resolve(item.fallback);
 	}
 	child.on("error", fail);
 	child.stdin.on("error", fail);
@@ -28,19 +33,27 @@ function connect(command) {
 	lines.on("line", line => {
 		let message;
 		try { message = JSON.parse(line); } catch { fail(); return; }
-		if (message.type === "ready") ready.resolve();
-		if (message.type === "summary") {
-			pending?.resolve(message);
-			pending = null;
+		if (message.type === "ready") return ready.resolve();
+		const pending = queue[0];
+		if (!pending) return;
+		if (message.type === "page") {
+			pending.rows.push(...message.rows);
+			return;
 		}
+		queue.shift();
+		if (message.type === "summary") pending.resolve(message);
+		else if (message.type === "end") pending.resolve(pending.rows);
+		else pending.resolve(message.ok ?? pending.fallback);
 	});
-	function snapshot() {
-		if (failed) return { status: "stopped" };
-		if (!pending) {
-			pending = Promise.withResolvers();
-			child.stdin.write('{"type":"snapshot"}\n');
-		}
-		return pending.promise;
+	function request(type, fields = {}) {
+		const fallback = type === "snapshot" ? { status: "stopped", sources: [] } : type === "events" ? [] : false;
+		if (failed) return Promise.resolve(fallback);
+		const current = queue.find(item => item.type === type);
+		if (current && (type === "snapshot" || type === "events")) return current.promise;
+		const item = { ...Promise.withResolvers(), type, fallback, rows: [] };
+		queue.push(item);
+		child.stdin.write(JSON.stringify({ type, ...fields }) + "\n");
+		return item.promise;
 	}
 	async function stop() {
 		clearTimeout(timer);
@@ -49,7 +62,7 @@ function connect(command) {
 		await closed;
 		clearTimeout(limit);
 	}
-	return { child, snapshot, stop, startup: startup.finally(() => clearTimeout(timer)) };
+	return { child, request, stop, startup: startup.finally(() => clearTimeout(timer)) };
 }
 
 function trayImage() {
@@ -63,37 +76,83 @@ function trayImage() {
 
 async function startDesktop(directory, command = file => [worker, file]) {
 	const connection = connect(command(path.join(directory, "history.db")));
-	let tray, win, lifetime;
+	let tray, win, lifetime, surfaces;
+	const channels = [];
+	const settingsPath = path.join(directory, "desktop.json");
+	const settings = { hud: false, quick: false };
+	function save() {
+		writeFileSync(settingsPath + ".new", JSON.stringify(settings));
+		renameSync(settingsPath + ".new", settingsPath);
+	}
+	async function snapshot() {
+		return { ...await connection.request("snapshot"), hud: settings.hud, quick: settings.quick };
+	}
+	function handle(name, action) {
+		const channel = `monitor:${name}`;
+		channels.push(channel);
+		ipcMain.handle(channel, (event, ...args) => {
+			const frame = event.senderFrame;
+			if (event.sender !== win.webContents || !frame || frame !== win.webContents.mainFrame || frame.url !== pathToFileURL(page).href) {
+				throw new Error("Unauthorized frame");
+			}
+			return action(...args);
+		});
+	}
 	async function cleanup() {
-		ipcMain.removeHandler("monitor:snapshot");
+		surfaces?.destroy();
 		tray?.destroy();
+		win?.hide();
 		await connection.stop();
 		win?.destroy();
+		for (const channel of channels) ipcMain.removeHandler(channel);
 	}
 	try {
 		await connection.startup;
-		win = new BrowserWindow({ width: 580, height: 420, minWidth: 430, minHeight: 360, show: false,
+		if (existsSync(settingsPath)) Object.assign(settings, JSON.parse(readFileSync(settingsPath, "utf8")));
+		win = new BrowserWindow({ width: 1180, height: 820, minWidth: 800, minHeight: 600, show: false,
 			backgroundColor: "#0a0d11", webPreferences: { preload: path.join(__dirname, "monitor-preload.cjs"),
 				contextIsolation: true, nodeIntegration: false, sandbox: true } });
 		lifetime = bindLifetime(app, win, cleanup);
 		win.removeMenu();
 		win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
 		win.webContents.on("will-navigate", event => event.preventDefault());
-		ipcMain.handle("monitor:snapshot", event => {
-			const frame = event.senderFrame;
-			if (event.sender !== win.webContents || !frame || frame !== win.webContents.mainFrame || frame.url !== pathToFileURL(page).href) {
-				throw new Error("Unauthorized frame");
-			}
-			return connection.snapshot();
+		const events = () => connection.request("events");
+		surfaces = createSurfaces({ snapshot, events, settings, save, open(tool) {
+			lifetime.show();
+			win.webContents.send("monitor:filter", tool);
+		} });
+		handle("snapshot", snapshot);
+		handle("events", events);
+		handle("hud", surfaces.toggleHud);
+		handle("quick", surfaces.toggleQuick);
+		handle("rebuild", () => connection.request("rebuild"));
+		handle("remove", (tool, instance) => connection.request("remove", { tool, instance }));
+		handle("add", async tool => {
+			const selected = await dialog.showOpenDialog(win, { title: "选择会话数据目录", properties: ["openDirectory"] });
+			if (selected.canceled || !selected.filePaths.length) return false;
+			return connection.request("add", { tool, root: selected.filePaths[0] });
+		});
+		handle("copy", text => {
+			if (typeof text !== "string") return false;
+			clipboard.writeText(text);
+			return true;
+		});
+		handle("save", async (format, text) => {
+			if (!["md", "csv", "json"].includes(format) || typeof text !== "string") return false;
+			const result = await dialog.showSaveDialog(win, { defaultPath: `本地用量报告.${format}`,
+				filters: [{ name: format.toUpperCase(), extensions: [format] }] });
+			if (result.canceled || path.extname(result.filePath).toLowerCase() !== `.${format}`) return false;
+			await writeFile(result.filePath, text, { encoding: "utf8", flag: "wx" });
+			return true;
 		});
 		tray = new Tray(trayImage());
 		tray.setToolTip("本地用量监控");
 		const menu = Menu.buildFromTemplate([{ label: "打开监控", click: lifetime.show }, { label: "退出", click: () => app.quit() }]);
 		tray.setContextMenu(menu);
-		tray.on("click", lifetime.show);
+		tray.on("click", () => { if (!surfaces.trayClick()) lifetime.show(); });
 		await win.loadFile(page);
 		lifetime.show();
-		return { win, tray, menu, child: connection.child, stop: lifetime.stop, snapshot: connection.snapshot };
+		return { win, tray, menu, child: connection.child, stop: lifetime.stop, snapshot };
 	} catch (error) {
 		await (lifetime ? lifetime.stop() : cleanup());
 		throw error;

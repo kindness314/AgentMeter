@@ -4,20 +4,77 @@
 	<meta charset="utf-8">
 	<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; base-uri 'none'; form-action 'none'">
 	<meta name="viewport" content="width=device-width, initial-scale=1">
+	<meta name="color-scheme" content="dark">
 	<title>本地用量监控</title>
 	<link rel="stylesheet" href="monitor.css">
-	<script defer src="monitor.js"></script>
+	<script type="module" src="monitor.js"></script>
 </head>
-<body>
+<body data-page="overview">
+	<header>
+		<h1>本地用量监控</h1>
+		<nav aria-label="主导航">
+			<button data-tab="overview" aria-current="page">概览</button>
+			<button data-tab="sessions">会话</button>
+			<button data-tab="stats">统计</button>
+			<button data-tab="errors">错误</button>
+			<button data-tab="evaluation">评估</button>
+			<button data-tab="reports">报告</button>
+			<button data-tab="settings">设置</button>
+		</nav>
+		<button id="status" title="查看数据源设置" aria-live="polite">正在读取历史库</button>
+	</header>
 	<main>
-		<h1 id="status" role="status">正在读取历史库</h1>
-		<p id="detail"></p>
-		<dl>
-			<div><dt>历史事件</dt><dd id="count">—</dd></div>
-			<div><dt>已知 Token 总量</dt><dd id="total">—</dd></div>
-			<div><dt>用量已知的事件 / 全部事件</dt><dd id="coverage">—</dd></div>
-		</dl>
+		<section id="query" aria-label="查询条件">
+			<div class="line">
+				<select id="preset" aria-label="时间范围">
+					<option value="all">全部历史</option>
+					<option value="today">今天</option><option value="yesterday">昨天</option>
+					<option value="7d">近 7 天</option><option value="30d">近 30 天</option>
+					<option value="week">本周</option><option value="lastWeek">上周</option>
+					<option value="month">本月</option><option value="lastMonth">上月</option>
+					<option value="year">今年</option><option value="custom">自定义区间</option>
+				</select>
+				<select id="filter-tool" aria-label="工具"></select>
+				<input type="search" id="search" aria-label="搜索历史" placeholder="搜索项目、模型、会话或请求" spellcheck="false" autocomplete="off">
+				<button id="filter-toggle" aria-controls="filters" aria-expanded="false">更多筛选</button>
+				<button id="reset" class="plain">重置</button>
+			</div>
+			<div id="dates" class="line" hidden>
+				<label>开始日期<input id="from" type="date" required></label>
+				<label>结束日期<input id="to" type="date" required></label>
+				<span class="muted">含首尾两天，按本地时间统计</span>
+			</div>
+			<div id="filters" hidden></div>
+			<div id="selection" class="line" hidden></div>
+		</section>
+		<div id="detail" class="line" hidden></div>
+		<section id="content" aria-label="查询结果" aria-busy="true"></section>
+		<section id="settings" hidden>
+			<div class="heading"><h2>桌面显示</h2></div>
+			<div class="line switches">
+				<button id="toggle-hud" role="switch" aria-checked="false">桌面浮窗</button>
+				<button id="toggle-quick" role="switch" aria-checked="false">托盘速览</button>
+				<span class="muted">开启速览后，单击托盘图标即可查看今日用量。</span>
+			</div>
+			<div class="heading">
+				<h2>数据源</h2>
+				<select id="source-tool" aria-label="新增数据源的工具"></select>
+				<button id="add-source" class="primary">添加目录</button>
+				<button id="rebuild">重建索引</button>
+			</div>
+			<p class="muted">只读扫描工具的本地记录。可为同一工具添加多个目录，按实例区分。移除目录后将停止采集该来源。</p>
+			<div id="sources"></div>
+		</section>
+		<footer>关闭窗口后可从系统托盘重新打开。要停止后台采集，请在托盘菜单中选择「退出」。</footer>
 	</main>
-	<footer>关闭窗口后仍在后台运行。可从系统托盘打开或退出。</footer>
+	<dialog id="session-dialog" aria-labelledby="session-title">
+		<div class="heading"><h2 id="session-title">会话详情</h2><button id="close-session" autofocus>关闭</button></div>
+		<div id="session-body"></div>
+	</dialog>
+	<dialog id="event-dialog" aria-labelledby="event-title">
+		<div class="heading"><h2 id="event-title">事件详情</h2><button id="close-event" autofocus>关闭</button></div>
+		<div id="event-body"></div>
+	</dialog>
+	<div id="notice" role="status"></div>
 </body>
 </html>

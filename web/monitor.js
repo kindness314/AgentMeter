@@ -1,24 +1,364 @@
+import { analyze, range, report } from './analytics.js';
+import * as panel from './monitor-panel.js';
+
+const { monitor } = window;
+const { el, button, display, tools, dimensions, options } = panel;
+const byId = id => document.getElementById(id);
+const content = byId('content');
+const preset = byId('preset');
+const search = byId('search');
+const filters = byId('filters');
+const sessionDialog = byId('session-dialog');
 const messages = {
-	empty: ["无可用来源", "当前没有接入数据源。下方仅显示本机已保存的历史。"],
-	active: ["正在采集", "统计包含本机历史库中已保存的全部事件。"],
-	failed: ["来源读取失败", "部分数据可能尚未更新。下方显示已保存的历史。"],
-	stopped: ["采集已停止", "无法连接采集进程。请从托盘退出后重新启动。"],
+	active: ['正在采集', ''],
+	empty: ['无可用来源', '当前没有可用的数据源。这里保留本机已保存的历史。'],
+	failed: ['来源读取失败', '部分记录可能尚未更新。请检查数据源状态和目录权限。'],
+	stopped: ['采集已停止', '无法连接采集进程。请从系统托盘退出后重新启动。'],
 };
-const format = new Intl.NumberFormat("zh-CN");
-const display = value => value == null ? "—" : format.format(value);
-let timer;
+const defaults = () => ({ filters: {}, search: '', groupBy: 'tool', bucket: 'day', compare: '' });
+let query = defaults();
+let page = 'overview';
+let rows = [];
+let snapshot;
+let revision;
+let result;
+let lastScope;
+let previousGroup;
+let filterValues;
+let format = 'md';
+let timer, searchTimer, noticeTimer;
+let pending = false;
+let again = false;
+let busy = false;
+
+function dateText(ms) {
+	const date = new Date(ms);
+	return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+}
+function period() {
+	if (preset.value !== 'custom') return range(preset.value);
+	const from = new Date(`${byId('from').value}T00:00:00`);
+	const end = new Date(`${byId('to').value}T00:00:00`);
+	const to = end.setDate(end.getDate() + 1);
+	return from < to ? { from: from.getTime(), to } : null;
+}
+function setPeriod(value) {
+	preset.value = value;
+	byId('dates').hidden = value !== 'custom';
+	if (value === 'all') query.compare = '';
+	if (value === 'custom' && !byId('from').value) {
+		const { from, to } = range('7d');
+		byId('from').value = dateText(from);
+		byId('to').value = dateText(to - 1);
+	}
+	query.bucket = ['today', 'yesterday'].includes(value) ? 'hour' : value === 'year' ? 'month' : 'day';
+	changed();
+}
+function setFilter(key, value) {
+	if (value) query.filters[key] = value;
+	else delete query.filters[key];
+}
+function fillFilters() {
+	if (filters.hidden || filterValues) return;
+	filterValues = new Map();
+	for (const key of Object.keys(dimensions)) {
+		if (key === 'tool') continue;
+		const choices = new Set(['未知']);
+		if (key === 'sessionType') { choices.add('main'); choices.add('child'); }
+		else if (key === 'status') {
+			choices.clear();
+			for (const value of Object.keys(panel.statuses)) choices.add(value);
+		} else {
+			for (const row of rows) if (row[key]) choices.add(row[key]);
+		}
+		const items = Array.from(choices, value => new Option(display(key, value), value));
+		const select = byId(`filter-${key}`);
+		select.replaceChildren(new Option('全部', ''), ...items);
+		filterValues.set(key, choices);
+	}
+}
+function syncQuery() {
+	fillFilters();
+	byId('filter-tool').value = query.filters.tool ?? '';
+	const selection = byId('selection');
+	selection.replaceChildren();
+	if (previousGroup) selection.append(button('返回分组', () => {
+		const { key, value, origin } = previousGroup;
+		setFilter(key, value);
+		previousGroup = null;
+		navigate(origin);
+	}));
+	for (const [key, text] of Object.entries(dimensions)) {
+		if (key === 'tool') continue;
+		const value = query.filters[key];
+		if (!filters.hidden) {
+			const select = byId(`filter-${key}`);
+			if (value && !filterValues.get(key).has(value)) {
+				select.add(new Option(display(key, value), value));
+				filterValues.get(key).add(value);
+			}
+			select.value = value ?? '';
+		}
+		if (!value) continue;
+		const clear = button(`${text} · ${display(key, value)}　移除`, () => { setFilter(key, ''); changed(); }, 'selected clip');
+		clear.title = clear.textContent;
+		selection.append(clear);
+	}
+	selection.hidden = !selection.childElementCount;
+	byId('filter-toggle').textContent = filters.hidden ? '更多筛选' : '收起筛选';
+	byId('filter-toggle').setAttribute('aria-expanded', String(!filters.hidden));
+}
+function changed() {
+	previousGroup = null;
+	panel.resetPages();
+	syncQuery();
+	render();
+}
+function reset(tool = '') {
+	query = defaults();
+	setFilter('tool', tool);
+	search.value = '';
+	filters.hidden = true;
+	previousGroup = null;
+	byId('dates').hidden = true;
+	preset.value = 'all';
+}
+function navigate(next) {
+	page = next;
+	document.body.dataset.page = page;
+	for (const tab of document.querySelectorAll('[data-tab]')) {
+		if (tab.dataset.tab === page) tab.setAttribute('aria-current', 'page');
+		else tab.removeAttribute('aria-current');
+	}
+	if (page !== 'sessions') previousGroup = null;
+	byId('settings').hidden = page !== 'settings';
+	byId('query').hidden = content.hidden = page === 'settings';
+	panel.resetPages();
+	syncQuery();
+	render();
+	window.scrollTo(0, 0);
+}
+function drill(key, value) {
+	previousGroup = { key, value: query.filters[key], origin: page };
+	setFilter(key, value);
+	navigate('sessions');
+}
+function openSession(target) {
+	const same = row => row.tool === target.tool && row.instance === target.instance && row.session === target.session;
+	const matched = result.sessions.find(same);
+	const { tool, instance, session } = matched;
+	const all = preset.value === 'all' && !query.search && !Object.keys(query.filters).length;
+	function show(row, events, expand) {
+		byId('session-body').replaceChildren(panel.sessionDetails(row, events, expand));
+		sessionDialog.scrollTop = 0;
+	}
+	function expand() {
+		const full = analyze(rows, { filters: { tool, instance, session } });
+		show(full.sessions[0], full.events);
+	}
+	show(matched, result.events.filter(same), all ? null : expand);
+	sessionDialog.showModal();
+}
+function scopeLine(metadata) {
+	const { from, to, timeZone } = metadata;
+	const text = preset.value === 'all' ? '全部历史' : `${dateText(from)} 至 ${dateText(to - 1)}`;
+	const compare = el('select');
+	compare.id = 'compare';
+	options(compare, { '': '不对比', previous: '环比', year: '同比' }, query.compare);
+	compare.disabled = preset.value === 'all';
+	compare.title = compare.disabled ? '请选择有限的日期范围后再对比' : '选择对比区间';
+	compare.onchange = () => { query.compare = compare.value; changed(); };
+	return el('div', 'heading scope', el('p', 'muted', `${text} · ${timeZone}`), el('label', '', '区间对比', compare));
+}
+function reportActions() {
+	const select = el('select');
+	select.id = 'format';
+	options(select, { md: 'Markdown', csv: 'CSV', json: 'JSON' }, format);
+	select.onchange = () => { format = select.value; };
+	function send(save) {
+		if (query.search !== search.value.trim()) changed();
+		return runAction(async () => {
+			const text = report(result, format);
+			const ok = await (save ? monitor.save(format, text) : monitor.copy(text));
+			if (ok) notify(save ? '报告已导出' : '报告已复制');
+			else notify(save ? '未导出报告' : '复制失败，请重试');
+		});
+	}
+	const copy = button('复制报告', () => send(false), '');
+	const save = button('导出报告', () => send(true), 'primary');
+	copy.id = 'copy';
+	save.id = 'save';
+	const line = el('div', 'heading report', el('h2', '', '用量报告'));
+	for (const [key, text] of Object.entries({ today: '日报', week: '周报', month: '月报', custom: '自定义' })) {
+		const item = button(text, () => setPeriod(key), '');
+		item.dataset.report = key;
+		item.setAttribute('aria-pressed', String(key === preset.value));
+		line.append(item);
+	}
+	line.append(el('label', '', '格式', select), copy, save);
+	return line;
+}
+function render() {
+	clearTimeout(searchTimer);
+	query.search = search.value.trim();
+	if (page === 'settings' || !snapshot) return;
+	const span = period();
+	if (!span) {
+		content.replaceChildren(el('p', 'warning', '请填写完整日期，结束日期不能早于开始日期。'));
+		return;
+	}
+	const scope = JSON.stringify([revision, span, query]);
+	if (!result || scope !== lastScope) {
+		result = analyze(rows, { ...span, ...query });
+		lastScope = scope;
+	}
+	const parts = [];
+	const { totals, metadata } = result;
+	if (page === 'reports') parts.push(reportActions());
+	if (['overview', 'stats', 'reports'].includes(page)) {
+		parts.push(scopeLine(metadata), panel.summary(totals), panel.countLine(totals, result.events.length));
+		if (page === 'overview' && result.sessions.length) {
+			parts.push(el('div', 'line activity', `运行中 ${totals.active}　异常 ${totals.failed}`,
+				button('查看会话状态', () => navigate('sessions')), button('查看错误记录', () => navigate('errors'))));
+		}
+		if (query.compare) parts.push(panel.comparison(result));
+		if (page !== 'overview') parts.push(panel.breakdown(totals));
+		if (result.events.length || page !== 'overview') {
+			const trend = panel.trend(result, value => { query.bucket = value; changed(); });
+			const groups = panel.groups(result, page !== 'overview', value => { query.groupBy = value; changed(); }, drill);
+			if (page === 'stats') parts.push(groups, trend);
+			else parts.push(trend, groups);
+		}
+	} else if (page === 'sessions') parts.push(panel.sessions(result, openSession));
+	else if (page === 'errors') parts.push(panel.errors(result, openSession));
+	else if (page === 'evaluation') parts.push(panel.evaluation(result, () => navigate('sessions')));
+	if (!result.events.length) {
+		parts.push(el('div', 'empty', rows.length ? '没有符合条件的事件。' : '本机历史库中暂无事件。',
+			rows.length ? button('清除筛选', () => { reset(); changed(); }) : button('查看数据源', () => navigate('settings'))));
+	}
+	const focus = content.contains(document.activeElement) && document.activeElement.id;
+	content.replaceChildren(...parts);
+	if (focus) byId(focus)?.focus({ preventScroll: true });
+	content.setAttribute('aria-busy', 'false');
+	updateBusy();
+}
+function notify(message) {
+	clearTimeout(noticeTimer);
+	byId('notice').textContent = message;
+	noticeTimer = setTimeout(() => { byId('notice').textContent = ''; }, 3500);
+}
+function updateBusy() {
+	for (const control of document.querySelectorAll('#settings button, #save, #copy')) control.disabled = busy;
+}
+async function runAction(fn) {
+	if (busy) return;
+	busy = true;
+	updateBusy();
+	try { await fn(); }
+	catch { notify('操作未完成，请检查本地权限和采集状态后重试。'); }
+	finally { busy = false; updateBusy(); }
+}
+function updateSources(sources) {
+	byId('sources').replaceChildren(panel.sources(sources, source => runAction(async () => {
+		if (!window.confirm(`停止采集此目录？\n${source.root}`)) return;
+		const removed = await monitor.removeSource(source.tool, source.instance);
+		notify(removed ? '已移除数据源' : '未能移除数据源');
+		await refresh();
+	})));
+	updateBusy();
+}
+function showStatus(status) {
+	if (document.body.dataset.state === status) return;
+	document.body.dataset.state = status;
+	const [title, text] = messages[status];
+	byId('status').textContent = title;
+	const detail = byId('detail');
+	detail.hidden = !text;
+	detail.replaceChildren(text);
+	if (status === 'empty' || status === 'failed') detail.append(button('查看数据源', () => navigate('settings')));
+}
 async function refresh() {
 	clearTimeout(timer);
 	if (document.hidden) return;
-	const { status, count, known, total } = await window.monitor.snapshot().catch(() => ({ status: "stopped" }));
-	document.body.dataset.state = status;
-	const [heading, detail] = messages[status];
-	document.getElementById("status").textContent = heading;
-	document.getElementById("detail").textContent = detail;
-	document.getElementById("count").textContent = display(count);
-	document.getElementById("total").textContent = display(total);
-	document.getElementById("coverage").textContent = count ? display(known) + " / " + display(count) : "—";
-	if (!document.hidden && status !== "stopped") timer = setTimeout(refresh, 2000);
+	if (pending) { again = true; return; }
+	pending = true;
+	try {
+		let next, events;
+		try {
+			next = await monitor.snapshot();
+			if (next.status !== 'stopped' && (!snapshot || next.revision !== revision)) events = await monitor.events();
+		} catch {
+			showStatus('stopped');
+			return;
+		}
+		showStatus(next.status);
+		if (next.status === 'stopped') return;
+		if (!snapshot || JSON.stringify(next.sources) !== JSON.stringify(snapshot.sources)) updateSources(next.sources);
+		for (const name of ['hud', 'quick']) byId(`toggle-${name}`).setAttribute('aria-checked', String(next[name]));
+		snapshot = next;
+		if (events) {
+			rows = events;
+			revision = next.revision;
+			filterValues = null;
+			if (!filters.hidden) syncQuery();
+		}
+		// Relative periods roll over at local midnight even without new events.
+		if (events || (result && period()?.from !== result.metadata.from)) render();
+	} finally {
+		pending = false;
+		if (!document.hidden) timer = setTimeout(refresh, again ? 0 : 2000);
+		again = false;
+	}
 }
-document.addEventListener("visibilitychange", refresh);
+
+options(byId('filter-tool'), { '': '全部工具', ...tools, '未知': '未知' }, '');
+options(byId('source-tool'), tools, 'omp');
+for (const [key, title] of Object.entries(dimensions)) {
+	if (key === 'tool') continue;
+	const select = el('select');
+	select.id = `filter-${key}`;
+	select.onchange = () => { setFilter(key, select.value); changed(); };
+	filters.append(el('label', '', title, select));
+}
+for (const tab of document.querySelectorAll('[data-tab]')) tab.onclick = () => navigate(tab.dataset.tab);
+byId('status').onclick = () => navigate('settings');
+byId('filter-tool').onchange = event => { setFilter('tool', event.target.value); changed(); };
+byId('filter-toggle').onclick = () => { filters.hidden = !filters.hidden; syncQuery(); };
+byId('reset').onclick = () => { reset(); changed(); };
+preset.onchange = () => setPeriod(preset.value);
+byId('from').onchange = byId('to').onchange = changed;
+search.oninput = event => {
+	clearTimeout(searchTimer);
+	if (!event.isComposing) searchTimer = setTimeout(changed, 180);
+};
+search.onkeydown = event => { if (event.key === 'Enter' && !event.isComposing) changed(); };
+byId('close-session').onclick = () => sessionDialog.close();
+byId('close-event').onclick = () => byId('event-dialog').close();
+byId('add-source').onclick = () => runAction(async () => {
+	const added = await monitor.addSource(byId('source-tool').value);
+	notify(added ? '已添加目录' : '未添加目录。请选择可读且与现有来源不重叠的目录。');
+	await refresh();
+});
+byId('rebuild').onclick = () => runAction(async () => {
+	if (!window.confirm('重新扫描所有已接入的目录并重建索引？')) return;
+	notify('正在重建索引…');
+	notify(await monitor.rebuild() ? '已重建索引' : '部分来源未能重建，请查看来源状态。');
+	await refresh();
+});
+for (const [name, toggle] of [['hud', monitor.toggleHud], ['quick', monitor.toggleQuick]]) {
+	const node = byId(`toggle-${name}`);
+	node.onclick = () => runAction(async () => {
+		node.setAttribute('aria-checked', String(await toggle()));
+		await refresh();
+	});
+}
+monitor.onFilter(tool => {
+	byId('event-dialog').close();
+	sessionDialog.close();
+	reset(tool);
+	setPeriod('today');
+	navigate('stats');
+	void refresh();
+});
+document.addEventListener('visibilitychange', refresh);
 void refresh();

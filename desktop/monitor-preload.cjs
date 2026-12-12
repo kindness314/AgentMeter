@@ -1,2 +1,13 @@
 const { contextBridge, ipcRenderer } = require("electron");
-contextBridge.exposeInMainWorld("monitor", { snapshot: () => ipcRenderer.invoke("monitor:snapshot") });
+contextBridge.exposeInMainWorld("monitor", {
+	snapshot: () => ipcRenderer.invoke("monitor:snapshot"),
+	events: () => ipcRenderer.invoke("monitor:events"),
+	addSource: tool => ipcRenderer.invoke("monitor:add", tool),
+	removeSource: (tool, instance) => ipcRenderer.invoke("monitor:remove", tool, instance),
+	rebuild: () => ipcRenderer.invoke("monitor:rebuild"),
+	save: (format, text) => ipcRenderer.invoke("monitor:save", format, text),
+	copy: text => ipcRenderer.invoke("monitor:copy", text),
+	toggleHud: () => ipcRenderer.invoke("monitor:hud"),
+	toggleQuick: () => ipcRenderer.invoke("monitor:quick"),
+	onFilter(callback) { ipcRenderer.on("monitor:filter", (_, tool) => callback(tool)); },
+});

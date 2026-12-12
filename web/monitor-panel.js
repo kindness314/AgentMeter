@@ -1,0 +1,289 @@
+export const tools = {
+	omp: 'omp', codex: 'Codex', claude: 'Claude Code', opencode: 'OpenCode', gemini: 'Gemini CLI',
+	cursor: 'Cursor', antigravity: 'Antigravity', pi: 'Pi', dsh: 'dsh',
+};
+export const dimensions = {
+	tool: '工具', instance: '实例', project: '项目', model: '模型', provider: '供应商', access: '接入方式',
+	protocol: '请求协议', origin: '调用来源', entry: '使用入口', sessionType: '会话类型', status: '会话状态',
+	errorClass: '错误分类', kind: '事件类型', amountType: '费用类型', currency: '币种', metering: '计量口径',
+};
+export const statuses = { active: '运行中', waiting: '等待中', completed: '已完成', failed: '异常', exited: '已退出', unknown: '未知' };
+const sessionType = { main: '主会话', child: '子任务' };
+const labels = {
+	tool: tools, status: statuses, origin: sessionType, sessionType,
+	kind: { ...statuses, usage: '用量', session: '会话记录', error: '请求错误', tool: '工具调用', tool_error: '工具错误' },
+	errorClass: { rate_limit: '限流', quota: '配额', auth: '认证', network: '网络', context: '上下文', model: '模型', service: '服务', tool: '工具', interrupted: '中断', unknown: '未知' },
+	amountType: { actual: '实际金额', estimated: '估算金额', subscription: '订阅等价' },
+	entry: { terminal: '终端', ide: 'IDE', desktop: '桌面应用', cli: '命令行' },
+	outcome: { recovered: '重试已恢复', failed: '最终失败', unknown: '结果未知' },
+};
+const number = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 3 });
+const money = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 12 });
+const percent = new Intl.NumberFormat('zh-CN', { style: 'percent', maximumFractionDigits: 2 });
+const stamp = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeStyle: 'medium', hour12: false });
+const num = value => value == null ? '—' : number.format(value);
+const rate = value => value == null ? '—' : percent.format(value);
+const coverage = stats => stats.count ? `${num(stats.known)} / ${num(stats.count)}` : '—';
+export const time = value => value == null ? '—' : stamp.format(value);
+export function display(key, value) {
+	if (value == null || value === '') return '未知';
+	return Object.hasOwn(labels[key] ?? {}, value) ? labels[key][value] : value;
+}
+
+// All source metadata, including paths and event IDs, is inserted as text.
+export function el(tag, className, ...children) {
+	const node = document.createElement(tag);
+	if (className) node.className = className;
+	node.append(...children);
+	return node;
+}
+export function button(text, action, className = 'link') {
+	const node = el('button', className, text);
+	node.addEventListener('click', action);
+	return node;
+}
+export function options(select, choices, value) {
+	select.replaceChildren(...Object.entries(choices).map(([key, text]) => new Option(text, key)));
+	select.value = value;
+}
+function control(id, title, choices, value, change) {
+	const select = el('select');
+	select.id = id;
+	options(select, choices, value);
+	select.onchange = () => change(select.value);
+	return el('label', '', title, select);
+}
+const heading = (title, ...controls) => el('div', 'heading', el('h2', '', title), ...controls);
+const note = text => el('p', 'muted', text);
+const numeric = value => el('span', 'numeric', value);
+const state = (key, value) => el('span', ['active', 'recovered'].includes(value) ? 'good' : value === 'failed' ? 'bad' : 'muted', display(key, value));
+function pairs(items, className = 'pairs') {
+	return el('dl', className, ...items.map(([name, value, id]) => {
+		const dd = el('dd', '', value);
+		if (id) dd.id = id;
+		return el('div', '', el('dt', '', name), dd);
+	}));
+}
+function clipped(value) {
+	const node = el('span', 'clip', value ?? '未知');
+	node.title = node.textContent;
+	return node;
+}
+function table(title, headers, rows) {
+	const node = el('table', '',
+		el('thead', '', el('tr', '', ...headers.map((name, i) => el('th', rows[0][i].className === 'numeric' ? 'right' : '', name)))),
+		el('tbody', '', ...rows.map(row => el('tr', '', ...row.map(cell => el('td', '', cell))))));
+	node.setAttribute('aria-label', title);
+	return el('div', 'scroll', node);
+}
+
+// Keep the DOM bounded when a source has years of history.
+const pages = new Map();
+export function resetPages() { pages.clear(); }
+function list(title, headers, rows, cells, size = 30) {
+	const container = el('div', 'list');
+	const last = Math.ceil(rows.length / size) - 1;
+	function show(page) {
+		pages.set(title, page);
+		const start = page * size;
+		const visible = [];
+		for (let index = start; index < Math.min(start + size, rows.length); index++) visible.push(cells(rows[index], index));
+		container.replaceChildren(table(title, headers, visible));
+		if (!last) return;
+		function move(next) {
+			show(next);
+			container.scrollIntoView({ block: 'start' });
+		}
+		const back = button('上一页', () => move(page - 1), '');
+		const next = button('下一页', () => move(page + 1), '');
+		back.disabled = page === 0;
+		next.disabled = page === last;
+		container.append(el('div', 'pager', `第 ${num(start + 1)}–${num(start + visible.length)} 条，共 ${num(rows.length)} 条`, back, next));
+	}
+	if (rows.length) show(Math.min(pages.get(title) ?? 0, last));
+	else container.append(note('当前范围没有记录。'));
+	return container;
+}
+
+export function summary(stats) {
+	return pairs([
+		['已知 Token 总量', num(stats.total), 'total'], ['请求次数', num(stats.requests)],
+		['有活动的主会话', num(stats.sessions)], ['确认新开的主会话', num(stats.newSessions)],
+		['子任务', num(stats.children)], ['请求错误率', rate(stats.errorRate)],
+	], 'metrics');
+}
+export function countLine(stats, eventCount) {
+	const known = numeric(coverage(stats));
+	known.id = 'coverage';
+	const count = numeric(num(eventCount));
+	count.id = 'count';
+	return el('div', 'line footnote', 'Token 总量已知的用量记录', known, '事件数', count, '缺失值以「—」表示');
+}
+const measures = [
+	['total', 'Token 总量'], ['requests', '请求'], ['input', '输入'], ['output', '输出'],
+	['cacheRead', '缓存读取'], ['cacheWrite', '缓存写入'], ['speed', '输出 Token/秒'],
+];
+function amounts(stats, type) {
+	const text = stats.costs.filter(cost => cost.amountType === type)
+		.map(cost => `${cost.currency ?? '未知币种'} ${money.format(cost.amount)}`).join(' · ');
+	return text || '—';
+}
+const costHeaders = [...Object.values(labels.amountType), '未计价记录'];
+const costCells = stats => [...Object.keys(labels.amountType).map(type => numeric(amounts(stats, type))), numeric(num(stats.unpriced))];
+export function breakdown(stats) {
+	return el('section', '', heading('用量与费用'),
+		pairs(measures.slice(2).map(([key, title]) => [title, num(stats[key])]), 'metrics compact'),
+		table('费用明细', costHeaders, [costCells(stats)]),
+		note('总量遵循来源计量口径，缓存读写单列。不同币种与费用类型分别展示。'));
+}
+export function comparison(result) {
+	const previous = result.comparison;
+	if (!previous) return note('对比区间不可用。');
+	const { comparisonRange, compare } = result.metadata;
+	const title = compare === 'year' ? '上年同期' : '上一周期';
+	return el('section', '', heading(title), note(`${time(comparisonRange.from)} 至 ${time(comparisonRange.to - 1)}`),
+		table('区间对比', ['区间', 'Token 总量', '请求', '主会话', '子任务', '请求错误率', ...costHeaders],
+			[result.totals, previous].map((stats, i) => [i ? title : '当前区间', ...[stats.total, stats.requests, stats.sessions, stats.children].map(v => numeric(num(v))), numeric(rate(stats.errorRate)), ...costCells(stats)])));
+}
+function timeline(rows) {
+	const root = el('div', 'timeline');
+	const size = 60;
+	const last = Math.ceil(rows.length / size) - 1;
+	function draw(page) {
+		pages.set('trend', page);
+		const end = rows.length - page * size;
+		const points = rows.slice(Math.max(0, end - size), end);
+		const max = Math.max(...points.map(item => item.total ?? 0));
+		const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+		svg.setAttribute('viewBox', '0 0 900 108');
+		svg.setAttribute('preserveAspectRatio', 'none');
+		svg.setAttribute('aria-hidden', 'true');
+		const step = 900 / points.length;
+		const width = Math.min(64, step * 0.74);
+		const inspect = point => `${point.key} · 已知 Token ${num(point.total)} · 请求 ${num(point.requests)}`;
+		const readout = el('span', 'readout', inspect(points.at(-1)));
+		points.forEach((point, i) => {
+			const rect = document.createElementNS(svg.namespaceURI, 'rect');
+			const height = point.total && max ? Math.max(1, point.total / max * 106) : 0;
+			rect.setAttribute('x', step * (i + 0.5) - width / 2);
+			rect.setAttribute('y', 108 - height);
+			rect.setAttribute('width', width);
+			rect.setAttribute('height', height);
+			rect.onpointerenter = () => { readout.textContent = inspect(point); };
+			svg.append(rect);
+		});
+		const line = el('div', 'line', readout);
+		if (points.length > 1) line.append(el('span', 'muted', '仅列有记录的时段'));
+		if (last) {
+			const older = button('更早', () => draw(page + 1));
+			const newer = button('更新', () => draw(page - 1));
+			older.disabled = page === last;
+			newer.disabled = page === 0;
+			line.append(older, newer);
+		}
+		const scale = el('div', 'scale', el('span', '', points[0].key));
+		if (points.length > 1) scale.append(el('span', '', points.at(-1).key));
+		line.append(el('span', 'muted', `峰值 ${num(max)}`));
+		root.replaceChildren(line, svg, scale);
+	}
+	draw(Math.min(pages.get('trend') ?? 0, last));
+	return root;
+}
+export function trend(result, change) {
+	const { trend: rows, metadata } = result;
+	const section = el('section', '', heading('Token 趋势', control('bucket', '按', { hour: '小时', day: '天', week: '周', month: '月' }, metadata.bucket, change)));
+	if (!rows.length) return section;
+	if (rows.some(row => row.total > 0)) section.append(timeline(rows));
+	else section.append(note(result.totals.known ? '已知用量为零。' : '当前范围没有已知用量。'));
+	const details = el('details', '', el('summary', '', '查看各时段明细'));
+	details.ontoggle = () => {
+		if (details.open && details.childElementCount === 1) details.append(list('时段明细', ['时段', ...measures.map(([, label]) => label), ...costHeaders], rows,
+			row => [row.key, ...measures.map(([key]) => numeric(num(row[key]))), ...costCells(row)]));
+	};
+	section.append(details);
+	return section;
+}
+export function groups(result, full, change, drill) {
+	const key = result.metadata.groupBy;
+	const headers = [dimensions[key], 'Token 总量', '请求', '主会话', '子任务', '用量覆盖', '请求错误率'];
+	if (full) headers.push(...measures.slice(2).map(([, label]) => label), ...costHeaders);
+	return el('section', '', heading('分组明细', control('groupBy', '分组依据', dimensions, key, change)),
+		list('分组明细', headers, result.groups, row => {
+			const link = button(display(key, row.key), () => drill(key, row.key), 'link clip');
+			link.title = `查看会话 · ${link.textContent}`;
+			link.dataset.group = row.key;
+			const cells = [link, numeric(num(row.total)), numeric(num(row.requests)), numeric(num(row.sessions)), numeric(num(row.children)), numeric(coverage(row)), numeric(rate(row.errorRate))];
+			if (full) cells.push(...measures.slice(2).map(([field]) => numeric(num(row[field]))), ...costCells(row));
+			return cells;
+		}));
+}
+
+function sessionLink(row, open) {
+	const node = button(row.session, () => open(row), 'link clip');
+	node.title = row.session;
+	node.dataset.session = row.session;
+	return node;
+}
+function eventLink(row) {
+	const node = button(time(row.time), () => openEvent(row));
+	node.dataset.event = row.id;
+	node.title = '查看事件详情';
+	return node;
+}
+export function sessions(result, open) {
+	const stats = result.totals;
+	return el('section', '', heading('会话记录'),
+		pairs([['主会话', num(stats.sessions)], ['确认新开的主会话', num(stats.newSessions)], ['子任务', num(stats.children)], ['类型未知', num(stats.unknownSessions)], ['运行中', num(stats.active)], ['异常', num(stats.failed)]], 'metrics compact'),
+		note('状态以明确的来源记录为准。选择会话可查看关联事件和父子关系。'),
+		list('会话记录', ['会话', '工具', '项目', '类型', '状态', '状态证据时间', 'Token 总量', '请求', '最后活动', '首次记录', '实例'], result.sessions,
+			row => [sessionLink(row, open), display('tool', row.tool), clipped(row.project), display('sessionType', row.sessionType), state('status', row.status), time(row.statusTime), numeric(num(row.total)), numeric(num(row.requests)), time(row.lastTime), time(row.startTime), clipped(row.instance)]));
+}
+export function errors(result, open) {
+	const stats = result.totals;
+	return el('section', '', heading('错误记录'),
+		pairs([['请求错误率', rate(stats.errorRate)], ['请求错误 / 尝试', `${num(stats.errorCount)} / ${num(stats.requests)}`], ['重试已恢复', num(stats.recovered)], ['最终失败', num(stats.finalFailures)], ['结果未知', num(stats.unresolved)]], 'metrics compact'),
+		note('请求尝试包含用量和请求错误记录。工具错误单独列出，不计入请求错误率。选择时间查看事件证据。'),
+		list('错误记录', ['时间', '分类', '结果', '工具', '会话', '请求', '尝试序号', '类型', '结果证据时间'], result.errors,
+			row => [eventLink(row), display('errorClass', row.errorClass), state('outcome', row.outcome), display('tool', row.tool), sessionLink(row, open), clipped(row.request), num(row.attempt), display('kind', row.kind), time(row.evidenceTime)]));
+}
+export function evaluation(result, open) {
+	return el('section', '', heading('会话指标'),
+		pairs(result.evaluation.map(item => [item.title, item.detail]), 'evaluation'),
+		heading('指标依据', button('查看相关会话', open)), events(result.events, '指标事件'));
+}
+export function events(rows, title = '会话事件') {
+	return list(title, ['时间', '事件', '模型', 'Token 总量', '请求', '会话', '供应商', '计量口径'], rows,
+		row => [eventLink(row), display('kind', row.kind), clipped(row.model), numeric(num(row.total)), clipped(row.request), clipped(row.session), clipped(row.provider), clipped(row.metering)], 20);
+}
+export function sessionDetails(row, rows, expand) {
+	pages.delete('会话事件');
+	return el('section', '', pairs([
+		['会话', row.session], ['工具', display('tool', row.tool)], ['实例', row.instance], ['项目', row.project ?? '未知'],
+		['类型', display('sessionType', row.sessionType)], ['父会话', row.parent ?? '—'], ['状态', state('status', row.status)], ['状态证据时间', time(row.statusTime)],
+		['首次记录', time(row.startTime)], ['最后活动', time(row.lastTime)], ['Token 总量', num(row.total)], ['请求', num(row.requests)],
+	]), heading(expand ? '匹配的事件' : '全部会话事件', expand ? button('查看完整会话', expand) : ''), events(rows));
+}
+function openEvent(row) {
+	const dialog = document.getElementById('event-dialog');
+	document.getElementById('event-body').replaceChildren(pairs([
+		['事件标识', row.id], ['时间', time(row.time)], ['会话', row.session], ['父会话', row.parent ?? '—'],
+		['请求', row.request ?? '—'], ['尝试序号', num(row.attempt)],
+		...Object.entries(dimensions).filter(([key]) => key !== 'sessionType' && key !== 'status').map(([key, label]) => [label, display(key, row[key])]),
+		...measures.filter(([key]) => !['requests', 'speed'].includes(key)).map(([key, label]) => [label, num(row[key])]),
+		['耗时（毫秒）', num(row.durationMs)], ['金额', row.amount == null ? '—' : money.format(row.amount)],
+	]));
+	dialog.showModal();
+	dialog.scrollTop = 0;
+}
+
+const sourceStates = { active: '正在采集', empty: '暂无记录', scanning: '扫描中', missing: '未发现目录', failed: '读取失败' };
+export function sources(rows, remove) {
+	if (!rows.length) return note('未发现工具目录。选择工具后点击「添加目录」可接入本机历史。');
+	return table('数据源状态', ['工具 / 实例', '状态 / 最近成功', '目录 / 采集能力', '操作'], rows.map(source => {
+		const action = source.custom ? button('移除', () => remove(source)) : el('span', 'muted', '自动发现');
+		if (source.custom) action.dataset.remove = source.instance;
+		return [el('div', '', display('tool', source.tool), note(source.instance)),
+			el('div', '', el('span', source.status === 'failed' ? 'bad' : source.status === 'active' ? 'good' : '', sourceStates[source.status] ?? '未知'), note(time(source.lastSuccess))),
+			el('div', 'path', source.root, note(source.capabilities.join('、') || '尚无能力信息'), source.error ? el('p', 'bad', source.error) : ''), action];
+	}));
+}
