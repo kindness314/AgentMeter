@@ -1,0 +1,323 @@
+const unknown = '未知';
+const endOfTime = 8640000000000000;
+const dimensions = new Set(['tool', 'instance', 'session', 'id', 'kind', 'project', 'parent', 'request', 'model',
+	'provider', 'access', 'protocol', 'origin', 'entry', 'errorClass', 'metering', 'amountType', 'currency', 'status', 'sessionType',
+	'attempt', 'time', 'input', 'output', 'cacheRead', 'cacheWrite', 'total', 'durationMs', 'amount']);
+const states = new Set(['active', 'waiting', 'completed', 'exited', 'failed', 'unknown']);
+const measures = ['input', 'output', 'cacheRead', 'cacheWrite', 'total'];
+const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+
+export function range(preset, now = Date.now()) {
+	const date = new Date(now);
+	const y = date.getFullYear(), m = date.getMonth(), d = date.getDate();
+	const monday = d - (date.getDay() + 6) % 7;
+	const day = n => new Date(y, m, n).getTime();
+	switch (preset) {
+		case 'today': return { from: day(d), to: day(d + 1) };
+		case 'yesterday': return { from: day(d - 1), to: day(d) };
+		case '7d': return { from: day(d - 6), to: day(d + 1) };
+		case '30d': return { from: day(d - 29), to: day(d + 1) };
+		case 'week': return { from: day(monday), to: day(monday + 7) };
+		case 'lastWeek': return { from: day(monday - 7), to: day(monday) };
+		case 'month': return { from: day(1), to: new Date(y, m + 1, 1).getTime() };
+		case 'lastMonth': return { from: new Date(y, m - 1, 1).getTime(), to: day(1) };
+		case 'year': return { from: new Date(y, 0, 1).getTime(), to: new Date(y + 1, 0, 1).getTime() };
+		case 'all': return { from: 0, to: endOfTime };
+		default: throw new RangeError('未知统计周期');
+	}
+}
+
+function comparisonPeriod(from, to, compare) {
+	if (!compare || to === endOfTime || to <= from) return null;
+	const a = new Date(from), b = new Date(to);
+	const calendarDay = date => Date.UTC(date.getFullYear(), date.getMonth(), date.getDate());
+	const days = (calendarDay(b) - calendarDay(a)) / 86400000;
+	if (compare === 'year') {
+		for (const date of [a, b]) {
+			const month = date.getMonth();
+			date.setFullYear(date.getFullYear() - 1);
+			if (date.getMonth() !== month) date.setDate(0);
+		}
+		if (a.getTime() === b.getTime()) b.setDate(b.getDate() + 1);
+		return { from: a.getTime(), to: b.getTime() };
+	}
+	if (a.getDate() === 1 && b.getDate() === 1 && days > 0) {
+		const months = (b.getFullYear() - a.getFullYear()) * 12 + b.getMonth() - a.getMonth();
+		a.setMonth(a.getMonth() - months);
+	} else if (days && a.getHours() === b.getHours() && a.getMinutes() === b.getMinutes()) {
+		a.setDate(a.getDate() - days);
+	} else return { from: from - (to - from), to: from };
+	return { from: a.getTime(), to: from };
+}
+
+function dateLabel(time, bucket) {
+	const d = new Date(time);
+	if (bucket === 'week') d.setDate(d.getDate() - (d.getDay() + 6) % 7);
+	const pad = n => String(n).padStart(2, '0');
+	const month = `${d.getFullYear()}-${pad(d.getMonth() + 1)}`;
+	if (bucket === 'month') return month;
+	const day = `${month}-${pad(d.getDate())}`;
+	if (bucket !== 'hour') return day;
+	const offset = -d.getTimezoneOffset();
+	return `${day} ${pad(d.getHours())}:00 ${offset < 0 ? '-' : '+'}${pad(Math.floor(Math.abs(offset) / 60))}:${pad(Math.abs(offset) % 60)}`;
+}
+
+function accumulator(from) {
+	return {
+		from, seen: new Set(), output: 0, milliseconds: 0, stats: {
+			count: 0, known: 0, total: null, input: null, output: null, cacheRead: null, cacheWrite: null,
+			requests: 0, active: 0, failed: 0, sessions: 0, children: 0, newSessions: 0, unknownSessions: 0,
+			speed: null, errorRate: null, errorCount: 0, recovered: 0, finalFailures: 0, unresolved: 0, costs: [], unpriced: 0,
+		},
+	};
+}
+
+function add(target, row, session, outcome, status = session.status) {
+	const s = target.stats;
+	if (!target.seen.has(session)) {
+		target.seen.add(session);
+		if (session.sessionType === 'main') {
+			s.sessions++;
+			if (session.createdAt != null && session.createdAt >= target.from) s.newSessions++;
+		} else if (session.sessionType === 'child') s.children++;
+		else s.unknownSessions++;
+		if (status === 'active') s.active++;
+		if (status === 'failed') s.failed++;
+	}
+	if (row.kind !== 'error' && row.kind !== 'usage') return;
+	s.requests++;
+	if (row.kind === 'error') {
+		s.errorCount++;
+		if (outcome === 'recovered') s.recovered++;
+		else if (outcome === 'failed') s.finalFailures++;
+		else s.unresolved++;
+	}
+	s.errorRate = s.errorCount / s.requests;
+	if (row.kind !== 'usage') return;
+	s.count++;
+	if (row.total != null) s.known++;
+	// Source totals already encode each adapter's cache and reasoning conventions.
+	for (const field of measures) if (row[field] != null) s[field] = (s[field] ?? 0) + row[field];
+	if (row.output != null && row.durationMs > 0) {
+		target.output += row.output;
+		target.milliseconds += row.durationMs;
+		s.speed = target.output * 1000 / target.milliseconds;
+	}
+	const { amount, amountType, currency } = row;
+	if (amount == null || !currency || !amountType) s.unpriced++;
+	else {
+		const cost = s.costs.find(c => c.currency === currency && c.amountType === amountType);
+		if (cost) cost.amount += amount;
+		else s.costs.push({ currency, amountType, amount });
+	}
+}
+
+function sessionKey(row) {
+	return JSON.stringify([row.tool, row.instance, row.session]);
+}
+
+function field(row, session, name) {
+	const value = name === 'status' || name === 'sessionType' ? session[name] : row[name] ?? session[name];
+	return value == null || value === '' ? unknown : String(value);
+}
+
+function select(rows, options, summaryOnly) {
+	const { from, to, groupBy, bucket, filters, search } = options;
+	const criteria = Object.entries(filters);
+	const histories = new Map(), stateAtBucket = new Map();
+	const candidates = [];
+	for (const row of rows) {
+		if (row.time >= to) continue;
+		const key = sessionKey(row);
+		let session = histories.get(key);
+		if (!session) {
+			session = { tool: row.tool, instance: row.instance, session: row.session, startTime: row.time, lastTime: row.time,
+				project: null, parent: null, sessionType: unknown, status: 'unknown', statusTime: null };
+			histories.set(key, session);
+		}
+		session.startTime = Math.min(session.startTime, row.time);
+		session.lastTime = Math.max(session.lastTime, row.time);
+		session.project ??= row.project ?? null;
+		session.parent ??= row.parent ?? null;
+		if (row.kind === 'session' && !row.id.startsWith('modified:')) session.createdAt = Math.min(session.createdAt ?? row.time, row.time);
+		if (row.origin === 'child') session.sessionType = 'child';
+		else if (row.origin === 'main' && session.sessionType !== 'child') session.sessionType = 'main';
+		if (states.has(row.kind) && (session.statusTime == null || row.time >= session.statusTime)) {
+			session.status = row.kind;
+			session.statusTime = row.time;
+		}
+		if (row.time >= from) candidates.push(row);
+		else if (!summaryOnly && states.has(row.kind) && row.time >= (stateAtBucket.get(session)?.time ?? -Infinity)) {
+			stateAtBucket.set(session, row);
+		}
+	}
+	for (const session of histories.values()) {
+		if (session.sessionType === unknown && session.parent) session.sessionType = 'child';
+	}
+	candidates.sort((a, b) => a.time - b.time);
+	// Index outcomes before filtering: an error-only drilldown must retain recovery evidence.
+	const outcomes = new Map(), pending = new Map();
+	for (const row of candidates) {
+		if (!row.request || !['error', 'usage', 'failed'].includes(row.kind)) continue;
+		const key = JSON.stringify([row.tool, row.instance, row.session, row.request]);
+		if (row.kind === 'error') {
+			if (!pending.has(key)) pending.set(key, []);
+			pending.get(key).push(row);
+		} else if (pending.has(key)) {
+			const attempts = pending.get(key);
+			let remaining = 0;
+			for (const error of attempts) {
+				const sameAttempt = row.kind === 'usage' && row.attempt != null && error.attempt != null && row.attempt <= error.attempt;
+				if (row.time <= error.time || sameAttempt) attempts[remaining++] = error;
+				else outcomes.set(error, row);
+			}
+			if (remaining) attempts.length = remaining;
+			else pending.delete(key);
+		}
+	}
+	const total = accumulator(from), groups = new Map(), trend = new Map(), sessions = new Map();
+	const events = [], errors = [];
+	const query = search.toLowerCase();
+	for (const row of candidates) {
+		const session = histories.get(sessionKey(row));
+		if (!summaryOnly && states.has(row.kind)) {
+			const point = trend.get(dateLabel(row.time, bucket));
+			if (point?.seen.has(session)) {
+				const previous = stateAtBucket.get(session)?.kind;
+				if (previous === 'active' || previous === 'failed') point.stats[previous]--;
+				if (row.kind === 'active' || row.kind === 'failed') point.stats[row.kind]++;
+			}
+			stateAtBucket.set(session, row);
+		}
+		if (criteria.some(([name, value]) => field(row, session, name) !== value)) continue;
+		if (query) {
+			let matched = false;
+			for (const name of dimensions) {
+				if (field(row, session, name).toLowerCase().includes(query)) { matched = true; break; }
+			}
+			if (!matched) continue;
+		}
+		const evidence = outcomes.get(row);
+		const outcome = evidence?.kind === 'usage' ? 'recovered' : evidence?.kind === 'failed' ? 'failed' : 'unknown';
+		add(total, row, session, outcome);
+		if (summaryOnly) continue;
+		events.push(row);
+		if (row.kind === 'error' || row.kind === 'tool_error') {
+			errors.push({ ...row, recovered: outcome === 'recovered', outcome, evidenceTime: evidence?.time ?? null });
+		}
+		const key = field(row, session, groupBy);
+		if (!groups.has(key)) groups.set(key, accumulator(from));
+		add(groups.get(key), row, session, outcome);
+		const date = dateLabel(row.time, bucket);
+		if (!trend.has(date)) {
+			const d = new Date(row.time);
+			const start = bucket === 'hour' ? row.time - (d.getMinutes() * 60000 + d.getSeconds() * 1000 + d.getMilliseconds())
+				: range(bucket === 'day' ? 'today' : bucket, row.time).from;
+			trend.set(date, accumulator(Math.max(from, start)));
+		}
+		add(trend.get(date), row, session, outcome, stateAtBucket.get(session)?.kind ?? 'unknown');
+		if (!sessions.has(session)) sessions.set(session, accumulator(from));
+		add(sessions.get(session), row, session, outcome);
+	}
+	if (summaryOnly) return total.stats;
+	const series = map => Array.from(map, ([key, value]) => ({ key, ...value.stats }));
+	return { totals: total.stats, events, errors, groups: series(groups), trend: series(trend),
+		sessions: Array.from(sessions, ([session, value]) => ({ ...session, ...value.stats })).sort((a, b) => b.lastTime - a.lastTime) };
+}
+
+function evaluate({ totals, events, sessions }, from) {
+	let toolFailures = 0, tools = 0, timed = 0, speedSamples = 0, cached = 0, cacheSamples = 0;
+	let busyMs = 0, coveredFrom = Infinity, retries = 0, identified = 0;
+	const requests = new Set(), attempts = new Set();
+	let missingRequest = 0;
+	// Walk backwards so overlapping request intervals from concurrent sessions count once.
+	for (let i = events.length - 1; i >= 0; i--) {
+		const row = events[i];
+		if (row.kind === 'tool_error') toolFailures++;
+		if (row.kind === 'tool' || row.kind === 'tool_error') tools++;
+		if (row.kind !== 'usage' && row.kind !== 'error') continue;
+		if (row.request) {
+			const key = JSON.stringify([row.tool, row.instance, row.session, row.request]);
+			const attempt = row.attempt == null ? null : `${key}:${row.attempt}`;
+			if (!attempt || !attempts.has(attempt)) {
+				identified++;
+				if (requests.has(key)) retries++;
+				requests.add(key);
+				if (attempt) attempts.add(attempt);
+			}
+		} else missingRequest++;
+		if (row.durationMs > 0) {
+			timed++;
+			const start = Math.max(from, row.time - row.durationMs);
+			busyMs += Math.max(0, Math.min(row.time, coveredFrom) - start);
+			coveredFrom = Math.min(coveredFrom, start);
+			if (row.kind === 'usage' && row.output != null) speedSamples++;
+		}
+		if (row.kind === 'usage' && row.cacheRead != null) {
+			cacheSamples++;
+			if (row.cacheRead > 0) cached++;
+		}
+	}
+	const ratio = (n, d) => d ? `${n}/${d}（${(100 * n / d).toFixed(1)}%）` : '未知（分母为 0）';
+	const peak = sessions.reduce((best, s) => s.total != null && (!best || s.total > best.total) ? s : best, null);
+	return [
+		{ title: '请求活跃时长', detail: `${timed ? (busyMs / 1000).toFixed(1) + ' 秒' : unknown}，按结束时间和耗时合并重叠区间，覆盖 ${timed}/${totals.requests} 次尝试` },
+		{ title: '重试率', detail: `同一会话重复请求标识的额外尝试 ${ratio(retries, identified)}，已知尝试编号去重，缺少请求标识 ${missingRequest} 条` },
+		{ title: '请求错误率', detail: `错误尝试占用量和错误记录 ${ratio(totals.errorCount, totals.requests)}，恢复 ${totals.recovered}，确认失败 ${totals.finalFailures}，结果未知 ${totals.unresolved}` },
+		{ title: '缓存读取', detail: `有缓存读取的用量记录占已知记录 ${ratio(cached, cacheSamples)}，缺失 ${totals.count - cacheSamples} 条` },
+		{ title: '工具失败率', detail: `工具错误占工具结果 ${ratio(toolFailures, tools)}` },
+		{ title: '输出速度', detail: `${totals.speed == null ? unknown : totals.speed.toFixed(2) + ' Token/秒'}，已知输出总数除以对应耗时，覆盖 ${speedSamples}/${totals.count} 条` },
+		{ title: '子任务占比', detail: `子任务占类型已知的会话 ${ratio(totals.children, totals.sessions + totals.children)}，未知 ${totals.unknownSessions} 个` },
+		{ title: '异常消耗排查', detail: peak ? `最高用量会话 ${peak.tool} · ${peak.instance} · ${peak.session}，占已知总量 ${ratio(peak.total, totals.total)}，缺失 ${totals.count - totals.known} 条` : '未知，缺少总量记录' },
+	];
+}
+
+export function analyze(rows, options = {}) {
+	const { from = 0, to = endOfTime, filters = {}, search = '', groupBy = 'tool', bucket = 'day', compare = null } = options;
+	const comparisonRange = comparisonPeriod(from, to, compare);
+	const metadata = { from, to, timeZone: zone, filters: Object.fromEntries(Object.entries(filters).filter(([k, v]) => dimensions.has(k) && v)),
+		groupBy: dimensions.has(groupBy) ? groupBy : 'tool', bucket, compare, comparisonRange, search: search.trim() };
+	const result = select(rows, metadata, false);
+	const comparison = comparisonRange ? select(rows, { ...metadata, ...comparisonRange }, true) : null;
+	return { ...result, comparison, metadata, evaluation: evaluate(result, from) };
+}
+
+const columns = {
+	count: '用量记录', known: '总量已知', total: '总 Token', input: '输入', output: '输出', cacheRead: '缓存读', cacheWrite: '缓存写',
+	requests: '请求尝试', errorCount: '请求错误', recovered: '恢复', finalFailures: '确认失败', unresolved: '结果未知', errorRate: '错误率（比例）',
+	active: '活跃', failed: '异常', sessions: '主会话', children: '子任务', newSessions: '新主会话', unknownSessions: '类型未知',
+	speed: '输出 Token/秒', unpriced: '费用未覆盖', costs: '分币种费用',
+};
+
+export function report(result, format) {
+	const { metadata, totals, groups, trend, comparison } = result;
+	const scope = { ...metadata, search: metadata.search ? '已应用（隐藏关键词）' : '无', missing: '未知（JSON 为 null），数值仅合计已知项，区间不含结束时间' };
+	// Export aggregate tables only. No event payloads, session details or free-text queries.
+	if (format === 'json') return JSON.stringify({ metadata: scope, totals, comparison, groups, trend }, null, 2);
+	const span = ({ from, to }) => to === endOfTime && !from ? '全部历史' : `${new Date(from).toLocaleString('zh-CN')} 至 ${new Date(to).toLocaleString('zh-CN')}`;
+	const info = [['区间', span(scope)], ['时区', zone], ['筛选', JSON.stringify(scope.filters)], ['搜索', scope.search],
+		['分组', scope.groupBy], ['粒度', scope.bucket], ['说明', scope.missing]];
+	if (scope.comparisonRange) info.push([scope.compare === 'year' ? '同比' : '环比', span(scope.comparisonRange)]);
+	const header = ['统计项', '名称', ...Object.values(columns)];
+	const data = [];
+	const types = { actual: '实际', estimated: '估算', subscription: '订阅等价' };
+	function append(label, stats) {
+		const prices = stats.costs.map(c => `${types[c.amountType]} ${c.currency} ${c.amount}`).join(' / ');
+		data.push([label, stats.key ?? '全部', ...Object.keys(columns).map(k => k === 'costs' ? prices || unknown : stats[k] ?? unknown)]);
+	}
+	append('合计', totals);
+	if (comparison) append('对比', comparison);
+	for (const group of groups) append('分组', group);
+	for (const point of trend) append('趋势', point);
+	if (format === 'csv') {
+		const cell = value => {
+			const text = String(value).replaceAll('"', '""');
+			return `"${/^\s*[=+@-]/.test(text) ? "'" : ''}${text}"`;
+		};
+		return '\uFEFF' + [...info, header, ...data].map(line => line.map(cell).join(',')).join('\r\n');
+	}
+	if (format !== 'md') throw new RangeError('未知报告格式');
+	const escape = value => String(value).replace(/[\r\n]/g, ' ').replace(/[\\|`*[\]<>]/g, '\\$&');
+	return ['# 用量报告', '', ...info.map(([label, value]) => `- ${label}　${escape(value)}`), '',
+		...[header, header.map(() => '---'), ...data].map(line => `| ${line.map(escape).join(' | ')} |`)].join('\n');
+}

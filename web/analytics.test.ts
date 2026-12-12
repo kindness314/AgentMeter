@@ -1,0 +1,103 @@
+import { expect, test } from 'bun:test';
+import { analyze, range, report } from './analytics.js';
+
+const at = (month: number, day: number, hour = 0, year = 2024) => new Date(year, month - 1, day, hour).getTime();
+function row(time: number, data: Record<string, unknown> = {}) {
+	return { tool: 'omp', instance: 'a', session: 's', origin: 'main', kind: 'usage', id: String(time), time, ...data };
+}
+
+test('local calendar presets cross leap days, Mondays and year boundaries', () => {
+	const now = at(3, 1, 13);
+	for (const [preset, from, to] of [
+		['today', at(3, 1), at(3, 2)], ['yesterday', at(2, 29), at(3, 1)],
+		['7d', at(2, 24), at(3, 2)], ['30d', at(2, 1), at(3, 2)],
+		['week', at(2, 26), at(3, 4)], ['lastWeek', at(2, 19), at(2, 26)],
+		['month', at(3, 1), at(4, 1)], ['lastMonth', at(2, 1), at(3, 1)],
+		['year', at(1, 1), at(1, 1, 0, 2025)],
+	] as const) expect(range(preset, now)).toEqual({ from, to });
+});
+
+test('previous calendar month and previous year preserve filters and exclusive ends', () => {
+	const rows = [row(at(2, 29), { total: 4 }), row(at(2, 1), { total: 9, tool: 'pi' }),
+		row(at(3, 1), { total: 5 }), row(at(4, 1), { total: 6 }), row(at(3, 31, 0, 2023), { total: 3 })];
+	const options = { ...range('month', at(3, 9)), filters: { tool: 'omp' } };
+	const result = analyze(rows, { ...options, compare: 'previous' });
+	expect(result.totals.total).toBe(5);
+	expect(result.comparison?.total).toBe(4);
+	expect(analyze(rows, { ...options, compare: 'year' }).comparison?.total).toBe(3);
+	expect(analyze(rows, { ...range('all'), bucket: 'week' }).trend.map(x => x.total)).toEqual([3, 9, 9, 6]);
+});
+
+test('unknown totals remain missing and currencies never combine across price types', () => {
+	const rows = [row(1, { input: 7, cacheRead: 5, total: 9, output: 2, durationMs: 500, amount: 1, amountType: 'actual', currency: 'USD' }),
+		row(2, { output: 50, amount: 0, amountType: 'actual', currency: 'CNY' }),
+		row(3, { total: 0, amount: 2, amountType: 'subscription', currency: 'USD' }), row(4, { amount: 10 })];
+	expect(analyze(rows).totals).toMatchObject({ count: 4, known: 2, total: 9, cacheWrite: null, speed: 4, unpriced: 1,
+		costs: [{ currency: 'USD', amountType: 'actual', amount: 1 }, { currency: 'CNY', amountType: 'actual', amount: 0 }, { currency: 'USD', amountType: 'subscription', amount: 2 }] });
+	expect(analyze([row(1, { input: 10, output: 2 })]).totals.total).toBeNull();
+	expect(analyze([]).totals).toMatchObject({ total: null, speed: null, errorRate: null });
+});
+
+test('group drilldown keeps historical status evidence, parent and instance scope', () => {
+	const rows = [row(1, { kind: 'session', project: 'Alpha' }), row(2, { kind: 'waiting' }), row(3, { total: 9 }),
+		row(4, { instance: 'b', parent: 'p', origin: null, total: 3 }), row(5, { kind: 'completed' })];
+	const period = { from: 3, to: 5, groupBy: 'sessionType' };
+	const result = analyze(rows, period);
+	expect(result.totals).toMatchObject({ sessions: 1, newSessions: 0, children: 1, active: 0 });
+	expect(result.groups.find(g => g.key === 'child')?.total).toBe(3);
+	const detail = analyze(rows, { ...period, search: 'alpha', filters: { sessionType: 'main', status: 'waiting', model: '未知' } });
+	expect(detail.events).toEqual([rows[2]]);
+	expect(detail.sessions[0]).toMatchObject({ startTime: 1, lastTime: 3, statusTime: 2, status: 'waiting', total: 9 });
+});
+
+test('explicit main forks retain lineage and file modification times do not imply new sessions', () => {
+	const result = analyze([
+		row(1, { tool: 'dsh', parent: 'base', kind: 'session' }),
+		row(2, { tool: 'cursor', id: 'modified:2', kind: 'session' }),
+		row(3, { tool: 'claude', kind: 'usage' }),
+	]);
+	expect(result.totals).toMatchObject({ sessions: 3, newSessions: 1, children: 0 });
+	expect(result.sessions.find(item => item.tool === 'dsh')).toMatchObject({ parent: 'base', sessionType: 'main' });
+});
+
+test('recovery needs later matching request evidence even when filtering errors', () => {
+	const error = { kind: 'error', request: 'r', attempt: 1 };
+	const rows = [row(8, { request: 'r', attempt: 2 }), row(1, error), row(2, { ...error, session: 'other' }),
+		row(3, { ...error, request: 'q' }), row(4, { kind: 'failed', request: 'q' }), row(5, { kind: 'tool_error' }),
+		row(6, { ...error, request: null }), row(7, { ...error, instance: 'b' })];
+	const result = analyze(rows);
+	expect(result.totals).toMatchObject({ requests: 6, errorRate: 5 / 6, recovered: 1, finalFailures: 1, unresolved: 3 });
+	const errors = analyze(rows, { filters: { kind: 'error' } }).errors;
+	expect(errors.find(e => e.id === '1')).toMatchObject({ recovered: true, evidenceTime: 8 });
+	expect(errors.find(e => e.id === '3')?.outcome).toBe('failed');
+	expect(analyze(rows, { to: 8 }).totals.recovered).toBe(0);
+});
+
+test('hourly buckets count a session as new only in its first hour and preserve status at hour end', () => {
+	const result = analyze([row(at(3, 1, 8), { kind: 'session' }), row(at(3, 1, 8), { kind: 'active' }), row(at(3, 1, 9), { kind: 'completed' })], { bucket: 'hour' });
+	expect(result.trend.map(x => [x.newSessions, x.active])).toEqual([[1, 1], [0, 0]]);
+});
+
+test('same-attempt usage cannot consume pending evidence for a later retry', () => {
+	const result = analyze([row(1, { request: 'a', kind: 'error', attempt: 1 }), row(2, { request: 'a', attempt: 1 }),
+		row(3, { request: 'a', attempt: 2 })]);
+	expect(result.errors[0].evidenceTime).toBe(3);
+	expect(result.evaluation.find(e => e.title === '重试率')?.detail).toContain('1/2');
+});
+
+test('concurrent timed records contribute only their union inside the selected period', () => {
+	const result = analyze([row(5000, { durationMs: 4000 }), row(6000, { durationMs: 3000 })], { from: 2000, to: 7000 });
+	expect(result.evaluation.find(e => e.title === '请求活跃时长')?.detail).toContain('4.0 秒');
+});
+test('reports preserve filtered totals without exporting event payloads or executable spreadsheet cells', () => {
+	const result = analyze([row(1, { model: '=1+2', prompt: 'PRIVATE', id: 'PRIVATE', total: 3 })],
+		{ from: 0, to: 10, filters: { tool: 'omp' }, groupBy: 'model' });
+	for (const format of ['md', 'csv', 'json']) {
+		const text = report(result, format);
+		expect(text).not.toContain('PRIVATE');
+		expect(text).toContain('omp');
+		expect(text).toContain(Intl.DateTimeFormat().resolvedOptions().timeZone);
+	}
+	expect(JSON.parse(report(result, 'json')).totals).toEqual(result.totals);
+	expect(report(result, 'csv')).toContain("'=1+2");
+});
