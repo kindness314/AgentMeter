@@ -1,0 +1,26 @@
+// Match the Node pipe implementation used by the Electron main process.
+const { spawnSync, execFileSync } = require("node:child_process");
+const { resolve } = require("node:path");
+const { mkdtempSync, rmSync } = require("node:fs");
+const assert = require("node:assert/strict");
+const dir = mkdtempSync(resolve(".tmp/protocol-"));
+process.on("exit", () => rmSync(dir, { recursive: true }));
+const file = resolve(dir, "history.db");
+execFileSync("bun", ["src/monitor/testing/seed.ts", file]);
+const routes = ["model", "setting", "settings", "role", "agent-model", "agent-disabled", "agent-settings", "refresh-models",
+	"models/override", "models/add", "providers/upsert", "session-refresh/events", "session-refresh/result", "config"];
+const invalid = [...routes.map(route => JSON.stringify({ type: `/api/${route}` })), "{", "null", "X".repeat(6000),
+	JSON.stringify({ type: "shutdown", path: "PRIVATE" })];
+for (const shutdown of [false, true]) {
+	const lines = [...invalid, '{"type":"snapshot"}'];
+	if (shutdown) lines.push('{"type":"shutdown"}');
+	const result = spawnSync(resolve(".tmp/monitor-worker.exe"), [file], { cwd: dir, input: lines.join("\n") + "\n", encoding: "utf8", timeout: 3000,
+		env: { PATH: dir, HOME: dir, USERPROFILE: dir, TEMP: dir, TMP: dir, SystemRoot: process.env.SystemRoot } });
+	assert.ifError(result.error);
+	assert.equal(result.stderr, "");
+	assert.equal(result.status, 0);
+	assert.deepEqual(result.stdout.trim().split(/\r?\n/).map(line => JSON.parse(line)), [
+		{ type: "ready" }, ...invalid.map(() => ({ type: "invalid" })),
+		{ type: "summary", status: "empty", count: 1, known: 1, total: 0 }, { type: "stopped" },
+	]);
+}
