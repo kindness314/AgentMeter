@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+	<meta charset="utf-8">
+	<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; base-uri 'none'; form-action 'none'">
+	<meta name="viewport" content="width=device-width, initial-scale=1">
+	<title>本地用量监控</title>
+	<link rel="stylesheet" href="monitor.css">
+	<script defer src="monitor.js"></script>
+</head>
+<body>
+	<main>
+		<h1 id="status" role="status">正在读取历史库</h1>
+		<p id="detail"></p>
+		<dl>
+			<div><dt>历史事件</dt><dd id="count">—</dd></div>
+			<div><dt>已知 Token 总量</dt><dd id="total">—</dd></div>
+			<div><dt>用量已知的事件 / 全部事件</dt><dd id="coverage">—</dd></div>
+		</dl>
+	</main>
+	<footer>关闭窗口后仍在后台运行。可从系统托盘打开或退出。</footer>
+</body>
+</html>

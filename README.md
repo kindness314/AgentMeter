@@ -2,7 +2,13 @@
 
 [oh-my-pi（omp）](https://github.com/can1357/oh-my-pi) 的本地用量面板。多个 omp 会话共用一个桌面浮窗和一套统计，可以看今日用量、费用估算和会话状态，也可以逐个查看会话明细。Windows 支持透明置顶和桌面液态玻璃效果。
 
-## 快速开始
+## Windows 独立只读监控
+
+在项目目录运行 `bun install` 和 `bun run build:monitor-worker`，再用 `bun run monitor` 打开独立窗口。更新采集代码后需重新构建。当前为开发版，启动脚本需要 Bun，采集程序可独立运行，无需安装 omp。
+
+独立入口只展示本机历史事件、已知 Token 总量和覆盖数。真实来源适配器尚未接入，首次启动会显示“无可用来源”。历史库保存在 `%APPDATA%\omp-see-monitor\history\history.db`。关闭窗口后进程留在托盘，单击图标恢复，右键选择“退出”停止采集。独立窗口不连接旧面板服务，也不提供配置和模型修改功能。
+
+## omp 插件快速开始
 
 需要 Git、[Bun 1.4.4 或更新版本](https://bun.sh/)、可在命令行运行的 `omp`。Windows 是主要验证平台，其他系统的透明效果取决于系统合成器。
 

@@ -10,6 +10,8 @@
 	"scripts": {
 		"build:monitor-worker": "bun build src/monitor/worker.ts --compile --no-compile-autoload-dotenv --no-compile-autoload-bunfig --outfile .tmp/monitor-worker.exe",
 		"test:monitor-worker": "bun run build:monitor-worker && node src/monitor/worker.integration.cjs",
+		"monitor": "electron desktop/monitor.cjs",
+		"test:monitor-desktop": "bun run build:monitor-worker && node desktop/monitor.integration.cjs",
 		"dashboard": "bun run src/standalone.ts",
 		"hud": "electron desktop/main.cjs"
 	},
