@@ -13,11 +13,14 @@ interface SourceGroup {
 	directories: Set<string>;
 }
 
+// A null entry requests a directory scan, overriding any individual filenames in the batch.
+type Changes = Map<string, Set<string> | null>;
+
 // An overlapping root must participate in the same scan so the first source still owns each file.
-function affected(directories: Set<string>, changes: Set<string>) {
+function affected(directories: Set<string>, changes: Changes) {
 	for (const dir of directories) {
 		if (changes.has(dir)) return true;
-		for (const root of changes) if (contains(dir,root) || contains(root,dir)) return true;
+		for (const root of changes.keys()) if (contains(dir,root) || contains(root,dir)) return true;
 	}
 	return false;
 }
@@ -44,12 +47,16 @@ export function startMonitor(path: string, catalog: Catalog, onImport?: () => vo
 	let timer: ReturnType<typeof setTimeout>;
 	const stopped = () => closing !== undefined;
 	let groups: SourceGroup[] = [];
-	let dirty = new Set<string>();
+	let dirty: Changes = new Map();
 	let fullDue = 0, partial = false;
-	const watchers = watchSources(root => {
-		if (stopped() || dirty.has(root)) return;
-		dirty.add(root);
-		if (!pending && dirty.size === 1) schedule();
+	const watchers = watchSources((root, relative) => {
+		if (stopped()) return;
+		const files = dirty.get(root);
+		if (files === null) return;
+		if (!relative) dirty.set(root,null);
+		else if (!files) dirty.set(root,new Set([relative]));
+		else if (files.add(relative).size > 64) dirty.set(root,null);
+		if (!pending && !files && dirty.size === 1) schedule();
 	});
 
 	async function discoverGroups() {
@@ -65,18 +72,21 @@ export function startMonitor(path: string, catalog: Catalog, onImport?: () => vo
 		return [...byId.values()];
 	}
 
-	async function collect(force: boolean, changedRoots?: Set<string>) {
+	async function collect(force: boolean, changedRoots?: Changes) {
 		if (!changedRoots) groups = await discoverGroups();
+		const selected = changedRoots && groups.filter(group => affected(group.directories, changedRoots));
 		const active = changedRoots ? undefined : new Set<string>();
 		const seen = new Set<string>();
 		const next: Report[] = [];
 		let changed = false;
 		const initial = !reports.length;
 		const cold = initial && summary.count === 0;
-		for (const {entries,custom,directories} of groups) {
+		for (const group of groups) {
 			if (stopped()) break;
-			if (changedRoots && !affected(directories, changedRoots)) {
-				next.push(reports[next.length]);
+			const {entries,custom,directories} = group;
+			const previous = reports[next.length];
+			if (selected && !selected.includes(group)) {
+				next.push(previous);
 				continue;
 			}
 			const item = entries[0];
@@ -97,7 +107,8 @@ export function startMonitor(path: string, catalog: Catalog, onImport?: () => vo
 				active.add(root);
 				watchers.observe(root, ino);
 			} : undefined;
-			if (await scan(history, catalog, directory, report, entries, seen, force, stopped, publish, observe)) {
+			const hints = selected?.length === 1 && previous.status === 'active' ? changedRoots : undefined;
+			if (await scan(history, catalog, directory, report, entries, seen, force, stopped, publish, observe, hints)) {
 				if (item.tool === 'omp') history.reconcileOmp();
 				changed = true;
 			}
@@ -121,7 +132,7 @@ export function startMonitor(path: string, catalog: Catalog, onImport?: () => vo
 		clearTimeout(timer);
 		partial = early;
 		const changes = dirty;
-		dirty = new Set();
+		dirty = new Map();
 		pending = collect(force, early ? changes : undefined).finally(() => {
 			progress = undefined;
 			pending = undefined;

@@ -1,10 +1,11 @@
 import { Database } from "bun:sqlite";
 import { afterEach, expect, test } from "bun:test";
-import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { startMonitor } from "./service";
 import { discover } from "./discovery";
 import { openHistory } from "./history";
+import { scan, type Report } from "./indexer";
 
 mkdirSync(".tmp", { recursive: true });
 const dirs: string[] = [];
@@ -53,6 +54,79 @@ test("discovers safe logs, resumes, survives truncation and duplicate archive im
 	} finally { await service.stop(); }
 	expect(readFileSync(path).includes("REDACTION_SENTINEL")).toBe(false);
 });
+
+test('a targeted scan isolates unrelated changes, reconciles missing paths and skips replaced directory links', async () => {
+	const {home,source,file} = setup();
+	const root = join(home,'.claude','projects');
+	const sibling = join(root,'second.jsonl');
+	const history = openHistory(':memory:');
+	const catalog = discover(home);
+	const report: Report = {tool:'claude',instance:'default',root,custom:false,status:'scanning',error:null,lastSuccess:null,capabilities:[]};
+	const collect = (...names:string[]) => scan(history,catalog,join(home,'monitor'),report,[report],new Set(),false,()=>false,
+		undefined,undefined,names.length ? new Map([[root,new Set(names)]]) : undefined);
+	try {
+		writeFileSync(file,entry(1)+'\n');
+		writeFileSync(sibling,entry(2)+'\n');
+		await collect();
+		appendFileSync(file,entry(3)+'\n');
+		appendFileSync(sibling,entry(4)+'\n');
+		await collect('p/one.jsonl');
+		expect(history.summary().total).toBe(15);
+		await collect();
+		expect(history.summary().total).toBe(22);
+		renameSync(sibling,join(root,'rotated.jsonl'));
+		appendFileSync(file,entry(5)+'\n');
+		await collect('second.jsonl');
+		expect(history.summary().total).toBe(30);
+		const outside = join(home,'outside');
+		renameSync(source,outside);
+		appendFileSync(join(outside,'one.jsonl'),entry(6)+'\n');
+		symlinkSync(outside,source,'junction');
+		await collect('p/one.jsonl');
+		expect(history.summary().total).toBe(30);
+		expect(report.status).toBe('active');
+	} finally { history.close(); }
+});
+
+test("automatic updates retain every safe usage across sibling writes, rename and truncation", async () => {
+	const { home, path, source, file } = setup();
+	const other = join(source, "two.jsonl");
+	const blocked = join(source, "secrets");
+	mkdirSync(blocked);
+	const line = (n: number) => entry(n) + "\n";
+	writeFileSync(file, line(1));
+	writeFileSync(other, line(2));
+	let notify: (() => void) | undefined;
+	const service = startMonitor(path, discover(home), undefined, () => notify?.());
+	async function expectUpdate(known: number, total: number) {
+		const { promise, resolve, reject } = Promise.withResolvers<void>();
+		notify = () => { if (service.snapshot().known >= known) resolve(); };
+		// Fake time cannot drive OS watch events. Only a real onChange can satisfy this wait.
+		const timer = setTimeout(() => reject(new Error(`Expected ${known} usages, saw ${service.snapshot().known}`)), 4000);
+		try { await promise; } finally { clearTimeout(timer); notify = undefined; }
+		expect(service.snapshot()).toMatchObject({ known, total });
+	}
+	try {
+		await service.refresh();
+		expect(service.snapshot()).toMatchObject({ known: 2, total: 9 });
+		appendFileSync(file, line(3));
+		appendFileSync(other, line(4));
+		appendFileSync(other, line(5));
+		await expectUpdate(5, 30);
+
+		writeFileSync(join(blocked, "hidden.jsonl"), line(98));
+		writeFileSync(join(source, "credentials.jsonl"), line(99));
+		const temp = join(source, "three.tmp");
+		writeFileSync(temp, line(6));
+		renameSync(temp, join(source, "three.jsonl"));
+		await expectUpdate(6, 39);
+
+		writeFileSync(other, line(7));
+		await expectUpdate(7, 49);
+		expect(service.events().filter(e => e.kind === "usage").map(e => e.total).sort((a, b) => Number(a) - Number(b)))
+			.toEqual([4, 5, 6, 7, 8, 9, 10]);
+	} finally { await service.stop(); }
+}, 15000);
 
 test("Claude usage arriving after a text-only fragment survives restart and archive replay", async () => {
 	const { home, path, file, source } = setup();

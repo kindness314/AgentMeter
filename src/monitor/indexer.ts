@@ -1,12 +1,12 @@
 import { createHash } from "node:crypto";
 import type { Stats } from "node:fs";
-import { open, readdir, realpath, stat } from "node:fs/promises";
+import { lstat, open, readdir, realpath, stat } from "node:fs/promises";
 import { basename, isAbsolute, join, relative, sep } from "node:path";
 import type { Catalog, Reader } from "./discovery";
-import type { History, Registration } from "./history";
+import type { Checkpoint, History, Registration } from "./history";
 import type { StreamKey } from "./events";
 
-type Candidate = { reader: Reader; file: string; relative: string };
+type Candidate = { reader: Reader; file: string; relative: string; metadata?: Stats; checkpoint?: Checkpoint };
 export interface Report extends Registration {
 	custom: boolean;
 	status: "active" | "failed" | "missing" | "empty" | "scanning";
@@ -25,6 +25,33 @@ const knownErrors: Record<string, string> = {
 	malformed: "记录格式不完整或已损坏", unsupported: "暂不支持此数据格式", locked: "数据库正忙",
 	"Event conflict": "同一事件标识存在不同内容", overlap: "来源与历史库目录重叠",
 };
+
+function skipDirectory(readers: Reader[], tool: string, rel: string) {
+	return (tool === 'omp' && rel === 'profiles') || readers.some(r => r.exclude?.(tool, rel));
+}
+
+// A watch event is only a hint. Reuse an exact saved stream and never traverse a replaced link.
+async function knownLogs(history: History, readers: Reader[], {tool,instance}: Report, root: string, paths: Set<string>) {
+	const files: Candidate[] = [];
+	for (const relative of paths) {
+		const parts = relative.split('/');
+		if (parts.some(part => forbidden.test(part))) return;
+		const reader = readers.find(r => r.matches(tool, relative));
+		if (!reader?.incremental) return;
+		const file = join(root,relative);
+		const checkpoint = history.checkpoint({tool,instance,stream:file,generation:0});
+		if (!checkpoint) return;
+		let dir = '';
+		for (let i = 0; i < parts.length - 1; i++) {
+			dir = dir ? `${dir}/${parts[i]}` : parts[i];
+			if (skipDirectory(readers,tool,dir) || !(await lstat(join(root,dir))).isDirectory()) return;
+		}
+		const metadata = await lstat(file);
+		if (!metadata.isFile()) return;
+		files.push({reader,file,relative,metadata,checkpoint});
+	}
+	return files;
+}
 
 async function list(root: string, readers: Reader[], tool: string, files: Candidate[], stopped: () => boolean,
 	observe?: (root: string, ino: number) => void) {
@@ -45,8 +72,7 @@ async function list(root: string, readers: Reader[], tool: string, files: Candid
 			if (entry.isSymbolicLink() || forbidden.test(entry.name)) continue;
 			const rel = dir ? `${dir}/${entry.name}` : entry.name;
 			if (entry.isDirectory()) {
-				if (tool === "omp" && rel === "profiles") continue;
-				if (!readers.some(r => r.exclude?.(tool, rel))) pending.push(rel);
+				if (!skipDirectory(readers,tool,rel)) pending.push(rel);
 			} else if (entry.isFile()) push(join(root, rel), rel);
 		}
 	}
@@ -82,7 +108,7 @@ async function ingest(history: History, source: Report, item: Candidate, force: 
 	const { tool, instance } = source;
 	const info = metadata ?? await stat(file);
 	const key = { tool, instance, stream: file, generation: 0 };
-	const previous = history.checkpoint(key);
+	const previous = item.checkpoint ?? history.checkpoint(key);
 	const incremental = reader.incremental && /\.jsonl$/i.test(relative);
 	let stamp = `${info.ino}/${info.size}/${info.mtimeMs}/${info.ctimeMs}`;
 	// Revisit old checkpoints once when the decoding rules change.
@@ -131,7 +157,7 @@ async function ingest(history: History, source: Report, item: Candidate, force: 
 
 export async function scan(history: History, catalog: Catalog, directory: string, report: Report, roots: Registration[],
 	seen: Set<string>, force: boolean, stopped: () => boolean, progress?: (done:number,total:number) => void,
-	observe?: (root: string, ino: number) => void) {
+	observe?: (root: string, ino: number) => void, hints?: ReadonlyMap<string, Set<string> | null>) {
 	let changed = false, present = false;
 	const files: Candidate[] = [];
 	const fail = (error: unknown) => {
@@ -143,7 +169,17 @@ export async function scan(history: History, catalog: Catalog, directory: string
 		try {
 			const root = await realpath(entry.root);
 			if (contains(directory, root) || contains(root, directory)) throw new Error("overlap");
-			await list(root, catalog.readers, report.tool, files, stopped, observe);
+			const paths = hints?.get(root);
+			let logs;
+			if (paths) {
+				try { logs = await knownLogs(history, catalog.readers, report, root, paths); }
+				catch (error) {
+					// Rotation can remove a path between notification and inspection.
+					if (!['ENOENT','ENOTDIR'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error;
+				}
+			}
+			if (logs) files.push(...logs);
+			else await list(root, catalog.readers, report.tool, files, stopped, observe);
 			present = true;
 		} catch (error) {
 			if ((error as NodeJS.ErrnoException).code !== "ENOENT") fail(error);
@@ -193,7 +229,7 @@ export async function scan(history: History, catalog: Catalog, directory: string
 		if (!pending.length) progress?.(done,files.length);
 		else if (!transcript || pending.length >= 16 || queued >= 4096) flush();
 	}
-	const requests: (Promise<Stats> | null)[] = [];
+	const requests: (Promise<Stats> | Stats | null)[] = [];
 	while (done < files.length && !stopped()) {
 		// Database backfill needs committed transcripts. Never prefetch across that boundary.
 		const transcript = isTranscript.test(files[done].file);
@@ -207,7 +243,7 @@ export async function scan(history: History, catalog: Catalog, directory: string
 			if (seen.has(identity)) requests.push(null);
 			else {
 				seen.add(identity);
-				requests.push(stat(path));
+				requests.push(files[i].metadata ?? stat(path));
 			}
 		}
 		for (const result of await Promise.allSettled(requests)) {

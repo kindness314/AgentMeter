@@ -2,7 +2,17 @@ import fs from "node:fs";
 
 type Subscription = { ino: number; watcher: fs.FSWatcher | null; retryAt: number };
 
-export function watchSources(wake: (root: string) => void) {
+function changeHint(name: unknown): string | undefined {
+	if (typeof name !== "string" || !/[^/\\]\.jsonl$/i.test(name)) return;
+	if (name.includes("\\") && name.includes("/")) return;
+	const relative = name.replaceAll("\\", "/");
+	// Reject empty segments, Windows aliases and dot segments before any path resolution.
+	if (/^\/|\/\/|[. ]\/|[<>:"|?*\x00-\x1f\uFFFD]/.test(relative)) return;
+	if (/(?:^|\/)(?:con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[1-9¹²³]) *(?:\.|\/|$)/i.test(relative)) return;
+	return relative;
+}
+
+export function watchSources(wake: (root: string, relative?: string) => void) {
 	const sources = new Map<string, Subscription>();
 	let closed = false;
 
@@ -32,8 +42,11 @@ export function watchSources(wake: (root: string) => void) {
 			}
 			try {
 				source.watcher = fs.watch(root, { recursive: true });
-				source.watcher.on("change", () => {
-					if (source.watcher) wake(root);
+				source.watcher.on("change", (event, name) => {
+					if (!source.watcher) return;
+					const relative = event === "change" ? changeHint(name) : undefined;
+					if (relative) wake(root, relative);
+					else wake(root);
 				});
 				source.watcher.on("error", failed);
 			} catch {

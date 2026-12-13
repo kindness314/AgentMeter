@@ -28,6 +28,37 @@ test("nested writes wake the root even after directory replacement", async () =>
 	}
 });
 
+test("only unambiguous JSONL changes include a relative path in the wake", () => {
+	const root = fs.mkdtempSync(resolve(".tmp/watch-"));
+	const wakes: [string, string?][] = [];
+	const sources = watchSources((...args) => wakes.push(args));
+	const watch = spyOn(fs, "watch");
+	try {
+		sources.observe(root, fs.statSync(root).ino);
+		const watcher = watch.mock.results[0].value as fs.FSWatcher;
+		watcher.emit("change", "change", "Session.JSONL");
+		watcher.emit("change", "change", "项目 A\\Sub\\One.jsonl");
+		watcher.emit("change", "change", "Nested/Two.jsonl");
+		expect(wakes).toEqual([[root, "Session.JSONL"], [root, "项目 A/Sub/One.jsonl"], [root, "Nested/Two.jsonl"]]);
+		watcher.emit("change", "rename", "One.jsonl");
+		expect(wakes.pop()).toEqual([root]);
+		for (const name of [
+			null, undefined, "", "folder", "folder.jsonl/", "file.json", "file.jsonl.gz", "file.jsonl.zstd",
+			"/x.jsonl", "\\x.jsonl", "C:x.jsonl", "C:\\x.jsonl", "\\\\server\\share\\x.jsonl", "\\\\?\\C:\\x.jsonl",
+			"./x.jsonl", "a/../x.jsonl", "a\\.\\x.jsonl", "a//x.jsonl", "a\\\\x.jsonl", "a/\\x.jsonl",
+			"a/b\\x.jsonl", "a/.jsonl", "x\uFFFD.jsonl",
+			"a./x.jsonl", "a /x.jsonl", "x:stream.jsonl", "NUL.jsonl", "COM1/x.jsonl", "x\0.jsonl", "x?.jsonl",
+		]) {
+			watcher.emit("change", "change", name);
+			expect(wakes.pop()).toEqual([root]);
+		}
+	} finally {
+		watch.mockRestore();
+		sources.close();
+		fs.rmSync(root, { recursive: true, force: true });
+	}
+});
+
 test("reuses subscriptions, ignores late events and releases pruned and stopped roots", () => {
 	const root = fs.mkdtempSync(resolve(".tmp/watch-"));
 	const wakes: string[] = [];
