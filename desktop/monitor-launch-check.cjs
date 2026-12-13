@@ -60,8 +60,9 @@ async function inspect(win) {
 	const file = path.join(root,'.pi','agent','sessions','6.jsonl');
 	const append = id => fs.appendFileSync(file,JSON.stringify({type:'message',id,timestamp:new Date().toISOString(),message:{role:'assistant',usage:{input:4,output:6}}})+'\n');
 	async function total(expected) {
-		for (let i=0; i<80 && !(await read()).includes(expected); i++) await delay(100);
-		assert.equal(await evaluate('document.querySelector("#total").textContent'),expected);
+		const value = () => evaluate('document.querySelector("#total")?.textContent');
+		for (let i=0; i<80 && await value() !== expected; i++) await delay(100);
+		assert.equal(await value(),expected);
 	}
 	const notices = evaluate(`(() => {
 		const {promise,resolve} = Promise.withResolvers();
@@ -87,6 +88,16 @@ async function inspect(win) {
 	await loaded;
 	await total('9,470');
 	console.log('Cursor recovery and live incremental totals verified');
+	const minimized = once(win,'minimize');
+	win.minimize();
+	await minimized;
+	append('while-minimized');
+	for (let i=0; i<60 && await evaluate('window.monitor.snapshot().then(s=>s.total)') !== 9480; i++) await delay(100);
+	assert.equal(await evaluate('window.monitor.snapshot().then(s=>s.total)'),9480);
+	assert.equal(await evaluate('document.querySelector("#total").textContent'),'9,470');
+	win.restore();
+	await total('9,480');
+	console.log('Minimized collection and restored totals verified');
 	app.quit();
 }
 app.once("browser-window-created", (_, win) => inspect(win).catch(error => { console.error(error); app.exit(1); }));

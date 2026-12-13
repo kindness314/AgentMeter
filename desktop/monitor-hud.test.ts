@@ -40,6 +40,14 @@ test('historical usage cannot make a missing or empty source appear active', () 
 	expect(summarize({status:'active',sources:[...sources,{tool:'pi',status:'active'}]},result).tools[0].status).toBe('active');
 });
 
+test('heartbeat timestamps do not change displayed data until all instances are stale', () => {
+	const view = (times:number[]) => summarize({status:'active',sources:times.map(lastSuccess=>({tool:'pi',status:'active',lastSuccess}))}, {groups:[]}, 500000);
+	expect(view([200000])).toEqual(view([490000]));
+	expect(view([199999]).tools[0].stale).toBe(true);
+	expect(view([199999,490000]).tools[0].stale).toBe(false);
+	expect(view([490000,199999]).tools[0].stale).toBe(false);
+});
+
 test('separates zero, missing, and failed tools without forwarding source paths', () => {
 	const data = summarize({status: 'active', sources: [{tool:'pi',status:'failed',root:'private'}, {tool:'omp',status:'empty'}]}, {totals:{total:0},groups:[{key:'codex',total:0}]});
 	expect(data.tools.map((row:any) => [row.tool,row.total,row.status])).toEqual([['codex',0,'missing'],['pi',null,'failed'],['omp',null,'empty']]);

@@ -112,6 +112,23 @@ function add(target, row, session, outcome, status = session.status) {
 	}
 }
 
+// The worker sends a scalar for a shared value and an array for a varying column.
+export function decodePage([count, columns]) {
+	const rows = Array.from({length: count}, () => ({}));
+	for (const key of Object.keys(columns)) {
+		const column = columns[key];
+		if (!Array.isArray(column)) {
+			for (const row of rows) row[key] = column;
+			continue;
+		}
+		for (let i = 0; i < count; i++) {
+			const value = column[i];
+			if (value != null) rows[i][key] = value === false ? rows[i - 1][key] : value;
+		}
+	}
+	return rows;
+}
+
 function sessionKey(row) {
 	return JSON.stringify([row.tool, row.instance, row.session]);
 }
@@ -166,7 +183,7 @@ function indexPeriod(rows, from, to) {
 			session.status = row.kind;
 			session.statusTime = row.time;
 		}
-		if (row.time >= from) candidates.push({row, session, text: undefined});
+		if (row.time >= from) candidates.push({row, session});
 		else if (states.has(row.kind) && row.time >= (priorStates.get(session)?.time ?? -Infinity)) {
 			priorStates.set(session, row);
 		}
@@ -199,16 +216,12 @@ function indexPeriod(rows, from, to) {
 	return { from, to, candidates, outcomes, priorStates };
 }
 
-function searchText(row, session) {
-	const values = [];
-	let missing = false;
+function matchesSearch(row, session, query) {
 	for (const name of dimensions) {
 		const value = field(row, session, name);
-		if (value === unknown) missing = true;
-		else values.push(value);
+		if (value.toLowerCase().includes(query)) return true;
 	}
-	if (missing) values.push(unknown);
-	return values.join('\0').toLowerCase();
+	return false;
 }
 
 function select({ from, to, candidates, outcomes, priorStates }, options, summaryOnly) {
@@ -231,7 +244,7 @@ function select({ from, to, candidates, outcomes, priorStates }, options, summar
 			stateAtBucket.set(session, row);
 		}
 		if (criteria.length && criteria.some(([name, value]) => field(row, session, name) !== value)) continue;
-		if (query && !(entry.text ??= searchText(row, session)).includes(query)) continue;
+		if (query && !matchesSearch(row, session, query)) continue;
 		const evidence = outcomes.get(row);
 		const outcome = evidence?.kind === 'usage' ? 'recovered' : evidence?.kind === 'failed' ? 'failed' : 'unknown';
 		add(total, row, session, outcome);

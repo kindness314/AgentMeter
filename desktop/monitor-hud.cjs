@@ -30,13 +30,13 @@ function stats(group) {
 }
 
 const priority = {missing:0, empty:1, scanning:2, active:3, failed:4};
-function summarize(snapshot, result) {
+function summarize(snapshot, result, now = Date.now()) {
 	const rows = new Map(result.groups.map(group => [group.key, {tool:group.key, ...stats(group), status:'missing'}]));
 	for (const {tool,status,lastSuccess} of snapshot.sources) {
 		if (status === 'missing' && !rows.has(tool)) continue;
 		const row = rows.get(tool) ?? {tool,...stats(),status};
 		if (priority[status] > priority[row.status]) row.status = status;
-		if (lastSuccess) row.updated = Math.max(row.updated ?? 0, lastSuccess);
+		if (lastSuccess) row.stale = (row.stale ?? true) && now - lastSuccess > 300000;
 		rows.set(tool,row);
 	}
 	return {status:snapshot.status, ...stats(result.totals), tools:[...rows.values()]};

@@ -43,6 +43,14 @@ test('repeated queries retain evidence without sharing filtered state or looking
 	expect(first.trend[0].active).toBe(1);
 });
 
+test('search finds mixed-case evidence, zero and unknown fields without joining neighboring fields', () => {
+	const events = [row(4,{project:'中文 Mixed',model:'beta',total:0,provider:'İ'}),row(5,{project:'other',model:'gamma',total:12})];
+	const history = prepareHistory(events);
+	for (const search of ['中文 miX','0','BETA','i\u0307']) expect(analyze(history,{search}).events).toEqual([events[0]]);
+	expect(analyze(history,{search:'mixedbeta'}).events).toEqual([]);
+	expect(analyze(history,{search:'未知'}).events).toEqual(events);
+});
+
 test('a late session marker is counted only in its creation bucket', () => {
 	const result = analyze([row(at(3, 1, 8)), row(at(3, 1, 9), { kind: 'session' })], { bucket: 'hour' });
 	expect(result.trend.map(point => point.newSessions)).toEqual([0, 1]);

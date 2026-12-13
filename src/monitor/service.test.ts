@@ -117,6 +117,39 @@ test('cold import publishes committed batches and isolates a conflicting transcr
 	} finally { resume.resolve(); await service.stop(); rmSync(root,{recursive:true}); }
 });
 
+test('a vanished transcript leaves its neighbors readable across duplicate roots and rebuilds', async () => {
+	const root = mkdtempSync(resolve('.tmp/service-'));
+	const dir = resolve(root,'logs');
+	mkdirSync(dir);
+	for (let i=0;i<20;i++) writeFileSync(resolve(dir,`${i}.jsonl`),'1\n');
+	const entry = {tool:'codex',instance:'default',root:dir};
+	let missing = '', reads = 0;
+	const service = startMonitor(resolve(root,'db/history.db'), {
+		defaults: async () => [entry,entry],
+		readers: [{incremental:true, matches(_,relative) {
+			if (!missing) {
+				missing = resolve(dir,relative);
+				rmSync(missing);
+			}
+			return true;
+		}, async read({relative,size}) {
+			reads++;
+			return {next:size,events:[{session:relative,id:'e',kind:'usage',time:1700000000000,total:1}]};
+		}}],
+	});
+	try {
+		await service.refresh();
+		expect(service.snapshot()).toMatchObject({status:'failed',total:19});
+		writeFileSync(missing,'1\n');
+		await service.refresh();
+		expect(service.snapshot()).toMatchObject({status:'active',total:20});
+		expect(reads).toBe(20);
+		await service.refresh(true);
+		expect(reads).toBe(40);
+		expect(service.snapshot().total).toBe(20);
+	} finally { await service.stop(); rmSync(root,{recursive:true}); }
+});
+
 test('live updates announce committed totals once and skip unchanged scans', async () => {
 	const root = mkdtempSync(resolve('.tmp/service-'));
 	const dir = resolve(root,'input');

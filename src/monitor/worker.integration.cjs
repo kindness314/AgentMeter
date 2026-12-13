@@ -1,6 +1,7 @@
 // Match the Node pipe implementation used by the Electron main process.
 const { spawnSync, execFileSync } = require("node:child_process");
 const { resolve } = require("node:path");
+const { decodePage } = require('../../web/analytics.js');
 const { mkdtempSync, rmSync, mkdirSync, writeFileSync } = require("node:fs");
 const assert = require("node:assert/strict");
 const dir = mkdtempSync(resolve(".tmp/protocol-"));
@@ -48,9 +49,12 @@ assert.equal(pages[1].totals.total,524800);
 assert.equal(pages[1].groups[0].key,'pi');
 assert.equal(pages[1].groups[0].sessions,1);
 assert.ok(!JSON.stringify(pages[1]).includes('paged'));
-const events = pages.filter(Array.isArray).flat();
+const events = pages.filter(Array.isArray).flatMap(decodePage);
 assert.equal(events.find(row=>row.tool==='fixture').total,0);
 assert.equal(events.some(row=>Object.values(row).includes(null)),false);
 const usage = events.filter(row=>row.session==='paged' && row.kind==='usage');
 assert.equal(new Set(usage.map(row=>row.id)).size,1024);
+assert.equal(usage.find(row=>row.id==='p0').input,0);
+assert.ok(usage.every(row=>row.time===timestamp && row.output===1 && row.total===row.input+1));
+assert.ok(events.filter(row=>row.kind==='session').every(row=>!('input' in row)));
 assert.equal(usage.reduce((sum,row)=>sum+row.total,0),524800);

@@ -1,4 +1,4 @@
-import { analyze, prepareHistory, range, report } from './analytics.js';
+import { analyze, decodePage, prepareHistory, range, report } from './analytics.js';
 import * as panel from './monitor-panel.js';
 
 const { monitor } = window;
@@ -35,7 +35,7 @@ function applyEvents(events) {
 	if (events.append && !events.pages.length) return;
 	if (!events.append) rows = [];
 	const start = rows.length;
-	for (const page of events.pages) rows.push(...JSON.parse(page));
+	for (const page of events.pages) rows.push(...decodePage(JSON.parse(page)));
 	if (events.append && rows.length === start + 1) {
 		// A single live insert needs only a binary search, even for an older session.
 		const row = rows.pop();

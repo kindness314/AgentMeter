@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import type { Stats } from "node:fs";
 import { open, readdir, realpath, stat } from "node:fs/promises";
 import { basename, isAbsolute, join, relative, sep } from "node:path";
 import type { Catalog, Reader } from "./discovery";
@@ -74,10 +75,10 @@ function sessionCutoffs(history: History, key: StreamKey) {
 }
 
 type PendingFile = Parameters<History['record']>;
-async function ingest(history: History, source: Report, item: Candidate, force: boolean): Promise<PendingFile | undefined> {
+async function ingest(history: History, source: Report, item: Candidate, force: boolean, metadata?: Stats): Promise<PendingFile | undefined> {
 	const { reader, file, relative } = item;
 	const { tool, instance } = source;
-	const info = await stat(file);
+	const info = metadata ?? await stat(file);
 	const key = { tool, instance, stream: file, generation: 0 };
 	const previous = history.checkpoint(key);
 	const incremental = reader.incremental && /\.jsonl$/i.test(relative);
@@ -165,18 +166,14 @@ export async function scan(history: History, catalog: Catalog, directory: string
 		progress?.(done,files.length);
 	}
 	if (files.length) progress?.(0,files.length);
-	for (const item of files) {
-		if (stopped()) break;
-		const identity = process.platform === "win32" ? item.file.toLowerCase() : item.file;
-		if (seen.has(identity)) { done++; continue; }
-		seen.add(identity);
-		// Database backfill reads the committed transcript headers and first usage times.
-		const transcript = /\.jsonl(?:\.gz|\.zstd)?$/i.test(item.file);
-		if (!transcript) flush();
+	const isTranscript = /\.jsonl(?:\.gz|\.zstd)?$/i;
+	async function consume(item: Candidate, transcript: boolean, result: PromiseSettledResult<Stats | null>) {
 		try {
+			if (result.status === 'rejected') throw result.reason;
+			if (!result.value) { done++; return; }
 			let file: PendingFile | undefined;
 			try {
-				file = await ingest(history, report, item, force);
+				file = await ingest(history, report, item, force, result.value);
 			} catch (error) {
 				if (report.tool !== 'antigravity' || !/\.db$/i.test(item.file) || (error as Error).message !== 'locked' || stopped()) throw error;
 				// Recompute the checkpoint and file size from the new snapshot as well.
@@ -192,6 +189,28 @@ export async function scan(history: History, catalog: Catalog, directory: string
 		done++;
 		if (!pending.length) progress?.(done,files.length);
 		else if (!transcript || pending.length >= 16 || queued >= 4096) flush();
+	}
+	const requests: (Promise<Stats> | null)[] = [];
+	while (done < files.length && !stopped()) {
+		// Database backfill needs committed transcripts. Never prefetch across that boundary.
+		const transcript = isTranscript.test(files[done].file);
+		if (!transcript) flush();
+		requests.length = 0;
+		const end = transcript ? Math.min(done + 16, files.length) : done + 1;
+		for (let i = done; i < end; i++) {
+			const path = files[i].file;
+			if (i !== done && !isTranscript.test(path)) break;
+			const identity = process.platform === 'win32' ? path.toLowerCase() : path;
+			if (seen.has(identity)) requests.push(null);
+			else {
+				seen.add(identity);
+				requests.push(stat(path));
+			}
+		}
+		for (const result of await Promise.allSettled(requests)) {
+			if (stopped()) break;
+			await consume(files[done], transcript, result);
+		}
 	}
 	flush();
 	progress?.(done,files.length);

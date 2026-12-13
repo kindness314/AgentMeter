@@ -25,7 +25,7 @@ function state(row) {
 	if (row.status === 'failed') return '采集异常';
 	if (row.status === 'scanning') return '扫描中';
 	if (row.status === 'missing') return '来源缺失';
-	if (row.updated && Date.now()-row.updated > 300000) return '数据过期';
+	if (row.stale) return '数据过期';
 	if (row.status === 'empty') return '暂无数据';
 	return '';
 }
@@ -36,10 +36,10 @@ function render() {
 	const summary = current || data;
 	const tiny = !quick && mode === 0;
 	document.body.className = quick ? 'quick' : ['tiny','standard','expanded'][mode];
-	document.body.dataset.glass = data.glass ?? '';
 	$('restore').hidden = quick || !docked;
 	document.querySelector('main').hidden = !quick && docked;
 	$('restore').textContent = `今日\n${number(data.total)}`;
+	if (!quick && docked) return;
 	$('handle').textContent = current ? names[selected] : quick ? '今日速览' : '今日用量';
 	$('handle').title = quick ? '本地时间' : '按住拖动，靠近左右边缘停靠';
 	$('mode').hidden = $('dock').hidden = quick;
@@ -152,18 +152,27 @@ async function refresh() {
 	try {
 		const result = await api.read();
 		if (token !== request) return;
-		const key = JSON.stringify(result)+Math.floor(Date.now()/60000);
+		const {glass,...summary} = result;
+		if (document.body.dataset.glass !== (glass ?? '')) document.body.dataset.glass = glass ?? '';
+		const key = JSON.stringify(summary);
 		if (key === last) return;
-		data = result;
+		data = summary;
 		render();
 		last = key;
 	} catch {
+		if (token !== request) return;
 		last = '';
 		$('status').textContent = '读取失败，正在重试';
 	}
 }
 api.onOverview(overview);
 api.onRefresh(refresh);
-document.addEventListener('visibilitychange',refresh);
-setInterval(refresh,3000);
-refresh();
+let timer;
+function visibility() {
+	clearInterval(timer);
+	if (document.hidden) { request++; return; }
+	timer = setInterval(refresh,3000);
+	void refresh();
+}
+document.addEventListener('visibilitychange',visibility);
+visibility();

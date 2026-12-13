@@ -2,8 +2,28 @@ import { isAbsolute } from "node:path";
 import { discover, type Catalog } from "./discovery";
 import { startMonitor } from "./service";
 import { dimensions, measures } from "./events";
+import type { HistoryRow } from "./history";
 
-const optional = [...dimensions, ...measures];
+const fields = ['tool','instance','session','id','time','kind', ...dimensions, ...measures] as const;
+
+// One scalar per constant column. Mixed columns keep null slots so row indexes stay aligned.
+function sendPage(rows: HistoryRow[]) {
+	const columns: Record<string, unknown> = {};
+	for (const key of fields) {
+		const first = rows[0][key];
+		if (rows.every(row => row[key] === first)) {
+			if (first != null) columns[key] = first;
+		} else {
+			// Event fields are strings or numbers. false repeats the preceding string, null stays missing.
+			columns[key] = rows.map((row, i) => {
+				const value = row[key];
+				return i && typeof value === 'string' && value === rows[i - 1][key] ? false : value;
+			});
+		}
+	}
+	console.log(JSON.stringify([rows.length,columns]));
+	rows.length = 0;
+}
 
 function parse(line: string) {
 	let input;
@@ -45,18 +65,13 @@ export async function serve(path: string, catalog: Catalog) {
 				} else if (request.type === "overview") {
 					console.log(JSON.stringify({type:"overview", ...monitor.overview(request.from, request.to)}));
 				} else if (request.type === "events") {
-					const rows = [];
+					const rows: HistoryRow[] = [];
 					const response = monitor.sync(request.cursor);
 					for (const row of response.rows) {
-						// SQLite returns fresh objects. Omit missing fields on the wire, retaining explicit zeros.
-						for (const key of optional) if (row[key] === null) row[key] = undefined;
 						rows.push(row);
-						if (rows.length === 512) {
-							console.log(JSON.stringify(rows));
-							rows.length = 0;
-						}
+						if (rows.length === 512) sendPage(rows);
 					}
-					if (rows.length) console.log(JSON.stringify(rows));
+					if (rows.length) sendPage(rows);
 					console.log(JSON.stringify({ type:"end", append:response.append, cursor:response.cursor }));
 				} else {
 					await initial;
