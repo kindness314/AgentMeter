@@ -113,23 +113,50 @@ function add(target, row, session, outcome, status = session.status) {
 
 // The worker sends a scalar for a shared value and an array for a varying column.
 export function decodePage([count, columns]) {
-	const rows = Array.from({length: count}, () => ({}));
-	for (const key of Object.keys(columns)) {
-		const column = columns[key];
-		if (!Array.isArray(column)) {
-			for (const row of rows) row[key] = column;
-			continue;
+	const keys = Object.keys(columns);
+	const varying = keys.filter(key => Array.isArray(columns[key]));
+	const sparse = varying.filter(key => columns[key].includes(null));
+	const shapes = new Map();
+	const rows = new Array(count);
+	for (let i = 0; i < count; i++) {
+		// One bit per nullable column in the worker's 27-field schema. Clone a complete
+		// shape so wide events avoid V8's dictionary storage and missing fields stay absent.
+		let mask = 0;
+		for (const key of sparse) mask = mask * 2 + Number(columns[key][i] === null);
+		let shape = shapes.get(mask);
+		if (!shape) {
+			shape = {};
+			for (const key of keys) {
+				const column = columns[key];
+				if (!Array.isArray(column)) shape[key] = column;
+				else if (column[i] != null) shape[key] = undefined;
+			}
+			shapes.set(mask, shape);
 		}
-		for (let i = 0; i < count; i++) {
-			const value = column[i];
-			if (value != null) rows[i][key] = value === false ? rows[i - 1][key] : value;
+		const row = { ...shape };
+		for (const key of varying) {
+			const value = columns[key][i];
+			if (value != null) row[key] = value === false ? rows[i - 1][key] : value;
 		}
+		rows[i] = row;
 	}
 	return rows;
 }
 
-function sessionKey(row) {
-	return JSON.stringify([row.tool, row.instance, row.session]);
+// Keep one record per session. Adjacent events usually share it in database order.
+function sessionFor(histories, row, last) {
+	if (last && last.session === row.session && last.instance === row.instance && last.tool === row.tool) return last;
+	let instances = histories.get(row.tool);
+	if (!instances) histories.set(row.tool, instances = new Map());
+	let sessions = instances.get(row.instance);
+	if (!sessions) instances.set(row.instance, sessions = new Map());
+	let session = sessions.get(row.session);
+	if (!session) {
+		session = { tool: row.tool, instance: row.instance, session: row.session, startTime: row.time, lastTime: row.time,
+			project: null, parent: null, sessionType: unknown, status: 'unknown', statusTime: null };
+		sessions.set(row.session, session);
+	}
+	return session;
 }
 
 function field(row, session, name) {
@@ -197,23 +224,14 @@ export function prepareHistory(rows) {
 
 function indexPeriod(rows, from, to, previous) {
 	const histories = previous?.histories ?? new Map(), priorStates = previous?.priorStates ?? new Map();
-	const candidates = [];
-	const last = previous?.candidates.at(-1)?.row.time ?? -Infinity;
+	const candidates = [], parents = [];
+	const last = previous?.candidates.at(-1)?.time ?? -Infinity;
 	let session, rollup = previous?.rollup;
 	for (const row of rows) {
 		if (row.time >= to) continue;
 		// Late records and ties may change the order or evidence of earlier buckets.
 		if (previous && (row.time <= last || row.time < from)) return;
-		// Rows from SQLite are contiguous by session. Unsorted imports can revisit a prior session.
-		if (!session || row.session !== session.session || row.instance !== session.instance || row.tool !== session.tool) {
-			const key = sessionKey(row);
-			session = histories.get(key);
-			if (!session) {
-				session = { tool: row.tool, instance: row.instance, session: row.session, startTime: row.time, lastTime: row.time,
-					project: null, parent: null, sessionType: unknown, status: 'unknown', statusTime: null };
-				histories.set(key, session);
-			}
-		}
+		session = sessionFor(histories, row, session);
 		if (previous && (session.startTime <= last || session.startTime < from)) {
 			// Earlier rows may inherit this metadata, including under filters and drilldown.
 			if (row.kind === 'session' || (row.project != null && row.project !== session.project) ||
@@ -223,7 +241,10 @@ function indexPeriod(rows, from, to, previous) {
 		session.startTime = Math.min(session.startTime, row.time);
 		session.lastTime = Math.max(session.lastTime, row.time);
 		session.project ??= row.project ?? null;
-		session.parent ??= row.parent ?? null;
+		if (session.parent == null && row.parent != null) {
+			session.parent = row.parent;
+			if (row.parent && session.sessionType === unknown) parents.push(session);
+		}
 		if (row.kind === 'session' && !row.id.startsWith('modified:')) session.createdAt = Math.min(session.createdAt ?? row.time, row.time);
 		if (row.origin === 'child') session.sessionType = 'child';
 		else if (row.origin === 'main' && session.sessionType !== 'child') session.sessionType = 'main';
@@ -237,19 +258,18 @@ function indexPeriod(rows, from, to, previous) {
 			session.status = row.kind;
 			session.statusTime = row.time;
 		}
-		if (row.time >= from) candidates.push({row, session});
+		if (row.time >= from) candidates.push(row);
 		else if (states.has(row.kind) && row.time >= (priorStates.get(session)?.time ?? -Infinity)) {
 			priorStates.set(session, row);
 		}
 	}
 	if (previous && !candidates.length) return previous;
-	for (const session of histories.values()) {
-		if (session.sessionType === unknown && session.parent) session.sessionType = 'child';
-	}
-	candidates.sort((a, b) => a.row.time - b.row.time);
+	// Explicit origin later in this batch takes precedence over inferred lineage.
+	for (const session of parents) if (session.sessionType === unknown) session.sessionType = 'child';
+	candidates.sort((a, b) => a.time - b.time);
 	// Index outcomes before filtering: an error-only drilldown must retain recovery evidence.
 	const outcomes = previous?.outcomes ?? new Map(), pending = previous?.pending ?? new Map();
-	for (const {row} of candidates) {
+	for (const row of candidates) {
 		if (!row.request || (!pending.size && row.kind !== 'error')) continue;
 		if (row.kind !== 'error' && row.kind !== 'usage' && row.kind !== 'failed') continue;
 		const key = JSON.stringify([row.tool, row.instance, row.session, row.request]);
@@ -300,9 +320,10 @@ function select(index, options, summaryOnly) {
 	const events = saved ? saved.events.slice() : [], errors = saved ? saved.errors.slice() : [];
 	const query = search.toLowerCase();
 	const hour = !summaryOnly && bucket === 'hour' ? new Date(0) : null;
-	let point, offset, date;
+	let point, offset, date, session;
 	for (let i = saved?.length ?? 0; i < candidates.length; i++) {
-		const { row, session } = candidates[i];
+		const row = candidates[i];
+		session = sessionFor(index.histories, row, session);
 		const state = !summaryOnly && states.has(row.kind);
 		const matches = (!criteria.length || !criteria.some(([name, value]) => field(row, session, name) !== value))
 			&& (!query || matchesSearch(row, session, query));

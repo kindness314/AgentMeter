@@ -169,9 +169,13 @@ async function inspect(win) {
 		append(`seed-${id}`, id);
 	}
 	await total('10,150');
-	const state = () => evaluate(`window.monitor.snapshot().then(({status, known, total}) => ({
-		status, known, total, displayed:document.querySelector('#total').textContent
-	}))`);
+	// A pending render can advance the DOM while a snapshot is in flight. Read the
+	// display first so a completed round is always checked against a subsequent snapshot.
+	const state = () => evaluate(`(async () => {
+		const displayed = document.querySelector('#total').textContent;
+		const {status, known, total} = await window.monitor.snapshot();
+		return {status, known, total, displayed};
+	})()`);
 	const seeded = {status:'active', known:84, total:10150, displayed:'10,150'};
 	assert.deepEqual(await state(), seeded);
 	// Drain creation notifications, then anchor both rounds to a fresh three-second sweep interval.
@@ -187,7 +191,8 @@ async function inspect(win) {
 			await delay(50);
 			current = await state();
 		}
-		assert.deepEqual(current, {status:'active', known, total:tokens, displayed});
+		assert.deepEqual(current, {status:'active', known, total:tokens, displayed},
+			`${size} concurrent appends, expected ${known} records and ${tokens} tokens, observed ${JSON.stringify(current)}`);
 		assert.ok(performance.now() < deadline, `Late desktop update for ${size} concurrent appends`);
 	}
 	console.log('Live desktop totals and known usage verified for 64 and 65 concurrent appends');

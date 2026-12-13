@@ -1,10 +1,40 @@
 import { expect, test } from 'bun:test';
-import { analyze, prepareHistory, range, report } from './analytics.js';
+import { analyze, decodePage, prepareHistory, range, report } from './analytics.js';
 
 const at = (month: number, day: number, hour = 0, year = 2024) => new Date(year, month - 1, day, hour).getTime();
 function row(time: number, data: Record<string, unknown> = {}) {
 	return { tool: 'omp', instance: 'a', session: 's', origin: 'main', kind: 'usage', id: String(time), time, ...data };
 }
+
+test('packed pages preserve sparse fields, repeated strings and measured zeroes across row shapes', () => {
+	const common = {tool:'omp', instance:'work', session:'s', kind:'usage', project:'repo', origin:'main',
+		access:'api', protocol:'chat', provider:'local', metering:'reported', attempt:1, output:0, durationMs:1};
+	const page = decodePage([4, {...common, id:['a','b','c','d'], time:[1,2,3,4], model:['m',false,null,'n'],
+		input:[0,null,1,2], cacheRead:[0,1,null,3], total:[0,null,1,2], request:['r',false,'s',false],
+		amount:[0,null,null,1], currency:['USD',null,null,'USD'], amountType:['actual',null,null,'actual']}]);
+	expect(page).toEqual([
+		{...common,id:'a',time:1,model:'m',input:0,cacheRead:0,total:0,request:'r',amount:0,currency:'USD',amountType:'actual'},
+		{...common,id:'b',time:2,model:'m',cacheRead:1,request:'r'},
+		{...common,id:'c',time:3,input:1,total:1,request:'s'},
+		{...common,id:'d',time:4,model:'n',input:2,cacheRead:3,total:2,request:'s',amount:1,currency:'USD',amountType:'actual'},
+	]);
+	expect('total' in page[1]).toBe(false);
+	expect('model' in page[2]).toBe(false);
+	expect(analyze(page).totals).toMatchObject({count:4, known:3, total:3, unpriced:2});
+});
+
+test('time-interleaved sessions with the same id keep tool, instance and status evidence separate', () => {
+	const history = prepareHistory([row(1,{kind:'active'}),row(4,{total:3}),
+		row(2,{instance:'b',kind:'failed'}),row(5,{instance:'b',total:7}),row(3,{tool:'pi',total:11})]);
+	const before = analyze(history);
+	expect(before.events.map(event => event.time)).toEqual([1,2,3,4,5]);
+	expect(before.totals).toMatchObject({sessions:3,active:1,failed:1,total:21});
+	expect(analyze(history,{filters:{status:'failed'}}).totals.total).toBe(7);
+	history.append([row(6,{instance:'b',kind:'completed'}),row(7,{tool:'pi',kind:'failed'})]);
+	expect(analyze(history,{filters:{status:'failed'}}).totals.total).toBe(11);
+	expect(analyze(history,{to:6,filters:{status:'failed'}}).totals.total).toBe(7);
+	expect(before.events.map(event => event.time)).toEqual([1,2,3,4,5]);
+});
 
 test('local calendar presets cross leap days, Mondays and year boundaries', () => {
 	const now = at(3, 1, 13);
