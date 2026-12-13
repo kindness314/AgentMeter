@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { activityHistory, analyze, decodePage, prepareHistory, range, report, summarizeHistory } from './analytics.js';
+import { activityHistory, analyze, decodePage, efficiency, efficiencyRows, inputSize, prepareHistory, range, report, summarizeHistory } from './analytics.js';
 
 const at = (month: number, day: number, hour = 0, year = 2024) => new Date(year, month - 1, day, hour).getTime();
 function row(time: number, data: Record<string, unknown> = {}) {
@@ -396,6 +396,58 @@ test('recovery needs later matching request evidence even when filtering errors'
 test('hourly buckets count a session as new only in its first hour and preserve status at hour end', () => {
 	const result = analyze([row(at(3, 1, 8), { kind: 'session' }), row(at(3, 1, 8), { kind: 'active' }), row(at(3, 1, 9), { kind: 'completed' })], { bucket: 'hour' });
 	expect(result.trend.map(x => [x.newSessions, x.active])).toEqual([[1, 1], [0, 0]]);
+});
+
+test('session input uses full measured prompts and never counts inclusive reads twice', () => {
+	for (const tool of ['codex', 'gemini']) {
+		expect(inputSize(row(4, { tool, input: 100, cacheRead: 90 }))).toBe(100);
+		expect(inputSize(row(4, { tool, input: 100 }))).toBe(100);
+		expect(inputSize(row(4, { tool, input: 100, cacheRead: 101 }))).toBeNull();
+	}
+	const data = [row(3, { input: 20, cacheRead: 150, cacheWrite: 30 }), row(1, { input: 50, cacheRead: 0, cacheWrite: 0 }),
+		row(4, { input: 50, cacheRead: 30, cacheWrite: 0 }), row(5, { input: 100 }), row(6, { kind: 'error' }),
+		row(7, { instance: 'b', input: 0, cacheRead: 0, cacheWrite: 0 }), row(8, { tool: 'pi', input: 1, cacheRead: 0, cacheWrite: 0 })];
+	const result = analyze(data);
+	const { contexts } = efficiency(result.events);
+	expect(contexts).toHaveLength(3);
+	expect(contexts[0]).toMatchObject({ count: 4, samples: 3, first: 50, last: 80, growth: 30, peak: 200, input: 330, cacheRate: 180 / 330 });
+	expect(contexts[1]).toMatchObject({ samples: 1, first: 0, last: 0, peak: 0, growth: null, cacheRate: null });
+	expect(efficiencyRows(result.events, contexts[0]).map(r => r.time)).toEqual([1, 3, 4, 5]);
+});
+
+test('late records, tied endpoints and filters preserve the original context snapshot', () => {
+	const sample = (time: number, input: number, model = 'x') => row(time, { id: String(input), tool: 'codex', model, input });
+	const history = prepareHistory([sample(1, 90), sample(3, 40), sample(5, 33, 'y')]);
+	const read = () => efficiency(analyze(history, { filters: { model: 'x' }, search: 'codex' }).events).contexts[0];
+	const before = read();
+	expect(before).toMatchObject({ first: 90, last: 40, growth: -50, cacheRate: null });
+	history.append([sample(2, 200), sample(3, 80)]);
+	expect(read()).toMatchObject({ first: 90, last: null, growth: null, peak: 200 });
+	history.append([sample(4, 0), sample(1, 70)]);
+	expect(read()).toMatchObject({ first: null, last: 0, growth: null, samples: 6 });
+	expect(before.growth).toBe(-50);
+});
+
+test('model efficiency separates hosts, currencies and incomplete denominators', () => {
+	const sample = (time: number, fields = {}) => row(time, { tool: 'codex', model: 'same', provider: 'a', ...fields });
+	const rows = [sample(1, { output: 100, durationMs: 1000, input: 300, cacheRead: 150, total: 400, currency: 'USD', amountType: 'actual', amount: 0.2 }),
+		sample(2, { output: 20, durationMs: 3000, input: 100, cacheRead: 0, total: 120, currency: 'USD', amountType: 'local', amount: 0.06 }),
+		sample(3, { output: 30, durationMs: 0, input: 20, total: 50, currency: 'CNY', amountType: 'estimated', amount: 0 }),
+		sample(4, { currency: 'USD', amount: 99, amountType: 'actual' }), sample(5, { total: 0, amount: 3, amountType: 'actual', currency: 'USD' }),
+		sample(6, { total: 100, amount: 3, amountType: 'subscription', currency: 'USD' }), sample(7, { kind: 'error' }),
+		sample(8, { provider: 'b', kind: 'error' }), sample(9, { tool: 'pi', total: 0 }), sample(10, { kind: 'tool_error' }), sample(11, { kind: 'session' })];
+	const events = analyze(rows).events;
+	const { models, currencies } = efficiency(events);
+	expect(models).toHaveLength(3);
+	const model = models[0];
+	expect(model).toMatchObject({ count: 6, requests: 7, total: 670, known: 5, speed: 30, timed: 2, errorRate: 1 / 7,
+		average: 140, samples: 3, cacheSamples: 2, cacheRate: 150 / 400 });
+	expect(currencies).toEqual(['CNY', 'USD']);
+	expect(model.costs.get('USD')).toMatchObject({ count: 2, tokens: 520, perMillion: 500 });
+	expect(model.costs.get('CNY')).toMatchObject({ count: 1, perMillion: 0 });
+	expect(models[1]).toMatchObject({ provider: 'b', total: null, errorRate: 1, speed: null });
+	expect(models[2]).toMatchObject({ tool: 'pi', total: 0, cacheRate: null });
+	expect(efficiencyRows(events, model).map(r => r.time)).toEqual([1, 2, 3, 4, 5, 6, 7]);
 });
 
 test('activity separates local years and counts leap-day streaks without treating errors as usage', () => {

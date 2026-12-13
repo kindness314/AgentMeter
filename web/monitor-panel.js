@@ -1,4 +1,4 @@
-import { pricingStatus } from './analytics.js';
+import { efficiency, efficiencyRows, inputSize, pricingStatus } from './analytics.js';
 import { cacheCostSummary, inclusiveInput, supportsRates } from './pricing.js';
 
 export const tools = {
@@ -313,11 +313,14 @@ const activityText = (label, bin) => `${label} · ${num(bin.count)} 条用量 ·
 let activityYear, activityUnit = 'total';
 
 function openRecords(label, rows, daily = false) {
-	const dialog = document.getElementById('day-dialog');
 	const title = daily ? '当日用量' : label;
 	pages.delete(title);
-	document.getElementById('day-title').textContent = `${label} · ${num(rows.length)} 条${daily ? '用量' : '记录'}`;
-	document.getElementById('day-body').replaceChildren(events(rows, title));
+	showRecords(`${label} · ${num(rows.length)} 条${daily ? '用量' : '记录'}`, events(rows, title));
+}
+function showRecords(title, ...body) {
+	const dialog = document.getElementById('day-dialog');
+	document.getElementById('day-title').textContent = title;
+	document.getElementById('day-body').replaceChildren(...body);
 	dialog.showModal();
 	dialog.scrollTop = 0;
 }
@@ -544,8 +547,112 @@ export function errors(result, open) {
 		list('错误记录', ['时间', '分类', '结果', '工具', '会话', '请求', '尝试序号', '类型', '结果证据时间'], result.errors,
 			row => [eventLink(row), display('errorClass', row.errorClass), state('outcome', row.outcome), display('tool', row.tool), sessionLink(row, open), clipped(row.request), num(row.attempt), display('kind', row.kind), time(row.evidenceTime)]));
 }
+const rankOrder = { model: 'total', context: 'growth', currency: '' };
+const signed = value => value > 0 ? `+${num(value)}` : num(value);
+function withSample(value, count, all, label = '') {
+	const cell = numeric(value);
+	if (all) cell.append(el('small', 'sample', `${label}${num(count)} / ${num(all)}`));
+	return cell;
+}
+function rankLink(text, source, action) {
+	const link = button(text, action, 'link clip');
+	link.title = text;
+	const detail = clipped(source);
+	detail.classList.add('sample');
+	return el('div', 'rank-link', link, detail);
+}
+function modelEvidence(rows, item) {
+	const title = '模型请求明细';
+	pages.delete(title);
+	const breakdown = Array.from(item.costs, ([currency, cost]) => [currency, numeric(amountText(cost.amount)),
+		numeric(num(cost.tokens)), numeric(amountText(cost.perMillion)), numeric(num(cost.count)), numeric(num(cost.estimated))]);
+	showRecords(title, note(`${display('tool', item.tool)} · ${item.provider ?? '未知供应商'} · ${item.model ?? '未知模型'}`),
+		breakdown.length ? table('单位费用依据', ['币种', '匹配金额', '匹配 Token', '每百万费用', '样本数', '其中估算'], breakdown) : note('缺少可计算单位费用的金额或 Token 总量。'),
+		list(title, ['时间', '类型', '会话', '完整输入', '缓存读', '输出', '耗时（ms）', '金额', '费用类型'], rows,
+			row => [eventLink(row), display('kind', row.kind), clipped(row.session), numeric(num(inputSize(row))), numeric(num(row.cacheRead)),
+				numeric(num(row.output)), numeric(num(row.durationMs)), numeric(row.amount == null ? '—' : `${row.currency ?? ''} ${amountText(row.amount)}`),
+				display('amountType', row.amountType)], 20));
+}
+function contextEvidence(rows, item) {
+	const title = '会话输入明细';
+	pages.delete(title);
+	showRecords(title, note(`${display('tool', item.tool)} · ${item.instance} · ${item.session}`),
+		list(title, ['时间', '模型', '完整输入', '相对本会话峰值', '缓存读', '缓存读取占比', '输出'], rows, row => {
+			const input = inputSize(row);
+			let bar = '—';
+			if (input != null && item.peak > 0) {
+				bar = el('progress', 'input-bar');
+				bar.max = item.peak;
+				bar.value = input;
+				bar.title = rate(input / item.peak);
+				bar.setAttribute('aria-label', `相对峰值 ${bar.title}`);
+			}
+			return [eventLink(row), clipped(row.model), numeric(num(input)), bar, numeric(num(row.cacheRead)),
+				numeric(input && row.cacheRead != null ? rate(row.cacheRead / input) : '—'), numeric(num(row.output))];
+		}, 20));
+}
+
+function ranking(kind, entries, currencies, events) {
+	const model = kind === 'model';
+	const title = model ? '模型效率' : '会话输入变化';
+	const body = el('div');
+	const choices = model ? { total: '总 Token', requests: '请求次数', average: '平均输入', speed: '输出速度', cacheRate: '缓存读取占比', errorRate: '请求错误率' }
+		: { growth: '净增长', peak: '输入峰值', input: '累计输入', cacheRate: '缓存读取占比' };
+	const hasCost = model && currencies.length > 0;
+	if (hasCost) {
+		choices.cost = '每百万费用（从低到高）';
+		if (!currencies.includes(rankOrder.currency)) rankOrder.currency = currencies[0];
+	}
+	if (!Object.hasOwn(choices, rankOrder[kind])) rankOrder[kind] = 'total';
+	const headers = model ? ['模型 · 工具 / 供应商', '请求', '总 Token', '平均输入', '输出 Token/s', '缓存读取占比', '请求错误率']
+		: ['会话 · 工具 / 实例', '已知 / 用量', '首次输入', '末次输入', '净增长', '输入峰值', '累计输入', '缓存读取占比'];
+	if (hasCost) headers.push('费用 / 百万 Token');
+	function cells(item) {
+		const source = display('tool', item.tool);
+		const cache = withSample(rate(item.cacheRate), item.cacheSamples, item.count);
+		if (!model) return [rankLink(item.session, `${source} · ${item.instance}`, () => contextEvidence(efficiencyRows(events, item), item)),
+			numeric(`${num(item.samples)} / ${num(item.count)}`), numeric(num(item.first)), numeric(num(item.last)), numeric(signed(item.growth)),
+			numeric(num(item.peak)), numeric(num(item.input)), cache];
+		const row = [rankLink(item.model ?? '未知模型', `${source} · ${item.provider ?? '未知供应商'}`, () => modelEvidence(efficiencyRows(events, item), item)),
+			numeric(num(item.requests)), withSample(num(item.total), item.known, item.count), withSample(num(item.average), item.samples, item.count),
+			withSample(num(item.speed), item.timed, item.count), cache, withSample(rate(item.errorRate), item.errors, item.requests, '错误 ')];
+		if (hasCost) {
+			const cost = item.costs.get(rankOrder.currency);
+			const value = cost ? amountText(Number(cost.perMillion.toPrecision(6))) : '—';
+			row.push(withSample(value, cost?.count ?? 0, item.count));
+		}
+		return row;
+	}
+	function draw() {
+		const key = rankOrder[kind];
+		const value = item => key === 'cost' ? item.costs.get(rankOrder.currency)?.perMillion : item[key];
+		entries.sort((a, b) => {
+			const x = value(a), y = value(b);
+			if (x == null || y == null) return Number(x == null) - Number(y == null);
+			return key === 'cost' ? x - y : y - x;
+		});
+		body.replaceChildren(list(title, headers, entries, cells, 8));
+	}
+	function change(key, value) {
+		rankOrder[key] = value;
+		pages.delete(title);
+		draw();
+	}
+	const head = heading(title, control(`${kind}-order`, '排序', choices, rankOrder[kind], value => change(kind, value)));
+	if (hasCost) head.append(control('model-currency', '费用币种', Object.fromEntries(currencies.map(c => [c, c])), rankOrder.currency, value => change('currency', value)));
+	draw();
+	const section = el('section', 'ranking', head, body);
+	if (model) {
+		section.append(note('点击模型查看请求。小字为样本数 / 用量条数，错误率下方为错误 / 请求。速度按有耗时的输出总量除以对应总秒数。'));
+		if (hasCost) section.append(note('每百万 Token 费用按所选币种的匹配金额与总量折算，含估算。排除订阅等价、总量为零或未知的记录，无匹配样本显示 —。'));
+	} else section.append(note('点击会话查看逐次输入。完整输入含缓存读写，反映请求规模。净增长按筛选范围内最后与最早的已知输入之差计算，时序不明时显示 —。'));
+	return section;
+}
+
 export function evaluation(result, open) {
-	return el('section', '', heading('会话指标'),
+	const { models, contexts, currencies } = efficiency(result.events);
+	return el('section', '', models.length ? ranking('model', models, currencies, result.events) : '',
+		contexts.length ? ranking('context', contexts, currencies, result.events) : '', heading('会话指标'),
 		pairs(result.evaluation.map(item => [item.title, item.detail]), 'evaluation'),
 		heading('指标依据', button('查看相关会话', open)), events(result.events, '指标事件'));
 }

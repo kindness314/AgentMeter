@@ -1,4 +1,4 @@
-import { cacheCostSummary, cacheInput } from './pricing.js';
+import { cacheCostSummary, cacheInput, inclusiveInput } from './pricing.js';
 
 const unknown = '未知';
 const endOfTime = 8640000000000000;
@@ -399,12 +399,16 @@ function searchSelection(index, search, filters) {
 }
 
 // Keep distinct hosts separate even when their model identifiers are identical.
-function addUnpricedModel(tools, row) {
-	const tool = row.tool, provider = row.provider || unknown, model = row.model || unknown;
+function modelsFor(tools, tool, provider) {
 	let providers = tools.get(tool);
 	if (!providers) tools.set(tool, providers = new Map());
 	let models = providers.get(provider);
 	if (!models) providers.set(provider, models = new Map());
+	return models;
+}
+function addUnpricedModel(tools, row) {
+	const tool = row.tool, provider = row.provider || unknown, model = row.model || unknown;
+	const models = modelsFor(tools, tool, provider);
 	let item = models.get(model);
 	if (!item) {
 		item = { tool, provider, model, count: 0, known: 0, total: null };
@@ -589,6 +593,108 @@ function select(index, options, mode) {
 		result.sessions = Array.from(sessions, ([session, value]) => snapshot(value, session)).sort((a, b) => b.lastTime - a.lastTime);
 	}
 	return result;
+}
+
+// Inclusive counters still measure the full prompt when the cached part is unknown.
+export function inputSize(row) {
+	if (row.kind === 'usage' && inclusiveInput(row.tool) && row.cacheRead == null) return row.input ?? null;
+	return cacheInput(row);
+}
+
+function inputMetrics() {
+	return { samples: 0, input: null, cacheSamples: 0, cacheTokens: 0, read: 0 };
+}
+function addInput(target, input, read) {
+	target.samples++;
+	target.input = (target.input ?? 0) + input;
+	if (input > 0 && read != null) {
+		target.cacheSamples++;
+		target.cacheTokens += input;
+		target.read += read;
+	}
+}
+
+function addContext(context, row, input) {
+	context.count++;
+	if (input == null) return;
+	addInput(context, input, row.cacheRead);
+	context.peak = Math.max(context.peak ?? 0, input);
+	// Different prompt sizes at the same timestamp have no reliable first/last order.
+	if (context.samples === 1) {
+		context.firstAt = row.time;
+		context.first = input;
+	} else if (context.firstAt === row.time && context.first !== input) context.first = null;
+	if (context.lastAt !== row.time) context.last = input;
+	else if (context.last !== input) context.last = null;
+	context.lastAt = row.time;
+}
+
+// Only the evaluation page needs these groups. Use its already filtered, time-ordered events.
+export function efficiency(events) {
+	const tools = new Map(), histories = new Map(), currencies = new Set();
+	const models = [], contexts = [];
+	let session;
+	for (const row of events) {
+		if (row.kind !== 'usage' && row.kind !== 'error') continue;
+		const provider = row.provider || null, model = row.model || null;
+		const hosts = modelsFor(tools, row.tool, provider);
+		let item = hosts.get(model);
+		if (!item) {
+			item = { ...activityBin(), ...inputMetrics(), tool: row.tool, provider, model, requests: 0, errors: 0,
+				timed: 0, output: 0, milliseconds: 0, costs: new Map() };
+			hosts.set(model, item);
+			models.push(item);
+		}
+		item.requests++;
+		if (row.kind === 'error') { item.errors++; continue; }
+		recordUsage(item, row);
+		const input = inputSize(row);
+		if (input != null) addInput(item, input, row.cacheRead);
+		if (row.durationMs > 0 && row.output != null) {
+			item.timed++;
+			item.output += row.output;
+			item.milliseconds += row.durationMs;
+		}
+		if (row.total > 0 && row.amountType !== 'subscription' && pricingStatus(row) === 'priced') {
+			let cost = item.costs.get(row.currency);
+			if (!cost) {
+				currencies.add(row.currency);
+				item.costs.set(row.currency, cost = { count: 0, tokens: 0, amount: 0, estimated: 0 });
+			}
+			cost.count++;
+			cost.tokens += row.total;
+			cost.amount += row.amount;
+			if (row.amountType !== 'actual') cost.estimated++;
+		}
+		session = sessionFor(histories, row, session);
+		if (!session.context) {
+			session.context = { ...inputMetrics(), tool: row.tool, instance: row.instance, session: row.session,
+				count: 0, first: null, last: null, peak: null };
+			contexts.push(session.context);
+		}
+		addContext(session.context, row, input);
+	}
+	for (const item of models) {
+		item.average = item.samples ? item.input / item.samples : null;
+		item.cacheRate = item.cacheTokens ? item.read / item.cacheTokens : null;
+		item.speed = item.timed ? item.output * 1000 / item.milliseconds : null;
+		item.errorRate = item.errors / item.requests;
+		for (const cost of item.costs.values()) cost.perMillion = cost.amount / cost.tokens * 1e6;
+	}
+	for (const context of contexts) {
+		context.cacheRate = context.cacheTokens ? context.read / context.cacheTokens : null;
+		context.growth = context.first != null && context.last != null && context.firstAt < context.lastAt
+			? context.last - context.first : null;
+	}
+	return { models, contexts, currencies: [...currencies].sort() };
+}
+
+// Keep event references out of the ranking. Materialize only the group opened by the user.
+export function efficiencyRows(events, item) {
+	if ('session' in item) return events.filter(row => row.kind === 'usage' && row.tool === item.tool
+		&& row.instance === item.instance && row.session === item.session);
+	return events.filter(row => (row.kind === 'usage' || row.kind === 'error') && row.tool === item.tool
+		&& (row.provider || null) === item.provider && (row.model || null) === item.model);
 }
 
 function evaluate({ totals, events, sessions }, from) {
