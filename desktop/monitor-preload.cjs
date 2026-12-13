@@ -9,5 +9,6 @@ contextBridge.exposeInMainWorld("monitor", {
 	copy: text => ipcRenderer.invoke("monitor:copy", text),
 	toggleHud: () => ipcRenderer.invoke("monitor:hud"),
 	toggleQuick: () => ipcRenderer.invoke("monitor:quick"),
+	onChange(callback) { ipcRenderer.on("monitor:changed", () => callback()); },
 	onFilter(callback) { ipcRenderer.on("monitor:filter", (_, tool) => callback(tool)); },
 });

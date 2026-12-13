@@ -411,5 +411,6 @@ monitor.onFilter(tool => {
 	navigate('stats');
 	void refresh();
 });
+monitor.onChange(() => { void refresh(); });
 document.addEventListener('visibilitychange', refresh);
 void refresh();

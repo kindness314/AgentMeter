@@ -22,7 +22,7 @@ function parse(line: string) {
 export async function serve(path: string, catalog: Catalog) {
 	if (!path || !isAbsolute(path)) throw new Error("Invalid storage path");
 	const importing = Promise.withResolvers<void>();
-	const monitor = startMonitor(path, catalog, importing.resolve);
+	const monitor = startMonitor(path, catalog, importing.resolve, () => console.log('{"type":"changed"}'));
 	try {
 		const initial = monitor.refresh();
 		const readable = Promise.race([initial, importing.promise]);

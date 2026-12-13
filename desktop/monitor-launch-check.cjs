@@ -63,10 +63,17 @@ async function inspect(win) {
 		for (let i=0; i<80 && !(await read()).includes(expected); i++) await delay(100);
 		assert.equal(await evaluate('document.querySelector("#total").textContent'),expected);
 	}
+	const notices = evaluate(`(() => {
+		const {promise,resolve} = Promise.withResolvers();
+		let changes = 0;
+		window.monitor.onChange(() => { if (++changes === 2) resolve(changes); });
+		return promise;
+	})()`);
 	append('added-after-cursor-loss');
 	await total('9,460');
 	append('added-incrementally');
 	await total('9,470');
+	assert.equal(await notices, 2);
 	async function search(text, expected) {
 		await evaluate(`(() => { const input = document.querySelector('#search'); input.value = ${JSON.stringify(text)};
 			input.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter'})); })()`);

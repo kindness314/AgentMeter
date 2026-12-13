@@ -11,7 +11,7 @@ const { bindLifetime } = require("./monitor-lifetime.cjs");
 const page = path.resolve(__dirname, "../web/monitor.html");
 const worker = path.resolve(__dirname, "../.tmp/monitor-worker.exe");
 
-function connect(command) {
+function connect(command, notify) {
 	const [executable, ...args] = command;
 	const { USERPROFILE, HOME, PATH, SystemRoot, TEMP, TMP } = process.env;
 	const child = spawn(executable, args, { windowsHide: true, stdio: ["pipe", "pipe", "ignore"],
@@ -40,6 +40,8 @@ function connect(command) {
 		let message;
 		try { message = JSON.parse(line); } catch { fail(); return; }
 		if (message.type === "ready") return ready.resolve();
+		// Unsolicited changes do not consume a queued snapshot or event-page response.
+		if (message.type === "changed") return notify();
 		if (!pending) return;
 		queue.shift();
 		if (message.type === "summary" || message.type === "overview") pending.resolve(message);
@@ -78,8 +80,10 @@ function trayImage() {
 }
 
 async function startDesktop(directory, command = file => [worker, file]) {
-	const connection = connect(command(path.join(directory, "history.db")));
 	let tray, win, lifetime, surfaces;
+	const connection = connect(command(path.join(directory, "history.db")), () => {
+		if (win && !win.isDestroyed() && win.isVisible()) win.webContents.send("monitor:changed");
+	});
 	const channels = [];
 	const settingsPath = path.join(directory, "desktop.json");
 	const settings = { hud: false, quick: false };

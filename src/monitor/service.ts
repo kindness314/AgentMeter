@@ -13,7 +13,7 @@ const capabilities: Record<string, string[]> = {
 	opencode: ["会话", "用量", "模型", "费用"], dsh: ["会话", "用量", "模型"],
 };
 
-export function startMonitor(path: string, catalog: Catalog, onImport?: () => void) {
+export function startMonitor(path: string, catalog: Catalog, onImport?: () => void, onChange?: () => void) {
 	mkdirSync(dirname(path), { recursive: true });
 	const directory = realpathSync.native(dirname(resolve(path)));
 	if (existsSync(path) && !contains(directory, realpathSync.native(path))) throw new Error("Storage overlap");
@@ -41,7 +41,8 @@ export function startMonitor(path: string, catalog: Catalog, onImport?: () => vo
 		const seen = new Set<string>();
 		const next: Report[] = [];
 		let changed = false;
-		const cold = !reports.length && summary.count === 0;
+		const initial = !reports.length;
+		const cold = initial && summary.count === 0;
 		for (const entries of groups.values()) {
 			if (stopped()) break;
 			const item = entries[0];
@@ -67,6 +68,7 @@ export function startMonitor(path: string, catalog: Catalog, onImport?: () => vo
 			revision++;
 		}
 		reports = next;
+		if (changed && !initial && !stopped()) onChange?.();
 	}
 	function refresh(force = false): Promise<void> {
 		if (closing) return closing;

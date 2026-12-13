@@ -117,6 +117,27 @@ test('cold import publishes committed batches and isolates a conflicting transcr
 	} finally { resume.resolve(); await service.stop(); rmSync(root,{recursive:true}); }
 });
 
+test('live updates announce committed totals once and skip unchanged scans', async () => {
+	const root = mkdtempSync(resolve('.tmp/service-'));
+	const dir = resolve(root,'input');
+	mkdirSync(dir);
+	const file = resolve(dir,'rows');
+	writeFileSync(file,'12\n');
+	const totals: (number|null)[] = [];
+	const service = startMonitor(resolve(root,'db/history.db'),fixtureSource(dir),undefined,() => {
+		totals.push(service.snapshot().total);
+	});
+	try {
+		await service.refresh();
+		appendFileSync(file,'10\n');
+		await Promise.all([service.refresh(),service.refresh()]);
+		await service.refresh();
+		appendFileSync(file,'10\n');
+		await service.refresh();
+		expect(totals).toEqual([22,32]);
+	} finally { await service.stop(); rmSync(root,{recursive:true}); }
+});
+
 test("rejects overlapping data roots and reports source failures", async () => {
 	const root = mkdtempSync(resolve(".tmp/service-"));
 	const service = startMonitor(`${root}/db/history.db`, fixtureSource(root));
