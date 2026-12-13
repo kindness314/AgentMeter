@@ -72,6 +72,23 @@ test("DSH lineage alone does not make a conversation a subagent", async () => {
 	}
 });
 
+test("DSH v0 keeps own calls across empty seed markers and settles each stream attempt once", async () => {
+	const header = {type:"session",version:0,id:"legacy",createdAt:modified};
+	const event = (seq:number,type:string,extra={}) => ({seq,type,time:modified+seq,data:{turn:1,step:2,...extra}});
+	const chunk = (seq:number,inputTokens:number) => event(seq,"assistant/chunk",{chunk:{type:"usage",usage:{inputTokens,outputTokens:0}}});
+	const body = lines(chunk(0,3),event(1,"llm/retry-started"),chunk(2,0),event(3,"llm/retry-started"),
+		{type:"text-chunks",firstSeq:4,data:{}},chunk(8,5),event(9,"assistant/message",{usage:{inputTokens:5,outputTokens:2}}),
+		event(10,"session/end-seed"),event(11,"compaction/summary",{usage:{inputTokens:1,outputTokens:1}}));
+	const rows = await collect("dsh","p/session.jsonl.zstd",Bun.zstdCompressSync(lines(header)+body));
+	expect(rows.slice(1).map(e=>[e.id,e.total])).toEqual([["usage:0",3],["usage:9",7],["usage:11",2]]);
+	for (const version of [0,1]) {
+		const file = version ? "p/session.v1.jsonl" : "p/session.jsonl";
+		const own = await collect("dsh",file,lines({...header,version,seedLength:8})+body);
+		expect(own.slice(1).map(e=>[e.id,e.total,e.attempt])).toEqual([["usage:9",7,1],["usage:11",2,1]]);
+		await expect(collect("dsh",file,lines({...header,version,seedLength:-1})+body)).rejects.toThrow("malformed");
+	}
+});
+
 test("DSH excludes inherited data and obsolete generations, folds retries and final settlements", async () => {
 	const path = "--project--/child/session.v4.jsonl";
 	const header = lines({type: "session", id: "child", version: 4, parentSession: "main", createdAt: modified, isSeeded: true});

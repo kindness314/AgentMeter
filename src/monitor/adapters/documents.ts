@@ -111,13 +111,18 @@ function dsh(text: string, version: number): UsageEvent[] {
 	const first: UsageEvent = {...common, kind: "session", id: "session", time: timestamp(header.createdAt)};
 	const events = new Map<string, UsageEvent>();
 	const attempts = new Map<string, number>();
-	let seeded = header.isSeeded === true;
+	// Released v0/v1 use a logical event count. Packed chunk runs span multiple sequences.
+	const legacy = version < 2;
+	const cut = legacy && header.seedLength !== undefined ? count(header.seedLength) : 0;
+	if (cut === undefined) throw Error("malformed");
+	let seeded = !legacy && header.isSeeded === true;
 	for (const row of rows) {
 		const data = row.data;
 		const seq = count(row.seq);
-		if (version < 2 && header.seedLength !== 0) continue;
+		if (legacy && (row.type === "text-chunks" || row.type === "reasoning-chunks" || row.type === "tool-call-chunks")) continue;
 		if (!object(data) || seq === undefined) throw Error("malformed");
-		if (row.type === "session/end-seed" && data.inherited === true) {
+		if (seq < cut) continue;
+		if (!legacy && row.type === "session/end-seed" && data.inherited === true) {
 			events.clear();
 			attempts.clear();
 			seeded = false;
@@ -137,11 +142,13 @@ function dsh(text: string, version: number): UsageEvent[] {
 			attempts.set(request, attempt + 1);
 			continue;
 		}
-		if (!["assistant/attempt", "assistant/message", "compaction/summary"].includes(String(row.type))) continue;
+		const chunk = legacy && request && row.type === "assistant/chunk" && object(data.chunk) && data.chunk.type === "usage"
+			? data.chunk : undefined;
+		if (!chunk && !["assistant/attempt", "assistant/message", "compaction/summary"].includes(String(row.type))) continue;
 		const time = timestamp(row.time);
 		const source = object(data.message) && object(data.message.source) ? data.message.source : data;
 		const base = {...common, time, request, attempt, model: label(source.model), provider: label(source.provider)};
-		let usage = data.usage;
+		let usage = chunk ? chunk.usage : data.usage;
 		if (Array.isArray(data.stream)) {
 			for (const item of data.stream) {
 				if (!object(item) || item.type !== "chunk" || !object(item.chunk)) continue;
@@ -161,6 +168,7 @@ function dsh(text: string, version: number): UsageEvent[] {
 		const cacheRead = count(usage.cacheReadTokens), cacheWrite = count(usage.cacheWriteTokens);
 		if (input === undefined && output === undefined && cacheRead === undefined && cacheWrite === undefined) continue;
 		const total = input === undefined || output === undefined ? undefined : input + output + (cacheRead ?? 0) + (cacheWrite ?? 0);
+		if (chunk && !total) continue;
 		const id = `usage:${seq}`;
 		const key = request && row.type !== "compaction/summary" ? `usage:${request}:${attempt}` : id;
 		events.set(key, revisedUsage({...base, id, kind: "usage", input, output, cacheRead, cacheWrite, total,

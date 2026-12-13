@@ -69,7 +69,8 @@ async function ingest(history: History, source: Report, item: Candidate, force: 
 	const incremental = reader.incremental && /\.jsonl$/i.test(relative);
 	let stamp = `${info.ino}/${info.size}/${info.mtimeMs}/${info.ctimeMs}`;
 	// Revisit old checkpoints once when the decoding rules change.
-	const version = tool === 'omp' || tool === 'codex' || tool === 'claude' || tool === 'dsh' || tool === 'gemini' ? 'v3/' :
+	const version = tool === 'dsh' && /(?:^|\/)session(?:\.v1)?\.jsonl(?:\.zstd)?$/.test(relative) ? 'v4/' :
+		tool === 'omp' || tool === 'codex' || tool === 'claude' || tool === 'dsh' || tool === 'gemini' ? 'v3/' :
 		incremental ? 'v2/' : '';
 	stamp = version + stamp;
 	if (/\.(?:sqlite3?|db)$/i.test(file)) {
