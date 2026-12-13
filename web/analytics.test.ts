@@ -9,8 +9,8 @@ function row(time: number, data: Record<string, unknown> = {}) {
 test('packed pages preserve sparse fields, repeated strings and measured zeroes across row shapes', () => {
 	const common = {tool:'omp', instance:'work', session:'s', kind:'usage', project:'repo', origin:'main',
 		access:'api', protocol:'chat', provider:'local', metering:'reported', attempt:1, output:0, durationMs:1};
-	const page = decodePage([4, {...common, id:['a','b','c','d'], time:[1,2,3,4], model:['m',false,null,'n'],
-		input:[0,null,1,2], cacheRead:[0,1,null,3], total:[0,null,1,2], request:['r',false,'s',false],
+	const page = decodePage([4, {...common, id:['a','b','c','d'], time:[1,2,3,4], model:[[2,'m'],null,'n'],
+		input:[0,null,1,2], cacheRead:[0,1,null,3], total:[0,null,1,2], request:[[2,'r'],[2,'s']],
 		amount:[0,null,null,1], currency:['USD',null,null,'USD'], amountType:['actual',null,null,'actual']}]);
 	expect(page).toEqual([
 		{...common,id:'a',time:1,model:'m',input:0,cacheRead:0,total:0,request:'r',amount:0,currency:'USD',amountType:'actual'},
@@ -21,6 +21,20 @@ test('packed pages preserve sparse fields, repeated strings and measured zeroes 
 	expect('total' in page[1]).toBe(false);
 	expect('model' in page[2]).toBe(false);
 	expect(analyze(page).totals).toMatchObject({count:4, known:3, total:3, unpriced:2});
+});
+
+test('packed runs keep zero, missing amounts and literal identifiers aligned across a whole page', () => {
+	const columns = {tool:'pi', instance:'default', session:[[511,'first'],'second'], kind:'usage',
+		id:Array.from({length:512},(_,i)=>String(i)), time:[[256,10],[256,20]],
+		model:[[4,null],[504,'[5,0]'],[4,null]], total:[[4,0],[504,null],3,2,1,0]};
+	const rows = decodePage([512,columns]);
+	expect(rows[3]).toMatchObject({session:'first',id:'3',total:0});
+	expect('total' in rows[4]).toBe(false);
+	expect(rows[255]).toMatchObject({model:'[5,0]',time:10});
+	expect(rows[256]).toMatchObject({model:'[5,0]',time:20});
+	expect('model' in rows[508]).toBe(false);
+	expect(rows[511]).toMatchObject({session:'second',id:'511',total:0});
+	expect(analyze(rows).totals).toMatchObject({count:512,known:8,total:6});
 });
 
 test('time-interleaved sessions with the same id keep tool, instance and status evidence separate', () => {

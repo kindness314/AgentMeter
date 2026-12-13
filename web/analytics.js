@@ -111,10 +111,25 @@ function add(target, row, session, outcome, status = session.status) {
 	}
 }
 
-// The worker sends a scalar for a shared value and an array for a varying column.
-export function decodePage([count, columns]) {
-	const keys = Object.keys(columns);
-	const varying = keys.filter(key => Array.isArray(columns[key]));
+// A packed column has fewer entries than rows. Only its [length, value] runs need expansion.
+export function decodePage([count, encoded, timeBase]) {
+	const keys = Object.keys(encoded);
+	const varying = keys.filter(key => Array.isArray(encoded[key]));
+	let columns = encoded;
+	for (const key of varying) {
+		const column = encoded[key];
+		if (column.length === count) continue;
+		if (columns === encoded) columns = { ...encoded };
+		const values = new Array(count);
+		let i = 0;
+		for (const item of column) {
+			if (Array.isArray(item)) {
+				values.fill(item[1], i, i + item[0]);
+				i += item[0];
+			} else values[i++] = item;
+		}
+		columns[key] = values;
+	}
 	const sparse = varying.filter(key => columns[key].includes(null));
 	const shapes = new Map();
 	const rows = new Array(count);
@@ -136,8 +151,9 @@ export function decodePage([count, columns]) {
 		const row = { ...shape };
 		for (const key of varying) {
 			const value = columns[key][i];
-			if (value != null) row[key] = value === false ? rows[i - 1][key] : value;
+			if (value != null) row[key] = value;
 		}
+		if (timeBase !== undefined) row.time += timeBase;
 		rows[i] = row;
 	}
 	return rows;

@@ -45,11 +45,12 @@ for (const shutdown of [false, true]) {
 const sessions = resolve(dir, '.pi/agent/sessions');
 mkdirSync(sessions, {recursive:true});
 const timestamp = 1700000000000;
-const rows = [{type:'session',timestamp,id:'paged'}, ...Array.from({length:1024}, (_,i) => ({type:'message',timestamp,id:`p${i}`,message:{role:'assistant',usage:{input:i,output:1}}}))];
+const rows = [{type:'session',timestamp,id:'paged'}, ...Array.from({length:1024}, (_,i) => ({type:'message',timestamp:timestamp+i,id:`p${i}`,
+	message:{role:'assistant',model:i%17<8?'模型 A':'模型 B',usage:{input:i,output:1,cacheRead:i<512?0:32}}}))];
 writeFileSync(resolve(sessions,'paged.jsonl'),rows.map(row=>JSON.stringify(row)+'\n').join(''));
 const current = { from: timestamp, to: timestamp + 1 };
 const requests = [
-	{ type: 'overview', ...current }, { type: 'events' }, { type: 'events', cursor: 1 },
+	{ type: 'overview', from:timestamp, to:timestamp+1024 }, { type: 'events' }, { type: 'events', cursor: 1 },
 	{ type: 'events', ranges: [current] }, { type: 'events', cursor: 3, ranges: [current] },
 	{ type: 'events', cursor: 4, ranges: [comparison] },
 	{ type: 'events', cursor: 5, ranges: [current, comparison] },
@@ -65,7 +66,7 @@ assert.equal(result.status,0);
 const pages = result.stdout.trim().split(/\r?\n/).map(line=>JSON.parse(line));
 assert.deepEqual(pages[0], { type: 'ready' });
 assert.equal(pages[1].type, 'overview');
-assert.equal(pages[1].totals.total,524800);
+assert.equal(pages[1].totals.total,541184);
 assert.equal(pages[1].groups[0].key,'pi');
 assert.equal(pages[1].groups[0].sessions,1);
 assert.ok(!JSON.stringify(pages[1]).includes('paged'));
@@ -92,9 +93,10 @@ assert.equal(events.some(row=>Object.values(row).includes(null)),false);
 const usage = events.filter(row=>row.session==='paged' && row.kind==='usage');
 assert.equal(new Set(usage.map(row=>row.id)).size,1024);
 assert.equal(usage.find(row=>row.id==='p0').input,0);
-assert.ok(usage.every(row=>row.time===timestamp && row.output===1 && row.total===row.input+1));
+assert.ok(usage.every(row=>row.time===timestamp+row.input && row.output===1 && row.total===row.input+1+row.cacheRead));
+assert.ok(usage.every(row=>row.model===(row.input%17<8?'模型 A':'模型 B') && row.cacheRead===(row.input<512?0:32)));
 assert.ok(events.filter(row=>row.kind==='session').every(row=>!('input' in row)));
-assert.equal(usage.reduce((sum,row)=>sum+row.total,0),524800);
+assert.equal(usage.reduce((sum,row)=>sum+row.total,0),541184);
 
 async function checkWorkerWakeup() {
 	const home = resolve(dir, 'wake');

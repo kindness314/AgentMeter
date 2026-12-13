@@ -7,22 +7,42 @@ import type { HistoryRow } from "./history";
 
 const fields = ['tool','instance','session','id','time','kind', ...dimensions, ...measures] as const;
 
-// One scalar per constant column. Mixed columns keep null slots so row indexes stay aligned.
+// Constant columns stay scalar. Use [length, value] for runs that save space in JSON.
 function sendPage(rows: HistoryRow[]) {
 	const columns: Record<string, unknown> = {};
+	let timeBase: number | undefined;
 	for (const key of fields) {
-		const first = rows[0][key];
-		if (rows.every(row => row[key] === first)) {
-			if (first != null) columns[key] = first;
-		} else {
-			// Event fields are strings or numbers. false repeats the preceding string, null stays missing.
-			columns[key] = rows.map((row, i) => {
-				const value = row[key];
-				return i && typeof value === 'string' && value === rows[i - 1][key] ? false : value;
-			});
+		let column: unknown[] | undefined;
+		for (let start = 0; start < rows.length;) {
+			const value = rows[start][key];
+			let end = start + 1;
+			while (end < rows.length && rows[end][key] === value) end++;
+			const length = end - start;
+			if (length === rows.length) {
+				if (value != null) columns[key] = value;
+				break;
+			}
+			column ??= [];
+			if (length >= 4 || (length >= 2 && (value == null || typeof value === 'string' && value.length >= 2))) {
+				column.push([length, value]);
+			} else {
+				for (let i = start; i < end; i++) column.push(value);
+			}
+			start = end;
 		}
+		// Dense timestamps often share most digits. Keep runs and distant dates unchanged.
+		// Three fewer digits per offset leave room for a sign and the shared base.
+		if (key === 'time' && column?.length === rows.length && rows.length >= 16) {
+			const base = rows[0].time;
+			const limit = Math.abs(base) / 1000;
+			if (rows.every(row => Math.abs(row.time - base) < limit)) {
+				timeBase = base;
+				for (let i = 0; i < rows.length; i++) column[i] = rows[i].time - base;
+			}
+		}
+		if (column) columns[key] = column;
 	}
-	console.log(JSON.stringify([rows.length,columns]));
+	console.log(JSON.stringify(timeBase === undefined ? [rows.length,columns] : [rows.length,columns,timeBase]));
 	rows.length = 0;
 }
 
