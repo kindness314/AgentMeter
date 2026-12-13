@@ -21,6 +21,7 @@ function Test-Launch([int] $expected) {
     $options.WorkingDirectory = $target
     $options.UseShellExecute = $false
     [void]$options.EnvironmentVariables.Remove('NODE_OPTIONS')
+    $options.EnvironmentVariables['OMP_SEE_TEST_SECONDARY'] = '1'
     foreach ($name in @('APPDATA','LOCALAPPDATA','USERPROFILE','HOME','PATH','TEMP','TMP')) { $options.EnvironmentVariables[$name] = $root }
     $watch = [Diagnostics.Stopwatch]::StartNew()
     $p = [Diagnostics.Process]::Start($options)

@@ -94,14 +94,17 @@ test("batch checkpoint reads distinguish instances and expose a new generation o
 		];
 		expect(() => db.recordMany(files, error => {
 			expect(db.checkpoint(stream)?.generation).toBe(2);
+			expect(db.summary()).toEqual({count:5,known:3,total:24});
 			throw error;
 		})).toThrow("conflict");
+		expect(db.summary()).toEqual({count:4,known:2,total:24});
 		expect(db.checkpoint(stream)).toEqual(old);
 		expect(db.checkpoint(other)).toEqual(unchanged);
 
 		const errors: unknown[] = [];
 		db.recordMany(files, error => errors.push(error));
 		expect(String(errors[0])).toContain("conflict");
+		expect(db.summary()).toEqual({count:5,known:3,total:24});
 		expect(db.checkpoint(stream)).toEqual({ generation: 2, offset: 1, stamp: "new", anchor: "c" });
 		expect(db.checkpoint(other)).toEqual(unchanged);
 

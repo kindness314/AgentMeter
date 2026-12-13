@@ -93,6 +93,16 @@ function trayImage() {
 
 async function startDesktop(directory, command = file => [worker, file, '--desktop-watch']) {
 	let tray, win, lifetime, surfaces;
+	let testDisplay, bounds = { width: 1180, height: 820 };
+	if (process.env.OMP_SEE_TEST_SECONDARY === '1') {
+		const {screen} = require('electron');
+		const primary = screen.getPrimaryDisplay().id;
+		testDisplay = screen.getAllDisplays().find(d => d.id !== primary && d.workArea.width >= 800 && d.workArea.height >= 600);
+		if (!testDisplay) throw new Error('Desktop tests require a secondary display of at least 800 × 600');
+		const area = testDisplay.workArea;
+		const width = Math.min(bounds.width, area.width), height = Math.min(bounds.height, area.height);
+		bounds = {width, height, x: area.x + Math.floor((area.width-width)/2), y: area.y + Math.floor((area.height-height)/2)};
+	}
 	const connection = connect(command(path.join(directory, "history.db")), () => {
 		if (win && !win.isDestroyed() && win.isVisible()) win.webContents.send("monitor:changed");
 		surfaces?.changed();
@@ -133,7 +143,7 @@ async function startDesktop(directory, command = file => [worker, file, '--deskt
 	try {
 		await connection.startup;
 		if (existsSync(settingsPath)) Object.assign(settings, JSON.parse(readFileSync(settingsPath, "utf8")));
-		win = new BrowserWindow({ width: 1180, height: 820, minWidth: 800, minHeight: 600, show: false,
+		win = new BrowserWindow({ ...bounds, minWidth: 800, minHeight: 600, show: false,
 			backgroundColor: "#0a0d11", webPreferences: { preload: path.join(__dirname, "monitor-preload.cjs"),
 				contextIsolation: true, nodeIntegration: false, sandbox: true } });
 		lifetime = bindLifetime(app, win, cleanup);
@@ -157,7 +167,7 @@ async function startDesktop(directory, command = file => [worker, file, '--deskt
 			}
 			return connection.request("events", { cursor, ranges });
 		}
-		surfaces = createSurfaces({ snapshot, overview: period => connection.request("overview", period), settings, save, open(tool) {
+		surfaces = createSurfaces({ snapshot, overview: period => connection.request("overview", period), settings, save, testDisplay, open(tool) {
 			lifetime.show();
 			win.webContents.send("monitor:filter", tool);
 		} });

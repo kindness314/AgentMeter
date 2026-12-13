@@ -145,7 +145,7 @@ handle.onpointerdown = e => {
 };
 handle.onpointermove = e => { if (handle.hasPointerCapture(e.pointerId)) api.move(); };
 handle.onlostpointercapture = () => api.end();
-let request = 0, glassVersion = 0;
+let request = 0, glassVersion = 0, visible = false, timer;
 function setGlass(value) {
 	if (document.body.dataset.glass !== value) document.body.dataset.glass = value;
 }
@@ -154,7 +154,7 @@ api.onGlass(value => {
 	setGlass(value);
 });
 async function refresh() {
-	if (document.hidden) return;
+	if (!visible) return;
 	const token = ++request;
 	const version = glassVersion;
 	try {
@@ -175,12 +175,14 @@ async function refresh() {
 }
 api.onOverview(overview);
 api.onRefresh(refresh);
-let timer;
-function visibility() {
-	clearInterval(timer);
-	if (document.hidden) { request++; return; }
+api.onVisibility(next => {
+	if (next === visible) return;
+	visible = next;
+	if (!visible) {
+		clearInterval(timer);
+		request++;
+		return;
+	}
 	timer = setInterval(refresh,3000);
 	void refresh();
-}
-document.addEventListener('visibilitychange',visibility);
-visibility();
+});

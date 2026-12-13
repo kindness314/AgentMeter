@@ -1,8 +1,9 @@
 const unknown = '未知';
 const endOfTime = 8640000000000000;
-const dimensions = new Set(['tool', 'instance', 'session', 'id', 'kind', 'project', 'parent', 'request', 'model',
-	'provider', 'access', 'protocol', 'origin', 'entry', 'errorClass', 'metering', 'amountType', 'currency', 'status', 'sessionType',
-	'attempt', 'time', 'input', 'output', 'cacheRead', 'cacheWrite', 'total', 'durationMs', 'amount']);
+const textFields = ['tool', 'instance', 'session', 'id', 'kind', 'project', 'parent', 'request', 'model',
+	'provider', 'access', 'protocol', 'origin', 'entry', 'errorClass', 'metering', 'amountType', 'currency', 'status', 'sessionType'];
+const searchFields = [...textFields, 'attempt', 'time', 'input', 'output', 'cacheRead', 'cacheWrite', 'total', 'durationMs', 'amount'];
+const dimensions = new Set(searchFields);
 const states = new Set(['active', 'waiting', 'completed', 'exited', 'failed', 'unknown']);
 const measures = ['input', 'output', 'cacheRead', 'cacheWrite', 'total'];
 const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
@@ -175,8 +176,13 @@ function sessionFor(histories, row, last) {
 	return session;
 }
 
+function fieldValue(row, session, name) {
+	if (name === 'status' || name === 'sessionType') return session[name];
+	const value = row[name];
+	return value == null && (name === 'project' || name === 'parent') ? session[name] : value;
+}
 function field(row, session, name) {
-	const value = name === 'status' || name === 'sessionType' ? session[name] : row[name] ?? session[name];
+	const value = fieldValue(row, session, name);
 	return value == null || value === '' ? unknown : String(value);
 }
 
@@ -265,6 +271,8 @@ function indexPeriod(rows, from, to, previous) {
 		if (row.origin === 'child') session.sessionType = 'child';
 		else if (row.origin === 'main' && session.sessionType !== 'child') session.sessionType = 'main';
 		if (states.has(row.kind) && (session.statusTime == null || row.time >= session.statusTime)) {
+			// Searching or filtering by status also applies to earlier rows in the session.
+			if (previous?.search && session.status !== row.kind) previous.search = undefined;
 			if (rollup?.total.seen.has(session) && session.status !== row.kind) {
 				for (const target of [rollup.total, rollup.groups.get(field(row, session, 'tool')), rollup.sessions?.get(session)]) {
 					if (!target) continue;
@@ -316,12 +324,45 @@ function indexPeriod(rows, from, to, previous) {
 	return { from, to, candidates, outcomes, priorStates, histories, pending };
 }
 
-function matchesSearch(row, session, query) {
-	for (const name of dimensions) {
-		const value = field(row, session, name);
-		if (value.toLowerCase().includes(query)) return true;
+function searchMatcher(query) {
+	// Finite numbers can only match decimal/exponent fragments or the missing-value label.
+	const missing = unknown.includes(query);
+	const fields = missing || /^[-0-9e+.]+$/.test(query) ? searchFields : textFields;
+	const misses = [];
+	return (row, session) => {
+		for (let i = 0; i < fields.length; i++) {
+			const value = fieldValue(row, session, fields[i]);
+			if (value == null || value === '') {
+				if (missing) return true;
+			} else if (value !== misses[i]) {
+				if (String(value).toLowerCase().includes(query)) return true;
+				// Adjacent rows often share a project, model and provider.
+				misses[i] = value;
+			}
+		}
+		return false;
+	};
+}
+
+function searchSelection(index, search, filters) {
+	if (!search) {
+		index.search = undefined;
+		return;
 	}
-	return false;
+	const query = search.toLowerCase(), scope = JSON.stringify(filters);
+	const previous = index.search;
+	// A longer substring cannot match a row excluded by its shorter substring.
+	const covered = previous?.scope === scope && query.includes(previous.query) ? previous.length : 0;
+	const length = index.candidates.length;
+	let hits = previous?.hits;
+	if (!hits || hits.length < length) {
+		// One byte per candidate, with one page of headroom for live arrivals.
+		hits = new Uint8Array(length + 512);
+		if (covered) hits.set(previous.hits);
+	}
+	const exact = previous?.query === query;
+	index.search = { query, scope, hits, length };
+	return { hits, covered, exact, match: exact && covered === length ? null : searchMatcher(query) };
 }
 
 function select(index, options, mode) {
@@ -340,15 +381,21 @@ function select(index, options, mode) {
 	const events = detail ? saved?.events.slice() ?? [] : null;
 	const errors = detail ? saved?.errors.slice() ?? [] : null;
 	let eventCount = saved?.length ?? 0;
-	const query = search.toLowerCase();
+	const selection = searchSelection(index, search, filters);
 	const hour = !totalsOnly && bucket === 'hour' ? new Date(0) : null;
 	let point, offset, date, session;
 	for (let i = saved?.length ?? 0; i < candidates.length; i++) {
 		const row = candidates[i];
-		session = sessionFor(index.histories, row, session);
 		const state = !totalsOnly && states.has(row.kind);
-		const matches = (!criteria.length || !criteria.some(([name, value]) => field(row, session, name) !== value))
-			&& (!query || matchesSearch(row, session, query));
+		const covered = selection && i < selection.covered;
+		let matches = !covered || selection.hits[i] === 1;
+		if (!matches && !state) continue;
+		session = sessionFor(index.histories, row, session);
+		if (matches && !(covered && selection.exact)) {
+			matches = (!criteria.length || !criteria.some(([name, value]) => field(row, session, name) !== value))
+				&& (!selection || selection.match(row, session));
+			if (selection) selection.hits[i] = Number(matches);
+		}
 		if (!matches && !state) continue;
 		// Sorted rows can share the current interval. An offset change can split a local hour early.
 		if (!totalsOnly) {

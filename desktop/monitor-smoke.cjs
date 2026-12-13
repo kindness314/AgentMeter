@@ -88,10 +88,14 @@ async function run() {
 	}
 	const {screen} = require('electron');
 	console.log('Display scales',screen.getAllDisplays().map(d => d.scaleFactor));
+	const target = screen.getDisplayMatching(desktop.win.getBounds());
 	const primary = screen.getPrimaryDisplay();
-	const displays = [primary,...screen.getAllDisplays().filter(d => d.id !== primary.id)];
+	const secondaryOnly = process.env.OMP_SEE_TEST_SECONDARY === '1';
+	if (secondaryOnly) assert.notEqual(target.id,primary.id);
+	const displays = [target,...screen.getAllDisplays().filter(d => d.id !== target.id && (!secondaryOnly || d.id !== primary.id))];
 	const backgrounds = await Promise.all(displays.map(async ({workArea}) => {
-		const win = new BrowserWindow({x:workArea.x+30,y:workArea.y+50,width:workArea.width-60,height:workArea.height-100,frame:false,show:false});
+		const win = new BrowserWindow({x:workArea.x+30,y:workArea.y+50,width:Math.min(840,workArea.width-60),
+			height:Math.min(440,workArea.height-100),frame:false,alwaysOnTop:true,show:false});
 		await win.loadURL('data:text/html,' + encodeURIComponent(`<style>
 			body {margin:0; background:linear-gradient(to right,white 50%,black 50%)}
 			@keyframes pulse {from {opacity:0.02} to {opacity:0.08}}
@@ -103,12 +107,13 @@ async function run() {
 	let background = backgrounds[0];
 	await click('#toggle-hud');
 	const hud = await surface('standard');
+	assert.equal(screen.getDisplayMatching(hud.getBounds()).id,target.id);
 	function backdrop(color) {
 		const {x,y,width,height} = background.getBounds();
 		hud.setPosition(x + Math.round(width*(color === 'white' ? 0.25 : 0.75)-165),y + Math.round((height-318)/2));
 		hud.moveTop();
 	}
-	for (const win of backgrounds) win.setAlwaysOnTop(true,'floating');
+	for (const win of backgrounds) win.setAlwaysOnTop(true,'screen-saver');
 	hud.setAlwaysOnTop(true,'screen-saver');
 	background.moveTop();
 	backdrop('white');
@@ -175,6 +180,7 @@ async function run() {
 	desktop.win.close();
 	desktop.tray.emit("click");
 	const quick = await surface('quick');
+	if (secondaryOnly) assert.equal(screen.getDisplayMatching(quick.getBounds()).id,target.id);
 	await quick.webContents.executeJavaScript('document.querySelector("#unit").click()');
 	assert.match(await quick.webContents.executeJavaScript('document.body.innerText'), /100%/);
 	await quick.webContents.executeJavaScript('document.querySelector("#tool-codex").click();document.querySelector("#back").click()');
@@ -182,11 +188,13 @@ async function run() {
 	await quick.webContents.executeJavaScript('document.querySelector("#tool-codex").click()');
 	async function visibleTotals() {
 		assert.equal(desktop.win.isVisible(), false);
-		assert.ok(hud.isVisible() && quick.isVisible());
+		// Chromium may report document.hidden even when the native window has focus.
+		assert.ok(hud.isVisible() && !hud.isMinimized() && quick.isVisible() && !quick.isMinimized());
+		assert.ok(quick.isFocused());
 		const [hudTotal, detail] = await Promise.all([
-			hud.webContents.executeJavaScript('!document.hidden && !document.querySelector("main").hidden && document.querySelector("#total").innerText'),
+			hud.webContents.executeJavaScript('!document.querySelector("main").hidden && document.querySelector("#total").offsetWidth > 0 && document.querySelector("#total").innerText'),
 			quick.webContents.executeJavaScript(`({
-				visible: !document.hidden && !document.querySelector('#back').hidden,
+				visible: document.hasFocus() && !document.querySelector('#back').hidden && document.querySelector('#back').offsetWidth > 0,
 				focus: document.activeElement.id,
 				tool: document.querySelector('#handle').innerText,
 				share: document.querySelector('#total').innerText,

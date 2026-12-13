@@ -26,14 +26,16 @@ async function run() {
 			if (error.code !== "EADDRINUSE") throw error;
 			console.log("7317 already occupied by another service");
 		}
+		const env = { ...process.env, APPDATA: root, LOCALAPPDATA: root, USERPROFILE: root, HOME: root, TEMP: root, TMP: root,
+			OMP_SEE_TEST_SECONDARY: '1' };
 		for (const script of ["monitor-smoke.cjs", "monitor-launch-check.cjs"]) {
-			const env = { ...process.env, APPDATA: root, LOCALAPPDATA: root, USERPROFILE: root, HOME: root, TEMP: root, TMP: root };
-			if (script === "monitor-launch-check.cjs") env.PATH = root;
-			const child = spawn(electron, [path.join(__dirname, script), path.basename(root)], { env, timeout: 50000, stdio: ['ignore','inherit','pipe'] });
+			const child = spawn(electron, [path.join(__dirname, script), path.basename(root)], {
+				env: script === 'monitor-launch-check.cjs' ? {...env, PATH:root} : env,
+				timeout: 50000, stdio: ['ignore','inherit','pipe'] });
 			await checkExit(child, script);
 		}
 		const parent = spawn(electron, [path.join(__dirname, "monitor-smoke.cjs"), path.basename(root), "parent-loss"], {
-			env: { ...process.env, APPDATA: root, LOCALAPPDATA: root, USERPROFILE: root, HOME: root, TEMP: root, TMP: root }, timeout: 10000, stdio: ['ignore','inherit','pipe'],
+			env, timeout: 10000, stdio: ['ignore','inherit','pipe'],
 		});
 		await checkExit(parent, 'parent-loss');
 		const pid = Number(fs.readFileSync(path.join(root, "worker.pid"), "utf8"));

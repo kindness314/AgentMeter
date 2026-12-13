@@ -199,8 +199,9 @@ export function openHistory(path: string) {
 				PRIMARY KEY(tool,instance,session,id)) STRICT, WITHOUT ROWID;
 			PRAGMA user_version=4;
 		`))();
-		// Thousands of independently committed transcripts share the journal. Keep each commit durable.
-		db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;");
+		// Summary triggers inside file savepoints use temporary statement journals.
+		// Keep those in memory on this connection, while commits still use durable WAL.
+		db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA temp_store=MEMORY;");
 		db.exec("CREATE INDEX IF NOT EXISTS events_by_time ON events(time)");
 		prepareSummary(db);
 		// Rebuildable path index for omp transcripts whose filenames are unrelated to the session UUID.
@@ -329,7 +330,7 @@ export function openHistory(path: string) {
 			selection = undefined;
 			pendingDay = undefined;
 		}
-		const appendBatch = db.transaction((s: StreamKey, batch: Batch, allowEnrichment = false) => {
+		function writeEvents(s: StreamKey, batch: Batch, allowEnrichment = false) {
 			// Both cursor advances and stamp-only replacements pass here. A rollback leaves a cache miss.
 			checkpoints.delete(s.stream);
 			const current = position(s);
@@ -417,12 +418,13 @@ export function openHistory(path: string) {
 			}
 			if (batch.to > current) advance.run(...streamArgs(s), batch.to);
 			return changed;
-		});
+		}
+		const appendBatch = db.transaction(writeEvents);
 		const checkpoint = prepare<Checkpoint, [string, string, string]>(`SELECT generation, stamp, anchor, offset
 			FROM checkpoints JOIN positions USING(tool,instance,stream,generation) WHERE tool=? AND instance=? AND stream=?`);
 		const save = prepare("INSERT OR REPLACE INTO checkpoints VALUES (?,?,?,?,?,?)");
 		const saveBatch = db.transaction((s: StreamKey, batch: Batch, stamp: string, anchor: string) => {
-			const changed = appendBatch(s, batch, true);
+			const changed = writeEvents(s, batch, true);
 			if (s.tool === 'omp' && batch.from === 0 && /\.jsonl(?:\.gz)?$/i.test(s.stream)) {
 				const header = batch.events.find(row => row.kind === 'session' && row.id === 'session');
 				if (header) rememberLog.run(s.instance,win32.normalize(s.stream).toLowerCase(),header.session);

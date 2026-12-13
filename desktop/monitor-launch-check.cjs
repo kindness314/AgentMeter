@@ -10,8 +10,15 @@ assert.match(name, /^desktop-[a-zA-Z0-9]+$/);
 app.setPath("appData", path.resolve(__dirname, "../.tmp", name));
 require("./monitor.cjs");
 async function inspect(win) {
+	win.on('page-title-updated', event => event.preventDefault());
+	win.setTitle('本地用量监控 · 自动测试中，稍后自行关闭');
 	for (let i = 0; i < 60 && !win.isVisible(); i++) await delay(100);
 	assert.equal(win.isVisible(), true);
+	if (process.env.OMP_SEE_TEST_SECONDARY === '1') {
+		const {screen} = require('electron');
+		assert.notEqual(screen.getDisplayMatching(win.getBounds()).id,screen.getPrimaryDisplay().id);
+		console.log('Secondary display verified',win.getBounds());
+	}
 	const read = () => win.webContents.executeJavaScript("document.body.innerText");
 	for (let i = 0; i < 30 && !(await read()).includes("无可用来源"); i++) await delay(100);
 	assert.match(await read(), /无可用来源/);
@@ -82,7 +89,10 @@ async function inspect(win) {
 			input.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter'})); })()`);
 		await total(expected);
 	}
+	await search('added-','20');
 	await search('ADDED-INCREMENTALLY','10');
+	await search('added-','20');
+	await search('added-after','10');
 	await search('session-6','2,270');
 	await search('','9,470');
 	const loaded = once(win.webContents,'did-finish-load');
@@ -100,6 +110,7 @@ async function inspect(win) {
 	win.restore();
 	await total('9,480');
 	console.log('Minimized collection and restored totals verified');
+	assert.ok(win.isVisible() && !win.isMinimized());
 	const choose = (id,value) => evaluate(`(() => {
 		const select = document.getElementById(${JSON.stringify(id)});
 		select.value = ${JSON.stringify(value)};
@@ -200,6 +211,7 @@ async function inspect(win) {
 			await delay(50);
 			current = await state();
 		}
+		assert.ok(win.isVisible() && !win.isMinimized(), 'Live updates require a visible desktop window');
 		assert.deepEqual(current, {status:'active', known, total:tokens, displayed},
 			`${size} concurrent appends, expected ${known} records and ${tokens} tokens, observed ${JSON.stringify(current)}`);
 		assert.ok(performance.now() < deadline, `Late desktop update for ${size} concurrent appends`);

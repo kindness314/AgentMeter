@@ -205,6 +205,52 @@ test('search finds mixed-case evidence, zero and unknown fields without joining 
 	expect(analyze(history,{search:'未知'}).events).toEqual(events);
 });
 
+test('narrowed searches retain unselected status evidence and reset across filters, edits and new rows', () => {
+	const start = at(3,1,8);
+	const rows = [row(start,{kind:'active',id:'a'}),row(start+1,{id:'b',model:'Alpha',total:4}),
+		row(start+2,{id:'c',kind:'failed'}),row(start+3,{id:'d',model:'Alpine',total:7})];
+	const history = prepareHistory(rows);
+	const search = (search:string, filters = {}) => analyze(history,{search,filters,bucket:'hour'});
+	expect(search('alp').totals.total).toBe(11);
+	const narrowed = search('ALPH');
+	expect(narrowed.events.map(event=>event.id)).toEqual(['b']);
+	expect(narrowed.trend[0]).toMatchObject({active:0,failed:1});
+	expect(search('alph',{model:'Alpine'}).events).toEqual([]);
+	expect(search('alpha').totals.total).toBe(4);
+	expect(search('al').totals.total).toBe(11);
+	expect(search('alpi').totals.total).toBe(7);
+	expect(search('completed').events).toEqual([]);
+	history.append([row(start+4,{id:'e',kind:'completed'})]);
+	expect(search('completed').totals.total).toBe(11);
+	expect(search('new-model').events).toEqual([]);
+	history.append([row(start+5,{id:'f',model:'new-model',total:13})]);
+	expect(search('new-model').totals.total).toBe(13);
+	history.append([row(start-1,{id:'0',project:'中文 Alpha',kind:'session'})]);
+	expect(search('中文 ALPHA').totals.total).toBe(24);
+	expect(narrowed.trend[0].failed).toBe(1);
+});
+
+test('searching a growing history preserves previous hits and tests new rows against the current filters', () => {
+	const history = prepareHistory([row(1,{model:'Model-A',total:6}),row(2,{model:'Model-B',total:7})]);
+	const filters = {kind:'usage'};
+	expect(summarizeHistory(history,{search:'model',filters}).eventCount).toBe(2);
+	history.append(Array.from({length:600},(_,i) => row(i+3,{model:i%2?'model-A':'other',total:1})));
+	expect(summarizeHistory(history,{search:'model-a',filters}).totals.total).toBe(306);
+	history.append([row(603,{model:'Model-A',total:2}),row(604,{kind:'error',model:'Model-A'})]);
+	expect(analyze(history,{search:'MODEL-A',filters}).totals).toMatchObject({total:308,errorCount:0});
+	expect(analyze(history,{search:'MODEL-A'}).totals.errorCount).toBe(1);
+	expect(analyze(history,{search:'model-b'}).totals.total).toBe(7);
+	expect(analyze(history,{search:'model-b',from:3}).events).toEqual([]);
+});
+
+test('search keeps missing numbers distinct from zero and supports decimal and exponent fragments', () => {
+	const events = [row(1,{id:'a',amount:1.23e-7}),row(2,{id:'b',amount:0.023}),row(3,{id:'c',total:0})];
+	const history = prepareHistory(events);
+	for (const [term,id] of [['E-','a'],['e-7','a'],['.02','b'],['.023','b'],['0','bc']]) {
+		expect(analyze(history,{search:term}).events.map(event=>event.id).join('')).toBe(id);
+	}
+});
+
 test('a late session marker is counted only in its creation bucket', () => {
 	const result = analyze([row(at(3, 1, 8)), row(at(3, 1, 9), { kind: 'session' })], { bucket: 'hour' });
 	expect(result.trend.map(point => point.newSessions)).toEqual([0, 1]);

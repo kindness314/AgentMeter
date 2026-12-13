@@ -73,7 +73,7 @@ function createTodayReader(snapshot, overview, notify) {
 	};
 }
 
-function createSurfaces({snapshot,overview,open,settings,save}) {
+function createSurfaces({snapshot,overview,open,settings,save,testDisplay}) {
 	const {BrowserWindow,ipcMain,screen} = require('electron');
 	const file = path.join(__dirname,'../web/monitor-hud.html');
 	const url = pathToFileURL(file).href;
@@ -82,9 +82,10 @@ function createSurfaces({snapshot,overview,open,settings,save}) {
 	let position = settings.hudPosition;
 	if (!Number.isFinite(position?.x) || !Number.isFinite(position?.y)) position = {x:0.96,y:0.1,side:null};
 	position = {...position,x:ratio(position.x),y:ratio(position.y)};
-	const display = () => screen.getAllDisplays().find(d => d.id === position.display) ?? screen.getPrimaryDisplay();
+	const display = () => testDisplay ?? screen.getAllDisplays().find(d => d.id === position.display) ?? screen.getPrimaryDisplay();
 	const bounds = () => place(display().workArea, position.side ? tab : modes[mode], position);
 	function quickBounds() {
+		if (testDisplay) return place(testDisplay.workArea,quickSize,{x:0.5,y:0.5});
 		const cursor = screen.getCursorScreenPoint();
 		const work = screen.getDisplayNearestPoint(cursor).workArea;
 		return place(work,quickSize,drop(work,quickSize,{x:cursor.x-quickSize.width/2,y:cursor.y-quickSize.height-8}));
@@ -100,6 +101,10 @@ function createSurfaces({snapshot,overview,open,settings,save}) {
 			webPreferences:{sandbox:true,contextIsolation:true,nodeIntegration:false,preload:path.join(__dirname,'monitor-hud-preload.cjs')}});
 		win.webContents.setWindowOpenHandler(() => ({action:'deny'}));
 		win.webContents.on('will-navigate', e => e.preventDefault());
+		// showInactive() can leave Chromium reporting a hidden document on Windows.
+		const sendVisibility = () => win.webContents.send('surface:visibility', win.isVisible() && !win.isMinimized());
+		for (const event of ['show', 'hide', 'minimize', 'restore']) win.on(event, sendVisibility);
+		win.webContents.on('did-finish-load', sendVisibility);
 		win.on('close', e => {
 			e.preventDefault();
 			if (win === hud) toggleHud(); else win.hide();
@@ -116,7 +121,6 @@ function createSurfaces({snapshot,overview,open,settings,save}) {
 		hud.setBounds(bounds());
 		hud.showInactive();
 		lens?.sync();
-		hud.webContents.send('surface:refresh');
 	}
 	function toggleHud() {
 		settings.hud = !settings.hud;
