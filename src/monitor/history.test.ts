@@ -125,6 +125,29 @@ test("snapshot totals exclude failed rows, survive a rollback and never mutate p
 	} finally { db.close(); }
 });
 
+test('OMP matches late transcripts against the right session and prefers an exact id at a shared timestamp', () => {
+	const db = openHistory(file());
+	const log = {...stream,tool:'omp',stream:'live.jsonl'};
+	const index = {...log,stream:'stats.db'};
+	const usage = {...first,input:10,output:2};
+	try {
+		db.record(log,{from:0,to:1,events:[{...usage,id:'initial'}]},'a','');
+		db.record(index,{from:0,to:1,events:[{...usage,id:'a'},{...usage,id:'b'}]},'b','');
+		const batch = {from:1,to:2,events:[
+			{...usage,id:'other',session:'other'}, {...usage,id:'new',time:usage.time+1},
+			{...usage,id:'b',provider:'exact'}, {...usage,id:'real',provider:'alias'},
+		]};
+		expect(() => db.record(log,{...batch,events:[...batch.events,{...usage,id:'initial',total:99}]},'bad','')).toThrow('conflict');
+		expect(db.position(log)).toBe(1);
+		expect(db.event(log,'root','a')?.total).toBe(12);
+		db.record(log,batch,'c','');
+		expect(db.event(log,'root','a')).toBeNull();
+		expect(db.event(log,'root','b')?.provider).toBe('exact');
+		expect(db.event(log,'root','real')?.provider).toBe('alias');
+		expect(db.summary()).toEqual({count:5,known:5,total:60});
+	} finally { db.close(); }
+});
+
 test("a migrated source fills missing dimensions without downgrading or double-counting", () => {
 	const db = openHistory(file());
 	const key = { ...stream, tool: "opencode" };

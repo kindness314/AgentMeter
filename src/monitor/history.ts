@@ -185,8 +185,11 @@ export function openHistory(path: string) {
 			SET revision=excluded.revision WHERE excluded.revision > superseded_usage.revision`);
 		const remember = prepare("INSERT INTO omp_fallback VALUES (?,?,?,?)");
 		const forget = prepare("DELETE FROM omp_fallback WHERE instance=? AND session=? AND time=? AND id=?");
+		const latestFallback = prepare<{time:number}, [string,string]>(
+			"SELECT time FROM omp_fallback WHERE instance=? AND session=? ORDER BY time DESC LIMIT 1");
+		// Probe the fallback primary key first, even when many real events share a timestamp.
 		const provisional = prepare<{id:string}, [string,string,number,string,string|null,number|null,number|null,number|null]>(`
-			SELECT f.id FROM omp_fallback f JOIN events e USING(instance,session,time,id)
+			SELECT f.id FROM omp_fallback f CROSS JOIN events e USING(instance,session,time,id)
 			WHERE e.tool='omp' AND f.instance=? AND f.session=? AND f.time=? AND e.kind='usage'
 			AND (e.id=? OR (e.model IS NULL OR e.model=?) AND e.total=? AND e.input=? AND e.output=?)
 			ORDER BY e.id=?4 DESC, e.id LIMIT 1`);
@@ -281,6 +284,9 @@ export function openHistory(path: string) {
 			if (!Number.isSafeInteger(batch.to) || batch.to <= batch.from || batch.from < 0) throw new Error("Invalid cursor");
 			if (batch.from !== current && batch.to > current) throw new Error("Stale cursor");
 			const index = s.tool === "omp" && /stats\.db$/i.test(s.stream);
+			// A transcript transaction can only remove fallback entries. Its upper bound stays
+			// safe for out-of-order lines and is discarded before another file can add entries.
+			let checkedSession: string | undefined, fallbackThrough = -Infinity;
 			for (const row of batch.events) {
 				if (index && row.kind === 'usage' && inherited(s.instance,row,event(s,row.session,'session'))) continue;
 				let revised = false;
@@ -305,8 +311,12 @@ export function openHistory(path: string) {
 					}
 				}
 				if (allowEnrichment && s.tool === "omp" && !index && row.kind === "usage") {
-					const match = provisional.get(s.instance, row.session, row.time, row.id, row.model ?? null,
-						row.total ?? null, row.input ?? null, row.output ?? null);
+					if (checkedSession !== row.session) {
+						checkedSession = row.session;
+						fallbackThrough = latestFallback.get(s.instance,row.session)?.time ?? -Infinity;
+					}
+					const match = row.time <= fallbackThrough && provisional.get(s.instance, row.session, row.time, row.id,
+						row.model ?? null, row.total ?? null, row.input ?? null, row.output ?? null);
 					if (match && (match.id === row.id || !event(s,row.session,row.id))) {
 						restore.run(row.id,...values,s.instance,row.session,match.id);
 						invalidate();
