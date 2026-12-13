@@ -1,5 +1,6 @@
 import { analyze, comparisonPeriod, decodePage, prepareHistory, range, report, summarizeHistory } from './analytics.js';
 import * as panel from './monitor-panel.js';
+import { applyPrices, inclusiveInput, priceBook, supportsRates } from './pricing.js';
 
 const { monitor } = window;
 const { el, button, display, tools, dimensions, options } = panel;
@@ -28,6 +29,7 @@ let loadedRange;
 function decodeEvents(events) {
 	const batch = [];
 	for (const page of events.pages) batch.push(...decodePage(JSON.parse(page)));
+	if (book.size) applyPrices(batch, book);
 	return batch;
 }
 function applyEvents(events) {
@@ -306,7 +308,7 @@ function render() {
 		if (page !== 'overview') parts.push(panel.breakdown(result, value => {
 			setFilter('pricing', value);
 			changed();
-		}, drill));
+		}, drill, editRate));
 		if (eventCount || page !== 'overview') {
 			const trend = panel.trend(result, value => { query.bucket = value; changed(); });
 			const groups = panel.groups(result, page !== 'overview', value => { query.groupBy = value; changed(); }, drill);
@@ -430,6 +432,83 @@ async function refresh() {
 	}
 }
 
+const rateDialog = byId('rate-dialog');
+const rateKey = 'monitorPrices';
+const counters = ['input', 'output', 'cacheRead', 'cacheWrite'];
+let rules = [], book = new Map(), editing;
+function renderRates() {
+	byId('rates').replaceChildren(...(rules.length ? [panel.rateTable(rules, editRate)] : []));
+}
+function rateHint() {
+	const inclusive = inclusiveInput(byId('rate-tool').value);
+	byId('rate-cacheWrite').disabled = inclusive;
+	if (inclusive) byId('rate-cacheWrite').value = '';
+	byId('rate-hint').textContent = inclusive
+		? '从输入扣除缓存读取后按普通输入计价。缓存写入不单独计费。新单价适用于全部历史。'
+		: '输入、输出和缓存读写须有完整记录。免费项请填 0。新单价适用于全部历史。';
+}
+function editRate(scope) {
+	if (byId('add-rate').hidden) return notify('无法读取已有单价。为保护原数据，已暂停编辑。');
+	if (rateDialog.open) return;
+	editing = rules.find(rule => rule.tool === scope.tool && rule.model === scope.model && rule.provider === scope.provider);
+	const values = editing ?? scope;
+	byId('rate-title').textContent = editing ? '编辑单价' : '添加单价';
+	byId('rate-error').textContent = '';
+	byId('remove-rate').hidden = !editing;
+	byId('remove-rate').textContent = '删除单价';
+	byId('rate-currency').value = values.currency ?? 'USD';
+	for (const key of ['tool', 'provider', 'model', ...counters]) byId(`rate-${key}`).value = values[key] ?? '';
+	rateHint();
+	rateDialog.showModal();
+	rateDialog.scrollTop = 0;
+}
+function saveRates(next) {
+	let nextBook;
+	try { nextBook = priceBook(next); }
+	catch (error) { byId('rate-error').textContent = error.message; return; }
+	try { localStorage.setItem(rateKey, JSON.stringify(next)); }
+	catch { byId('rate-error').textContent = '本地单价保存失败，请检查存储空间和权限。'; return; }
+	rules = next;
+	book = nextBook;
+	applyPrices(rows, book);
+	history = prepareHistory(rows);
+	lastScope = undefined;
+	filterValues = null;
+	rateDialog.close();
+	renderRates();
+	syncQuery();
+	render();
+	notify('已更新本地单价。缺少必要用量明细的记录仍未计价。');
+}
+options(byId('rate-tool'), Object.fromEntries(Object.entries(tools).filter(([tool]) => supportsRates(tool))), 'omp');
+byId('rate-tool').onchange = rateHint;
+byId('add-rate').onclick = () => editRate({ tool: 'omp' });
+byId('cancel-rate').onclick = () => rateDialog.close();
+byId('remove-rate').onclick = event => {
+	const button = event.currentTarget;
+	if (button.textContent === '删除单价') button.textContent = '确认删除单价';
+	else saveRates(rules.filter(rule => rule !== editing));
+};
+byId('rate-form').onsubmit = event => {
+	event.preventDefault();
+	const rule = { tool: byId('rate-tool').value, provider: byId('rate-provider').value.trim(),
+		model: byId('rate-model').value.trim(), currency: byId('rate-currency').value.toUpperCase() };
+	for (const key of counters) {
+		const field = byId(`rate-${key}`);
+		rule[key] = field.disabled ? 0 : field.valueAsNumber;
+	}
+	saveRates(editing ? rules.map(item => item === editing ? rule : item) : [...rules, rule]);
+};
+try {
+	const stored = JSON.parse(localStorage.getItem(rateKey) ?? '[]');
+	book = priceBook(stored);
+	rules = stored;
+} catch {
+	byId('rates').textContent = '本地单价数据无效，未应用估算。原数据已保留。';
+	byId('add-rate').hidden = true;
+}
+if (rules.length) renderRates();
+
 options(byId('filter-tool'), { '': '全部工具', ...tools, '未知': '未知' }, '');
 options(byId('source-tool'), tools, 'omp');
 for (const [key, title] of Object.entries(dimensions)) {
@@ -480,6 +559,7 @@ for (const [name, toggle] of [['hud', monitor.toggleHud], ['quick', monitor.togg
 	});
 }
 monitor.onFilter(tool => {
+	rateDialog.close();
 	byId('event-dialog').close();
 	sessionDialog.close();
 	reset(tool);

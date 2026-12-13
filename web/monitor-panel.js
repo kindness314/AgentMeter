@@ -1,4 +1,5 @@
 import { pricingStatus } from './analytics.js';
+import { inclusiveInput, supportsRates } from './pricing.js';
 
 export const tools = {
 	omp: 'omp', codex: 'Codex', claude: 'Claude Code', opencode: 'OpenCode', gemini: 'Gemini CLI',
@@ -16,7 +17,7 @@ const labels = {
 	tool: tools, status: statuses, origin: sessionType, sessionType, pricing,
 	kind: { ...statuses, usage: '用量', session: '会话记录', error: '请求错误', tool: '工具调用', tool_error: '工具错误' },
 	errorClass: { rate_limit: '限流', quota: '配额', auth: '认证', network: '网络', context: '上下文', model: '模型', service: '服务', tool: '工具', interrupted: '中断', unknown: '未知' },
-	amountType: { actual: '实际金额', estimated: '估算金额', subscription: '订阅等价' },
+	amountType: { actual: '实际金额', estimated: '来源估算', subscription: '订阅等价', local: '本地估算' },
 	entry: { terminal: '终端', ide: 'IDE', desktop: '桌面应用', cli: '命令行' },
 	outcome: { recovered: '重试已恢复', failed: '最终失败', unknown: '结果未知' },
 };
@@ -158,16 +159,24 @@ function pricingLine(stats, selected, change) {
 	}
 	return line;
 }
-function unpricedDetails(rows, drill) {
+export function rateTable(rules, edit) {
+	return list('本地模型单价', ['模型', '工具', '供应商', '币种', '输入', '输出', '缓存读', '缓存写', '操作'], rules,
+		rule => [clipped(rule.model), display('tool', rule.tool), clipped(rule.provider || '未知'), rule.currency,
+			...['input', 'output', 'cacheRead'].map(key => numeric(money.format(rule[key]))),
+			numeric(inclusiveInput(rule.tool) ? '—' : money.format(rule.cacheWrite)), button('编辑', () => edit(rule))]);
+}
+function unpricedDetails(rows, drill, edit) {
 	const title = '未计价明细';
 	const details = el('details', '', el('summary', '', `${title} · ${num(rows.length)} 组，按已知 Token 降序`));
 	details.id = 'unpriced-models';
 	function show() {
-		details.append(list(title, ['模型', '工具', '供应商', '已知 Token', '总量已知 / 未计价'], rows, row => {
+		details.append(list(title, ['模型', '工具', '供应商', '已知 Token', '总量已知 / 未计价', '单价'], rows, row => {
 			const { tool, provider, model } = row;
 			const link = button(model, () => drill({ tool, provider, model, pricing: 'unpriced' }), 'link clip');
 			link.title = `查看 ${model} 的未计价会话`;
-			return [link, display('tool', tool), clipped(provider), numeric(num(row.total)), numeric(coverage(row))];
+			const action = model !== '未知' && supportsRates(tool)
+				? button('设置单价', () => edit({ tool, provider: provider === '未知' ? '' : provider, model })) : '—';
+			return [link, display('tool', tool), clipped(provider), numeric(num(row.total)), numeric(coverage(row)), action];
 		}, 8));
 	}
 	if (pages.has(title)) {
@@ -183,15 +192,15 @@ function unpricedDetails(rows, drill) {
 	};
 	return details;
 }
-export function breakdown(result, change, drill) {
+export function breakdown(result, change, drill, edit) {
 	const { totals: stats, unpricedModels, metadata } = result;
 	const section = el('section', '', heading('用量与费用'),
 		pairs([...measures.slice(2).map(([key, title]) => [title, num(stats[key])]), [cacheTitle, rate(stats.cacheReadRate)]], 'metrics compact'),
 		cacheNote(stats),
 		table('费用明细', costHeaders, [costCells(stats)]),
 		pricingLine(stats, metadata.filters.pricing === 'unpriced', change),
-		note('已计价包含实际金额、估算和订阅等价。不同币种分别统计，缺少费用的记录不计入金额。'));
-	if (unpricedModels.length) section.append(unpricedDetails(unpricedModels, drill));
+		note('本地估算按当前设置的单价补算，来源金额优先。不同币种分别统计，未计价记录不计入金额。'));
+	if (unpricedModels.length) section.append(unpricedDetails(unpricedModels, drill, edit));
 	return section;
 }
 export function comparison(result) {

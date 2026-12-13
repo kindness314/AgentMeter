@@ -154,6 +154,15 @@ tr:hover td { background: var(--panel); }
 .empty { margin-top: 28px; border-block: 1px solid var(--border); padding: 36px; justify-content: center; color: var(--muted); }
 #settings > .heading:first-child { margin-top: 0; }
 #sources { margin-top: 16px; }
+#rates:not(:empty) { margin-top: 12px; }
+#rate-dialog { width: min(91vw, 650px); }
+#rate-form .heading { margin-top: 16px; }
+.rate-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 18px; }
+.rate-fields label { display: grid; gap: 4px; grid-template-columns: minmax(0, 1fr); }
+.rate-fields input, .rate-fields select { min-width: 0; }
+#rate-hint, #rate-error:not(:empty), #rate-form .line { margin-top: 14px; }
+#remove-rate { color: var(--red); }
+#save-rate { margin-left: auto; }
 #sources td { vertical-align: top; }
 #sources td:first-child, .path { white-space: normal; overflow-wrap: anywhere; }
 #sources td:first-child { min-width: 120px; max-width: 175px; }

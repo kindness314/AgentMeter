@@ -1,3 +1,5 @@
+import { cacheInput } from './pricing.js';
+
 const unknown = '未知';
 const endOfTime = 8640000000000000;
 const textFields = ['tool', 'instance', 'session', 'id', 'kind', 'project', 'parent', 'request', 'model',
@@ -60,15 +62,6 @@ function dateLabel(d, bucket) {
 	if (bucket !== 'hour') return day;
 	const offset = -d.getTimezoneOffset();
 	return `${day} ${pad(d.getHours())}:00 ${offset < 0 ? '-' : '+'}${pad(Math.floor(Math.abs(offset) / 60))}:${pad(Math.abs(offset) % 60)}`;
-}
-
-// Use the adapter's input convention. Missing counters cannot establish a cache miss.
-const separateCache = new Set(['omp','pi','claude','opencode','antigravity','dsh']);
-function cacheInput(row) {
-	if (row.kind !== 'usage' || row.cacheRead == null || row.input == null) return 0;
-	if (row.tool === 'codex' || row.tool === 'gemini') return row.cacheRead <= row.input ? row.input : 0;
-	if (row.cacheWrite == null || !separateCache.has(row.tool)) return 0;
-	return row.input + row.cacheRead + row.cacheWrite;
 }
 
 export function pricingStatus(row) {
@@ -566,7 +559,7 @@ function evaluate({ totals, events, sessions }, from) {
 		{ title: '请求活跃时长', detail: `${timed ? (busyMs / 1000).toFixed(1) + ' 秒' : unknown}，按结束时间和耗时合并重叠区间，覆盖 ${timed}/${totals.requests} 次尝试` },
 		{ title: '重试率', detail: `同一会话重复请求标识的额外尝试 ${ratio(retries, identified)}，已知尝试编号去重，缺少请求标识 ${missingRequest} 条` },
 		{ title: '请求错误率', detail: `错误尝试占用量和错误记录 ${ratio(totals.errorCount, totals.requests)}，恢复 ${totals.recovered}，确认失败 ${totals.finalFailures}，结果未知 ${totals.unresolved}` },
-		{ title: '计价覆盖率', detail: `有金额、币种和费用类型的用量记录占 ${ratio(totals.count - totals.unpriced, totals.count)}，含估算与订阅等价。未计价 ${totals.unpriced} 条，其中 ${totals.unpriced - totals.unpricedKnown} 条缺少 Token 总量` },
+		{ title: '计价覆盖率', detail: `有金额、币种和费用类型的用量记录占 ${ratio(totals.count - totals.unpriced, totals.count)}，含来源估算、本地估算与订阅等价。未计价 ${totals.unpriced} 条，其中 ${totals.unpriced - totals.unpricedKnown} 条缺少 Token 总量` },
 		{ title: '缓存读取占比', detail: `从缓存读取的 Token 占完整输入 ${totals.cacheSamples ? ratio(totals.cacheSampleRead, totals.cacheSampleInput) : unknown}，覆盖 ${totals.cacheSamples}/${totals.count} 条用量记录` },
 		{ title: '缓存读取频率', detail: `有缓存读取的用量记录占已知记录 ${ratio(cached, cacheSamples)}，缺失 ${totals.count - cacheSamples} 条` },
 		{ title: '工具失败率', detail: `工具错误占工具结果 ${ratio(toolFailures, tools)}` },
@@ -618,7 +611,7 @@ export function report(result, format) {
 	const header = ['统计项', '名称', ...Object.values(columns)];
 	const keys = Object.keys(columns);
 	const data = [];
-	const types = { actual: '实际', estimated: '估算', subscription: '订阅等价' };
+	const types = { actual: '实际', estimated: '估算', subscription: '订阅等价', local: '本地估算' };
 	function append(label, stats) {
 		const prices = stats.costs.map(c => `${types[c.amountType]} ${c.currency} ${c.amount}`).join(' / ');
 		data.push([label, stats.key ?? '全部', ...keys.map(k => k === 'costs' ? prices || unknown : stats[k] ?? unknown)]);
