@@ -1,4 +1,4 @@
-import { analyze, comparisonPeriod, decodePage, prepareHistory, range, report, summarizeHistory } from './analytics.js';
+import { activityHistory, analyze, comparisonPeriod, decodePage, prepareHistory, range, report, summarizeHistory } from './analytics.js';
 import * as panel from './monitor-panel.js';
 import { applyPrices, inclusiveInput, priceBook, supportsRates } from './pricing.js';
 
@@ -287,10 +287,11 @@ function render() {
 		return;
 	}
 	const summary = page === 'overview' || page === 'stats' || page === 'reports';
-	const scope = JSON.stringify([span, query]);
+	const activity = page === 'activity';
+	const scope = JSON.stringify([span, query, activity]);
 	// Reuse an open drilldown's aggregates until the selection or the data changes.
-	if (!result || scope !== lastScope || (!summary && !result.events)) {
-		const read = summary ? summarizeHistory : analyze;
+	if (!result || scope !== lastScope || (!activity && !summary && !result.events)) {
+		const read = activity ? activityHistory : summary ? summarizeHistory : analyze;
 		result = read(history, { ...span, ...query });
 		lastScope = scope;
 	}
@@ -298,7 +299,10 @@ function render() {
 	const { totals, metadata } = result;
 	if (page === 'reports') parts.push(reportActions());
 	const eventCount = result.events?.length ?? result.eventCount;
-	if (summary) {
+	if (activity) {
+		const spanText = preset.value === 'all' ? '全部历史' : `${dateText(span.from)} 至 ${dateText(span.to - 1)}`;
+		parts.push(panel.activityView(result, spanText));
+	} else if (summary) {
 		parts.push(scopeLine(metadata), panel.summary(totals), panel.countLine(totals, eventCount));
 		if (page === 'overview' && eventCount) {
 			parts.push(el('div', 'line activity', `运行中 ${totals.active}　异常 ${totals.failed}`,
@@ -319,7 +323,8 @@ function render() {
 	else if (page === 'errors') parts.push(panel.errors(result, openSession));
 	else if (page === 'evaluation') parts.push(panel.evaluation(result, () => navigate('sessions')));
 	if (!eventCount) {
-		parts.push(el('div', 'empty', snapshot.count ? '没有符合条件的事件。' : '本机历史库中暂无事件。',
+		const empty = activity ? '没有符合条件的用量记录。' : '没有符合条件的事件。';
+		parts.push(el('div', 'empty', snapshot.count ? empty : '本机历史库中暂无事件。',
 			snapshot.count ? button('清除筛选', clearFilters) : button('查看数据源', () => navigate('settings'))));
 	}
 	const focus = content.contains(document.activeElement) && document.activeElement.id;
@@ -537,6 +542,8 @@ search.oninput = event => {
 	if (!event.isComposing) searchTimer = setTimeout(changed, 180);
 };
 search.onkeydown = event => { if (event.key === 'Enter' && !event.isComposing) changed(); };
+byId('close-day').onclick = () => byId('day-dialog').close();
+byId('day-dialog').onclose = () => byId('day-body').replaceChildren();
 byId('close-session').onclick = () => sessionDialog.close();
 sessionDialog.onclose = () => { if (!sessionDialog.open) byId('session-body').replaceChildren(); };
 byId('close-event').onclick = () => byId('event-dialog').close();
@@ -561,6 +568,7 @@ for (const [name, toggle] of [['hud', monitor.toggleHud], ['quick', monitor.togg
 monitor.onFilter(tool => {
 	rateDialog.close();
 	byId('event-dialog').close();
+	byId('day-dialog').close();
 	sessionDialog.close();
 	reset(tool);
 	setPeriod('today');

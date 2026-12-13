@@ -132,6 +132,29 @@ dt { color: var(--muted); font-size: 13px; }
 .timeline svg { display: block; width: 100%; height: 114px; margin-top: 10px; border-bottom: 1px solid #405164; border-top: 1px dashed var(--border); }
 .timeline rect { fill: #36c48a; }
 .timeline rect:hover { fill: #82ecc0; }
+.usage-activity > .heading { margin-top: 14px; }
+.calendar { padding-block: 14px 10px; margin-bottom: 9px; }
+.heatmap { display: flex; gap: 3px; margin-bottom: 14px; }
+.heat-week { flex: 1; min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: 20px repeat(7, clamp(11px, 1.26vw, 19px)); gap: 3px; }
+.heat-week span, .heat-legend { color: var(--muted); font-size: 12px; white-space: nowrap; line-height: 1; }
+.heat-labels { flex: 0 0 29px; align-items: center; }
+.heat-cell { background: #212b35; border-radius: 2px; min-height: 0; min-width: 0; border: none; padding: 0; }
+.heat-1 { background: #145844; }
+.heat-2 { background: #198361; }
+.heat-3 { background: #28ac78; }
+.heat-4 { background: var(--accent); }
+.heat-zero { box-shadow: inset 0 0 0 1px #729187; }
+.heat-unknown { background: repeating-linear-gradient(135deg, #34404b 0 3px, #7f8c9b 3px 5px); }
+button.heat-cell:hover:not(:disabled), button.heat-cell:focus-visible { background: var(--fg); outline: 1px solid var(--fg); outline-offset: 1px; }
+.heat-legend { display: flex; gap: 4px; align-items: center; margin-left: auto; }
+.heat-legend span { width: 12px; height: 12px; }
+.heat-legend .heat-zero, .heat-legend .heat-unknown { margin-left: 8px; }
+.profiles { display: grid; gap: 18px; grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr); }
+.distribution { display: flex; gap: 4px; color: var(--muted); font: 12px var(--mono); }
+.distribution > div { flex: 1; min-width: 0; text-align: center; }
+.distribution svg { height: 92px; margin-bottom: 6px; display: block; }
+.distribution rect { fill: #217a60; }
+.distribution .peak rect, .distribution div:is(:focus, :hover) rect { fill: var(--accent); }
 .scale { display: flex; justify-content: space-between; padding-top: 6px; }
 .scale span:only-child { margin-inline: auto; }
 summary { font-size: 13px; color: var(--blue); padding-block: 10px; width: fit-content; }
@@ -181,6 +204,8 @@ dialog > .heading { position: sticky; top: 0; z-index: 1; background: var(--bg);
 .pairs dd { overflow-wrap: anywhere; }
 #notice:not(:empty) { position: fixed; bottom: 20px; right: var(--gutter); z-index: 3; padding: 12px 16px; border: 1px solid #405164; border-radius: 8px; background: var(--panel-2); box-shadow: 0 8px 28px #0008; }
 @media (max-width: 960px) {
+	.heatmap, .heat-week { gap: 2px; }
+	.profiles { grid-template-columns: 1fr; gap: 0; }
 	header { gap: 18px; }
 	nav { gap: 0; }
 	nav button { padding: 16px 12px; }

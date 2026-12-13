@@ -241,6 +241,129 @@ export function comparison(result) {
 		table('区间对比', ['区间', 'Token 总量', '请求', '主会话', '子任务', '请求错误率', cacheTitle, ...costHeaders],
 			[result.totals, previous].map((stats, i) => [i ? title : '当前区间', ...[stats.total, stats.requests, stats.sessions, stats.children].map(v => numeric(num(v))), numeric(rate(stats.errorRate)), cacheCell(stats), ...costCells(stats)])));
 }
+const weekLabels = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'];
+const hourLabels = Array.from({ length: 24 }, (_, i) => String(i).padStart(2, '0') + ':00');
+const activityText = (label, bin) => `${label} · ${num(bin.count)} 条用量 · 已知 Token ${num(bin.total)} · 总量已知 ${num(bin.known)} 条`;
+let activityYear, activityUnit = 'total';
+
+function openDay(day) {
+	const dialog = document.getElementById('day-dialog');
+	pages.delete('当日用量');
+	document.getElementById('day-title').textContent = `${day.key} · ${num(day.count)} 条用量`;
+	document.getElementById('day-body').replaceChildren(events(day.events, '当日用量'));
+	dialog.showModal();
+	dialog.scrollTop = 0;
+}
+
+function heatmap(year, scope) {
+	const peak = Math.max(...Array.from(year.days.values(), day => day[activityUnit] ?? 0));
+	const first = new Date(year.year, 0, 1);
+	const pad = (first.getDay() + 6) % 7;
+	const grid = el('div', 'heatmap');
+	const weekdays = el('div', 'heat-week heat-labels', el('span'));
+	weekLabels.forEach((label, i) => weekdays.append(el('span', '', i % 2 ? '' : label)));
+	grid.append(weekdays);
+	const readout = el('span', 'readout');
+	const cells = [];
+	let week;
+	for (let ordinal = -pad; ; ordinal++) {
+		const date = new Date(year.year, 0, ordinal + 1);
+		if (date.getFullYear() > year.year) break;
+		if ((ordinal + pad) % 7 === 0) {
+			week = el('div', 'heat-week', el('span', 'heat-month'));
+			grid.append(week);
+		}
+		if (ordinal >= 0 && date.getDate() === 1) week.firstChild.textContent = `${date.getMonth() + 1}月`;
+		const day = year.days.get(ordinal);
+		if (!day) {
+			const outside = ordinal < 0 || date.getTime() < scope.from || date.getTime() >= scope.to;
+			week.append(el('span', outside ? '' : 'heat-cell'));
+			continue;
+		}
+		const value = day[activityUnit];
+		const level = value == null ? 'unknown' : value === 0 ? 'zero' : Math.ceil(4 * Math.sqrt(value / peak));
+		const cell = button('', () => openDay(day), `heat-cell heat-${level}`);
+		cell.id = `day-${day.key}`;
+		cell.title = activityText(day.key, day);
+		cell.setAttribute('aria-label', cell.title);
+		cell.tabIndex = -1;
+		cell.onpointerenter = cell.onfocus = () => { readout.textContent = cell.title; };
+		cell.onkeydown = event => {
+			const step = { ArrowLeft: -7, ArrowRight: 7, ArrowUp: -1, ArrowDown: 1 }[event.key];
+			if (!step) return;
+			event.preventDefault();
+			let index = ordinal + step;
+			while (index >= 0 && index < cells.length && !cells[index]) index += Math.sign(step);
+			if (cells[index]) {
+				cell.tabIndex = -1;
+				cells[index].tabIndex = 0;
+				cells[index].focus();
+			}
+		};
+		cells[ordinal] = cell;
+		week.append(cell);
+	}
+	const latest = cells.at(-1);
+	latest.tabIndex = 0;
+	readout.textContent = latest.title;
+	const legend = el('div', 'heat-legend', '少');
+	for (let i = 1; i <= 4; i++) legend.append(el('span', `heat-cell heat-${i}`));
+	legend.append('多');
+	if (activityUnit === 'total') legend.append(el('span', 'heat-cell heat-zero'), '零', el('span', 'heat-cell heat-unknown'), '未知');
+	return el('div', 'timeline calendar', grid, el('div', 'line', readout, legend));
+}
+
+function distribution(title, bins, labels) {
+	const max = Math.max(...bins.map(bin => bin[activityUnit] ?? 0));
+	const peak = bins.findIndex(bin => bin[activityUnit] === max && bin.count);
+	const hint = el('p', 'readout', peak < 0 ? '缺少已知总量' : activityText(labels[peak], bins[peak]));
+	const plot = el('div', 'distribution');
+	bins.forEach((bin, i) => {
+		const value = bin[activityUnit];
+		const height = value && max ? Math.max(1, value / max * 100) : 0;
+		const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+		svg.setAttribute('viewBox', '0 0 10 100');
+		svg.setAttribute('preserveAspectRatio', 'none');
+		svg.setAttribute('aria-hidden', 'true');
+		const rect = document.createElementNS(svg.namespaceURI, 'rect');
+		rect.setAttribute('y', 100 - height);
+		rect.setAttribute('width', 10);
+		rect.setAttribute('height', height);
+		svg.append(rect);
+		const tick = bins.length === 7 ? labels[i] : i % 3 ? '' : labels[i].slice(0, 2);
+		const slot = el('div', i === peak ? 'peak' : '', svg, el('span', '', tick));
+		slot.title = bin.count ? activityText(labels[i], bin) : `${labels[i]} · 无用量记录`;
+		slot.setAttribute('aria-label', slot.title);
+		if (bin.count) slot.tabIndex = 0;
+		slot.onpointerenter = slot.onfocus = () => { hint.textContent = slot.title; };
+		plot.append(slot);
+	});
+	return el('section', '', heading(title), el('div', 'timeline', hint, plot));
+}
+
+export function activityView(result, spanText) {
+	const { years, metadata } = result;
+	const root = el('section', 'usage-activity');
+	const scope = note(`${spanText} · ${metadata.timeZone} · 仅统计用量记录，按本地日期归属。`);
+	if (!years.size) return el('section', '', heading('活跃日历'), scope);
+	const choices = Object.fromEntries(Array.from(years.keys(), y => [y, `${y} 年`]));
+	if (!years.has(activityYear)) activityYear = Number(Object.keys(choices).at(-1));
+	const body = el('div');
+	function draw() {
+		const year = years.get(activityYear);
+		body.replaceChildren(pairs([
+			['已知 Token', num(year.total)], ['用量记录', num(year.count)], ['活跃天数', `${year.days.size} 天`],
+			['最长连续', `${year.longest} 天`], ['最近连续', `${year.latest} 天`], ['最后活跃', year.lastDate],
+		], 'metrics compact'), heatmap(year, metadata),
+			note('点击有用量的日期查看明细。连续天数限所选年份和筛选范围，最近连续计算到最后活跃日。'),
+			el('div', 'profiles', distribution('小时分布', year.hours, hourLabels), distribution('星期分布', year.weekdays, weekLabels)));
+	}
+	root.append(heading('活跃日历', control('activity-year', '年份', choices, activityYear, value => { activityYear = Number(value); draw(); }),
+		control('activity-unit', '按', { total: '已知 Token', count: '用量记录' }, activityUnit, value => { activityUnit = value; draw(); })), scope, body);
+	draw();
+	return root;
+}
+
 function timeline(rows) {
 	const root = el('div', 'timeline');
 	const size = 60;

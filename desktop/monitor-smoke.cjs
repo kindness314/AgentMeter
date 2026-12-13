@@ -34,7 +34,7 @@ async function run() {
 	await shown(/1 \/ 2/);
 	const evaluate = script => desktop.win.webContents.executeJavaScript(script);
 	assert.equal(await evaluate('typeof require + ":" + typeof window.monitor.invoke'), "undefined:undefined");
-	assert.equal(await evaluate('document.querySelectorAll("[data-tab]").length'), 7);
+	assert.equal(await evaluate('document.querySelectorAll("[data-tab]").length'), 8);
 	const foreign = new BrowserWindow({ show: false, webPreferences: { preload: path.join(__dirname, "monitor-preload.cjs") } });
 	try {
 		await foreign.loadFile(path.resolve(__dirname, "../web/monitor.html"));
@@ -50,9 +50,14 @@ async function run() {
 	assert.equal(desktop.win.isVisible(), true);
 	console.log("Restored", await evaluate('document.querySelector("#coverage").textContent'));
 	const click = selector => evaluate(`document.querySelector(${JSON.stringify(selector)}).click()`);
-	for (const tab of ["sessions", "stats", "errors", "evaluation", "reports", "settings"]) {
+	for (const tab of ["sessions", "stats", "activity", "errors", "evaluation", "reports", "settings"]) {
 		await click(`[data-tab="${tab}"]`);
 		assert.equal(await evaluate('document.body.dataset.page'), tab);
+		if (tab === 'activity') {
+			await click('.heatmap button');
+			assert.ok(await evaluate('document.querySelector("#day-dialog").open && !!document.querySelector("#day-body [data-event]")'));
+			await click('#close-day');
+		}
 		if (tab === "reports") {
 			assert.equal(await evaluate('document.querySelector("#format").options.length'), 3);
 			const {clipboard} = require('electron');
@@ -227,7 +232,7 @@ async function run() {
 	await click('#toggle-hud');
 	for (let i = 0; i < 30 && await evaluate('document.getElementById("toggle-quick").disabled'); i++) await delay(50);
 	await click('#toggle-quick');
-	console.log('Seven tabs, report formats, docking, restore, percentages and filtered navigation passed');
+	console.log('Eight tabs, daily usage, report formats, docking, restore, percentages and filtered navigation passed');
 	await desktop.stop();
 	assert.equal(desktop.tray.isDestroyed(), true);
 	assert.equal(desktop.child.exitCode, 0);

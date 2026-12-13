@@ -16,6 +16,7 @@
 			<button data-tab="overview" aria-current="page">概览</button>
 			<button data-tab="sessions">会话</button>
 			<button data-tab="stats">统计</button>
+			<button data-tab="activity">活跃</button>
 			<button data-tab="errors">错误</button>
 			<button data-tab="evaluation">评估</button>
 			<button data-tab="reports">报告</button>
@@ -90,6 +91,10 @@
 			<p id="rate-error" role="alert" class="warning"></p>
 			<div class="line"><button type="button" id="remove-rate">删除单价</button><button class="primary" id="save-rate">保存并重新估算</button></div>
 		</form>
+	</dialog>
+	<dialog id="day-dialog" aria-labelledby="day-title">
+		<div class="heading"><h2 id="day-title"></h2><button id="close-day" autofocus>关闭</button></div>
+		<div id="day-body"></div>
 	</dialog>
 	<dialog id="session-dialog" aria-labelledby="session-title">
 		<div class="heading"><h2 id="session-title">会话详情</h2><button id="close-session" autofocus>关闭</button></div>

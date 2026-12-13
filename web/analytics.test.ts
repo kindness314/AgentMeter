@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { analyze, decodePage, prepareHistory, range, report, summarizeHistory } from './analytics.js';
+import { activityHistory, analyze, decodePage, prepareHistory, range, report, summarizeHistory } from './analytics.js';
 
 const at = (month: number, day: number, hour = 0, year = 2024) => new Date(year, month - 1, day, hour).getTime();
 function row(time: number, data: Record<string, unknown> = {}) {
@@ -398,6 +398,38 @@ test('hourly buckets count a session as new only in its first hour and preserve 
 	expect(result.trend.map(x => [x.newSessions, x.active])).toEqual([[1, 1], [0, 0]]);
 });
 
+test('activity separates local years and counts leap-day streaks without treating errors as usage', () => {
+	const rows = [row(at(12, 31, 23, 2023), { total: 6 }), row(at(1, 1), { total: 9 }),
+		row(at(2, 28, 23), { total: 0 }), row(at(2, 29)), row(at(2, 29, 9), { total: 4 }),
+		row(at(3, 1, 9), { total: 8 }), row(at(3, 2), { kind: 'error', total: 999 }), row(at(3, 3))];
+	const result = activityHistory(rows);
+	expect(result.eventCount).toBe(7);
+	expect(result.years.get(2023)).toMatchObject({ count: 1, total: 6, longest: 1 });
+	const year = result.years.get(2024);
+	expect(year).toMatchObject({ count: 6, total: 21, known: 4, longest: 3, latest: 1, lastDate: '2024-03-03' });
+	expect(year.days.size).toBe(5);
+	expect(year.days.get(58)).toMatchObject({ total: 0, count: 1, known: 1 });
+	expect(year.days.get(59).events.map(event => event.time)).toEqual([at(2, 29), at(2, 29, 9)]);
+	expect(year.days.get(62)).toMatchObject({ total: null, count: 1, known: 0 });
+	expect(year.hours[9]).toMatchObject({ total: 12, count: 2 });
+	expect(year.weekdays[3]).toMatchObject({ total: 4, known: 1, count: 2 });
+});
+
+test('activity reuses filtered evidence and stays isolated from later arrivals and ordinary searches', () => {
+	const history = prepareHistory([row(at(1, 1), { kind: 'session', project: 'Alpha' }),
+		row(at(1, 2), { total: 10 }), row(at(1, 4), { total: 20 }), row(at(1, 5), { kind: 'completed' })]);
+	const options = { from: at(1, 2), to: at(1, 6), search: 'alp', filters: { status: 'completed' } };
+	const before = activityHistory(history, options).years.get(2024);
+	expect(before.longest).toBe(1);
+	expect(analyze(history, options).events.map(event => event.kind)).toEqual(['usage', 'usage', 'completed']);
+	history.append([row(at(1, 3), { total: 5 })]);
+	expect(activityHistory(history, options).years.get(2024)).toMatchObject({ total: 35, longest: 3 });
+	history.append([row(at(1, 5, 8), { kind: 'active' }), row(at(1, 6), { total: 100 })]);
+	expect(activityHistory(history, options).eventCount).toBe(0);
+	expect(activityHistory(history, { ...options, filters: { status: 'active' } }).eventCount).toBe(3);
+	expect(before.total).toBe(30);
+});
+
 test('filtered status evidence follows local hours across half-hour DST changes and midnight', () => {
 	const previous = process.env.TZ;
 	const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
@@ -409,6 +441,11 @@ test('filtered status evidence follows local hours across half-hour DST changes 
 			row(rollback + 1), row(midnight - 2), row(midnight - 1, { kind: 'failed' }), row(midnight, { kind: 'completed' }),
 			row(jump - 1), row(jump), row(jump + 1800000)];
 		const filters = { kind: 'usage' };
+		const year = activityHistory([...rows, row(midnight + 1)], { filters }).years.get(2024);
+		expect(year.days.size).toBe(3);
+		expect(year.hours[1].count).toBe(3);
+		expect(year.hours[2].count).toBe(1);
+		expect(year.longest).toBe(2);
 		expect(analyze(rows, { bucket: 'hour', filters }).trend.map(p => [p.key, p.active, p.failed])).toEqual([
 			['2024-04-07 01:00 +11:00', 1, 0], ['2024-04-07 01:00 +10:30', 0, 0], ['2024-04-07 23:00 +10:30', 0, 1],
 			['2024-10-06 01:00 +10:30', 0, 0], ['2024-10-06 02:00 +11:00', 0, 0], ['2024-10-06 03:00 +11:00', 0, 0],

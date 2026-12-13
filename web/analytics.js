@@ -429,8 +429,55 @@ function rankedModels(tools, live) {
 		|| a.tool.localeCompare(b.tool) || a.provider.localeCompare(b.provider) || a.model.localeCompare(b.model));
 }
 
+const activityBin = () => ({ count: 0, known: 0, total: null });
+function recordUsage(bin, row) {
+	bin.count++;
+	if (row.total != null) {
+		bin.known++;
+		bin.total = (bin.total ?? 0) + row.total;
+	}
+}
+
+// Candidates arrive in time order. Local clock hours repeat on fall-back days,
+// while consecutive dates are measured in calendar days, not elapsed hours.
+function activityCollector() {
+	const years = new Map();
+	const clock = new Date(0);
+	let year, day, weekday, previous, midnight = -Infinity, eventCount = 0;
+	return {
+		add(row) {
+			clock.setTime(row.time);
+			if (row.time >= midnight) {
+				const y = clock.getFullYear(), m = clock.getMonth(), d = clock.getDate();
+				const ordinal = (Date.UTC(y, m, d) - Date.UTC(y, 0, 1)) / 86400000;
+				midnight = new Date(y, m, d + 1).getTime();
+				if (year?.year !== y) {
+					year = { ...activityBin(), year: y, days: new Map(), hours: Array.from({ length: 24 }, activityBin),
+						weekdays: Array.from({ length: 7 }, activityBin), latest: 0, longest: 0 };
+					years.set(y, year);
+				}
+				weekday = year.weekdays[(clock.getDay() + 6) % 7];
+				day = { ...activityBin(), key: dateLabel(clock, 'day'), events: [] };
+				year.days.set(ordinal, day);
+				year.latest = previous === ordinal - 1 ? year.latest + 1 : 1;
+				year.longest = Math.max(year.longest, year.latest);
+				year.lastDate = day.key;
+				previous = ordinal;
+			}
+			eventCount++;
+			day.events.push(row);
+			recordUsage(day, row);
+			recordUsage(year, row);
+			recordUsage(weekday, row);
+			recordUsage(year.hours[clock.getHours()], row);
+		},
+		result: () => ({ years, eventCount }),
+	};
+}
+
 function select(index, options, mode) {
-	const totalsOnly = mode === 'totals', detail = mode === 'detail';
+	const activity = mode === 'activity' ? activityCollector() : null;
+	const totalsOnly = mode === 'totals' || !!activity, detail = mode === 'detail';
 	const { from, to, candidates, outcomes, priorStates } = index;
 	const { groupBy, bucket, filters, search } = options;
 	const criteria = Object.entries(filters);
@@ -439,8 +486,9 @@ function select(index, options, mode) {
 	// A detailed result can supply aggregates, but drilldown needs the full matching rows.
 	const saved = live && index.rollup?.bucket === bucket && (!detail || index.rollup.sessions) ? index.rollup : undefined;
 	const stateAtBucket = totalsOnly ? null : saved?.stateAtBucket ?? new Map(priorStates);
-	const total = saved?.total ?? accumulator(from, to), groups = saved?.groups ?? new Map();
-	const trend = saved?.trend ?? new Map();
+	const total = activity ? null : saved?.total ?? accumulator(from, to);
+	const groups = totalsOnly ? null : saved?.groups ?? new Map();
+	const trend = totalsOnly ? null : saved?.trend ?? new Map();
 	let unpriced = saved?.unpriced;
 	const sessions = detail ? saved?.sessions ?? new Map() : null;
 	const events = detail ? saved?.events.slice() ?? [] : null;
@@ -451,6 +499,10 @@ function select(index, options, mode) {
 	let point, offset, date, session;
 	for (let i = saved?.length ?? 0; i < candidates.length; i++) {
 		const row = candidates[i];
+		if (activity && !criteria.length && !selection) {
+			if (row.kind === 'usage') activity.add(row);
+			continue;
+		}
 		const state = !totalsOnly && states.has(row.kind);
 		const covered = selection && i < selection.covered;
 		let matches = !covered || selection.hits[i] === 1;
@@ -462,6 +514,10 @@ function select(index, options, mode) {
 			if (selection) selection.hits[i] = Number(matches);
 		}
 		if (!matches && !state) continue;
+		if (activity) {
+			if (row.kind === 'usage') activity.add(row);
+			continue;
+		}
 		// Sorted rows can share the current interval. An offset change can split a local hour early.
 		if (!totalsOnly) {
 			if (hour) hour.setTime(row.time);
@@ -521,6 +577,7 @@ function select(index, options, mode) {
 		if (stats.count && !stats.unpriced) result.unpricedTokens = 0;
 		return result;
 	}
+	if (activity) return activity.result();
 	if (totalsOnly) return snapshot(total);
 	if (live) index.rollup = { bucket, length:candidates.length, total, groups, trend, unpriced, sessions, stateAtBucket, events, errors };
 	const series = map => Array.from(map, ([key, value]) => snapshot(value, {key}));
@@ -592,6 +649,10 @@ function queryHistory(rows, options, mode) {
 	const result = history.query(metadata, mode);
 	result.metadata = metadata;
 	return result;
+}
+
+export function activityHistory(rows, options = {}) {
+	return queryHistory(rows, { ...options, compare: null }, 'activity');
 }
 
 export function summarizeHistory(rows, options = {}) {
