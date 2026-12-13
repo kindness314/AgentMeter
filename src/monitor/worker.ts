@@ -35,10 +35,15 @@ export async function serve(path: string, catalog: Catalog) {
 				if (request.type === "snapshot") {
 					console.log(JSON.stringify({ type: "summary", ...monitor.snapshot() }));
 				} else if (request.type === "events") {
-					const rows = monitor.events();
-					for (let i = 0; i < rows.length; i += 512) {
-						console.log(JSON.stringify({ type: "page", rows: rows.slice(i, i + 512) }));
+					const rows = [];
+					for (const row of monitor.iterate()) {
+						rows.push(row);
+						if (rows.length === 512) {
+							console.log(JSON.stringify({ type: "page", rows }));
+							rows.length = 0;
+						}
 					}
+					if (rows.length) console.log(JSON.stringify({ type: "page", rows }));
 					console.log('{"type":"end"}');
 				} else {
 					let ok = false;

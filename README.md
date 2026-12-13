@@ -4,7 +4,7 @@
 
 ## Windows 独立只读监控
 
-解压 Windows x64 安装包后双击 `Install.cmd`，从桌面的“本地用量监控”启动。安装到当前用户的 `%LOCALAPPDATA%\Programs\OmpSeeMonitor`，不需要安装 omp、Bun 或 Node.js。升级前从托盘退出，再运行新包的安装脚本。初版未签名，使用前请核对压缩包随附的 SHA-256。
+解压 Windows x64 安装包后双击 `Install.cmd`，从桌面的“本地用量监控”启动。安装到当前用户的 `%LOCALAPPDATA%\Programs\OmpSeeMonitor`，不需要安装 omp、Bun 或 Node.js。升级前从托盘退出，再运行新包的安装脚本。本版会把历史库升级至 v3，旧版无法打开升级后的库。如需回退，请在退出后先备份历史目录。初版未签名，使用前请核对压缩包随附的 SHA-256。
 
 独立版会扫描当前用户下的已知来源，按本地自然日统计。关闭窗口后进程留在托盘，单击图标恢复，右键选择“退出”停止采集。在“设置”中可添加会话目录、移除自定义目录、重扫索引、启用桌面浮窗和托盘速览。速览的占比以今日已知 Token 为分母，不代表剩余额度。
 
@@ -14,9 +14,9 @@ Windows 独立浮窗使用原生液态玻璃，在 GPU 上实时处理桌面画�
 
 | 工具 | 默认读取位置（相对用户目录） | 已知限制 |
 |---|---|---|
-| omp、Pi | `.omp/agent/sessions`、`.omp/profiles/*/agent/sessions`、`.pi/agent/sessions` | omp 按会话优先使用日志，缺失的会话从统计库补录。费用按估算标记 |
+| omp、Pi | `.omp/agent/sessions`、`.omp/profiles/*/agent/sessions`、`.pi/agent/sessions` | omp 优先使用日志，从统计库补录缺失会话和早于已知请求的记录。费用按估算标记 |
 | Codex | `.codex/sessions`、`.codex/archived_sessions` | 支持 JSONL 和已封存的 gzip，缓存读取不重复相加 |
-| Claude Code | `.claude/projects`、`.claude/transcripts` | 同一响应的分段保留首条已观测用量 |
+| Claude Code | `.claude/projects`、`.claude/transcripts` | 同一响应的分段保留首条已知总量，较早的空记录可补齐 |
 | OpenCode | `.local/share/opencode` | 识别 SQLite 和旧版消息 JSON |
 | Gemini CLI | `.gemini/tmp` 下的 `chats` | 使用源文件报告的总量 |
 | Cursor | `.cursor/projects` 下的 `agent-transcripts` | 仅提取文件名、项目和修改时间线索，无用量或费用 |

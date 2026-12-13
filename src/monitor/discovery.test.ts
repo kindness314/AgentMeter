@@ -53,6 +53,53 @@ test("discovers safe logs, resumes, survives truncation and duplicate archive im
 	expect(readFileSync(path).includes("REDACTION_SENTINEL")).toBe(false);
 });
 
+test("Claude usage arriving after a text-only fragment survives restart and archive replay", async () => {
+	const { home, path, file, source } = setup();
+	const fragment = JSON.parse(entry(1));
+	delete fragment.message.usage;
+	fragment.timestamp = new Date(1700000000000).toISOString();
+	writeFileSync(file, JSON.stringify(fragment) + "\n");
+	let service = startMonitor(path, discover(home));
+	try {
+		await service.refresh();
+		expect(service.snapshot().known).toBe(0);
+		appendFileSync(file, entry(1) + "\n");
+		await service.refresh();
+		expect(service.snapshot()).toMatchObject({ known: 1, total: 4 });
+		await service.stop();
+		service = startMonitor(path, discover(home));
+		writeFileSync(join(source, "archive.jsonl"), entry(1) + "\n" + entry(2) + "\n");
+		await service.refresh();
+		expect(service.snapshot()).toMatchObject({status:"active",known:2,total:9});
+		const revision = service.snapshot().revision;
+		expect(await service.rebuild()).toBe(true);
+		expect(service.snapshot()).toMatchObject({revision,known:2,total:9});
+	} finally { await service.stop(); }
+});
+
+test("complete JSON without newline counts once, delayed duplicate cannot block newer rows", async () => {
+	const {home,path,file} = setup();
+	writeFileSync(file, entry(1));
+	const service = startMonitor(path,discover(home));
+	try {
+		await service.refresh();
+		expect(service.snapshot()).toMatchObject({known:1,total:4});
+		appendFileSync(file, "\n" + Array.from({length:70},(_,i)=>entry(i+2)).join("\n") + "\n");
+		await service.refresh();
+		const late = JSON.parse(entry(1));
+		late.timestamp = new Date(1700000010000).toISOString();
+		late.message.stop_reason = "end_turn";
+		appendFileSync(file, JSON.stringify(late) + "\n" + entry(72));
+		await service.refresh();
+		expect(service.snapshot()).toMatchObject({status:"active",known:72,total:2844});
+		expect(service.events().filter(row=>row.kind === "completed")).toHaveLength(1);
+		const revision = service.snapshot().revision;
+		appendFileSync(file, "\n");
+		await service.refresh();
+		expect(service.snapshot().revision).toBe(revision);
+	} finally { await service.stop(); }
+});
+
 test("omp keeps historical sessions that exist only in stats.db while preferring live logs", async () => {
 	const { home, path } = setup();
 	const dir = join(home, ".omp", "agent", "sessions");
@@ -64,14 +111,43 @@ test("omp keeps historical sessions that exist only in stats.db while preferring
 	].map(row => JSON.stringify(row) + "\n").join(""));
 	const db = new Database(join(home, ".omp", "stats.db"));
 	db.exec(`CREATE TABLE messages (session_file TEXT, entry_id TEXT, timestamp INTEGER, input_tokens INTEGER, output_tokens INTEGER, total_tokens INTEGER);
-		INSERT INTO messages VALUES ('current.jsonl','index-id',${timestamp},3,2,5), ('old.jsonl','2',${timestamp},6,4,10)`);
+		INSERT INTO messages VALUES ('current.jsonl','index-id',${timestamp},3,2,5), ('old.jsonl','2',${timestamp},6,4,10),
+		('current.jsonl','older',${timestamp-1000},2,2,4), ('only-header.jsonl','missing',${timestamp},2,1,3)`);
+	writeFileSync(join(dir, "only-header.jsonl"), JSON.stringify({type:"session",id:"only-header",timestamp}) + "\n");
 	db.close();
 	const service = startMonitor(path, discover(home));
 	try {
 		await service.refresh();
-		expect(service.snapshot()).toMatchObject({ known: 2, total: 15 });
+		expect(service.snapshot()).toMatchObject({ known: 4, total: 22 });
 		await service.rebuild();
-		expect(service.snapshot()).toMatchObject({ known: 2, total: 15 });
+		expect(service.snapshot()).toMatchObject({ known: 4, total: 22 });
+	} finally { await service.stop(); }
+});
+
+test("restored omp transcripts replace matching index usage once and preserve distinct calls", async () => {
+	const {home,path} = setup();
+	const dir = join(home,".omp","agent","sessions");
+	mkdirSync(dir,{recursive:true});
+	const timestamp = 1700000000000;
+	const db = new Database(join(home,".omp","stats.db"));
+	db.exec(`CREATE TABLE messages(session_file TEXT, entry_id TEXT, timestamp INTEGER, input_tokens INTEGER, output_tokens INTEGER, total_tokens INTEGER);
+		INSERT INTO messages VALUES ('restored.jsonl','index-key',${timestamp},3,2,5)`);
+	db.close();
+	let service = startMonitor(path,discover(home));
+	try {
+		await service.refresh();
+		expect(service.snapshot()).toMatchObject({known:1,total:5});
+		await service.stop();
+		service = startMonitor(path,discover(home));
+		const message = {role:"assistant",model:"restored-model",usage:{input:3,output:2}};
+		writeFileSync(join(dir,"restored.jsonl"), [{type:"session",id:"restored",timestamp},
+			{type:"message",id:"original",timestamp,message}, {type:"message",id:"separate",timestamp,message}]
+			.map(row => JSON.stringify(row)+"\n").join(""));
+		await service.refresh();
+		expect(service.snapshot()).toMatchObject({status:"active",known:2,total:10});
+		expect(service.events().filter(row=>row.kind==="usage").map(row=>row.id).sort()).toEqual(["original","separate"]);
+		expect(await service.rebuild()).toBe(true);
+		expect(service.snapshot()).toMatchObject({known:2,total:10});
 	} finally { await service.stop(); }
 });
 

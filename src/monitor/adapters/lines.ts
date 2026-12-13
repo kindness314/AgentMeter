@@ -199,19 +199,23 @@ export async function read(input: { tool: string; file: string; relative: string
 	const state: State = !compressed && offset && cached?.next === offset ? { ...cached } : { next: 0 };
 	const seen = new Set(state.recent);
 	let records = 0;
-	function consume(line: Buffer, length: number) {
+	function consume(line: Buffer, length: number, pendingTail = false) {
 		const position = state.next;
-		state.next += length;
 		const raw = line.toString('utf8').trim();
-		if (!raw) return;
+		if (!raw) { state.next += length; return; }
 		let row: Row;
-		try { row = object(JSON.parse(raw)); } catch { throw Error('malformed'); }
+		try { row = object(JSON.parse(raw)); } catch {
+			if (pendingTail) return;
+			throw Error('malformed');
+		}
+		state.next += length;
 		records++;
 		for (const event of decode(tool, relative, state, row, position)) {
 			if (!Number.isSafeInteger(event.time)) throw Error('malformed');
 			const identity = `${event.session}\0${event.id}`;
 			if (seen.has(identity)) continue;
-			seen.add(identity);
+			// A text fragment can precede the first measured usage for this response.
+			if (tool !== 'claude' || (event.kind !== 'unknown' && !(event.kind === 'usage' && event.total == null))) seen.add(identity);
 			if (position >= offset) events.push(event);
 		}
 	}
@@ -232,7 +236,7 @@ export async function read(input: { tool: string; file: string; relative: string
 				start = end + 1;
 			}
 		}
-		if (compressed && pending) consume(Buffer.concat(parts, pending), pending);
+		if (pending) consume(parts.length === 1 ? parts[0] : Buffer.concat(parts, pending), pending, !compressed);
 	}
 	const stream = createReadStream(file, { start: state.next, end: size - 1 });
 	try {

@@ -57,6 +57,7 @@ function connect(command) {
 	}
 	async function stop() {
 		clearTimeout(timer);
+		fail();
 		if (child.stdin.writable) child.stdin.end('{"type":"shutdown"}\n');
 		const limit = setTimeout(() => child.kill(), 3000);
 		await closed;
@@ -90,9 +91,12 @@ async function startDesktop(directory, command = file => [worker, file]) {
 	function handle(name, action) {
 		const channel = `monitor:${name}`;
 		channels.push(channel);
+		const owner = win.webContents;
 		ipcMain.handle(channel, (event, ...args) => {
+			// app.exit can destroy the window while a renderer invocation is queued.
+			if (owner.isDestroyed() || win.isDestroyed()) return;
 			const frame = event.senderFrame;
-			if (event.sender !== win.webContents || !frame || frame !== win.webContents.mainFrame || frame.url !== pathToFileURL(page).href) {
+			if (event.sender !== owner || !frame || frame !== owner.mainFrame || frame.url !== pathToFileURL(page).href) {
 				throw new Error("Unauthorized frame");
 			}
 			return action(...args);

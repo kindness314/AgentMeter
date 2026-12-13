@@ -68,6 +68,8 @@ async function ingest(history: History, source: Report, item: Candidate, force: 
 	const previous = history.checkpoint(key);
 	const incremental = reader.incremental && relative.endsWith(".jsonl");
 	let stamp = `${info.ino}/${info.size}/${info.mtimeMs}/${info.ctimeMs}`;
+	// Revisit old checkpoints once when the decoding rules change.
+	if (incremental || (tool === "omp" && /stats\.db$/i.test(file))) stamp = `v2/${stamp}`;
 	if (/\.(?:sqlite3?|db)$/i.test(file)) {
 		try {
 			const wal = await stat(file + "-wal");
@@ -81,7 +83,7 @@ async function ingest(history: History, source: Report, item: Candidate, force: 
 	let offset = 0;
 	if (previous) {
 		key.generation = previous.generation + 1;
-		if (!force && incremental && info.size > previous.offset && previous.anchor === await anchor(file, previous.offset)) {
+		if (!force && incremental && previous.stamp.startsWith("v2/") && info.size > previous.offset && previous.anchor === await anchor(file, previous.offset)) {
 			offset = previous.offset;
 			key.generation = previous.generation;
 		}
@@ -91,16 +93,21 @@ async function ingest(history: History, source: Report, item: Candidate, force: 
 	let events = batch.events;
 	// A remaining live transcript does not imply the index contains no older sessions.
 	if ((tool === "omp" && /stats\.db$/i.test(file)) || (tool === "antigravity" && file.endsWith(".json"))) {
-		const sessions = new Map<string, boolean>();
+		// Index IDs can differ from transcript IDs. Only backfill the missing prefix of a live session.
+		const cutoffs = new Map<string, number>();
 		events = events.filter(event => {
-			if (!sessions.has(event.session)) sessions.set(event.session, !!history.event(key, event.session, "session"));
-			return !sessions.get(event.session);
+			let cutoff = cutoffs.get(event.session);
+			if (cutoff === undefined) {
+				const header = history.event(key, event.session, "session");
+				cutoff = !header ? Infinity : tool === "omp" ? history.firstUsage(key, event.session) ?? Infinity : -Infinity;
+				cutoffs.set(event.session, cutoff);
+			}
+			return event.time < cutoff && (cutoff === Infinity || !history.event(key, event.session, event.id));
 		});
 	}
 	if (next === offset && events.length === 0) return false;
 	const mark = incremental ? await anchor(file, next) : "";
-	history.record(key, { from: offset, to: next, events }, stamp, mark);
-	return events.length > 0;
+	return history.record(key, { from: offset, to: next, events }, stamp, mark);
 }
 
 export async function scan(history: History, catalog: Catalog, directory: string, report: Report, roots: Registration[],
@@ -140,8 +147,10 @@ export async function scan(history: History, catalog: Catalog, directory: string
 	report.status = report.error ? "failed" : accepted ? "active" : present ? "empty" : "missing";
 	if (accepted) {
 		const time = Date.now();
-		if (changed || !report.lastSuccess || time - report.lastSuccess >= 60000) history.markSuccess(report, time);
-		report.lastSuccess = time;
+		if (changed || !report.lastSuccess || time - report.lastSuccess >= 60000) {
+			history.markSuccess(report, time);
+			report.lastSuccess = time;
+		}
 	}
 	return changed;
 }

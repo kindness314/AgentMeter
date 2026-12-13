@@ -57,7 +57,8 @@ test("a migrated source fills missing dimensions without downgrading or double-c
 	const key = { ...stream, tool: "opencode" };
 	const enriched = { ...first, model: "M", provider: "P" };
 	db.record(key, { from: 0, to: 1, events: [first] }, "a", "");
-	db.record({ ...key, stream: "sql" }, { from: 0, to: 2, events: [enriched, child] }, "b", "");
+	expect(db.record({ ...key, stream: "sql" }, { from: 0, to: 1, events: [enriched] }, "b", "")).toBe(true);
+	db.record({ ...key, stream: "sql" }, { from: 1, to: 2, events: [child] }, "b2", "");
 	db.record({ ...key, generation: 2 }, { from: 0, to: 1, events: [first] }, "c", "");
 	expect(db.event(key, "root", "e1")).toMatchObject({ model: "M", provider: "P", total: 12 });
 	expect(db.summary()).toEqual({ count: 2, known: 1, total: 12 });
@@ -65,7 +66,22 @@ test("a migrated source fills missing dimensions without downgrading or double-c
 	db.close();
 });
 
-for (const version of [0, 3]) test(`preserves existing data on migration failure v${version}`, () => {
+test("v2 upgrade retains usage and source offsets", () => {
+	const path = file();
+	let db = openHistory(path);
+	db.record(stream, a, "old", "hash");
+	db.close();
+	const previous = new Database(path);
+	previous.exec("DROP TABLE omp_fallback; PRAGMA user_version=2");
+	previous.close();
+	db = openHistory(path);
+	try {
+		expect(db.summary()).toEqual({count:2,known:1,total:12});
+		expect(db.checkpoint(stream)).toMatchObject({offset:2,anchor:"hash"});
+	} finally { db.close(); }
+});
+
+for (const version of [0, 4]) test(`preserves existing data on migration failure v${version}`, () => {
 	const path = file();
 	let raw = new Database(path);
 	raw.exec(`CREATE TABLE positions (n INTEGER); INSERT INTO positions VALUES (42); PRAGMA user_version=${version}`);

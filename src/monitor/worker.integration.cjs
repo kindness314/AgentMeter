@@ -1,11 +1,12 @@
 // Match the Node pipe implementation used by the Electron main process.
 const { spawnSync, execFileSync } = require("node:child_process");
 const { resolve } = require("node:path");
-const { mkdtempSync, rmSync } = require("node:fs");
+const { mkdtempSync, rmSync, mkdirSync, writeFileSync } = require("node:fs");
 const assert = require("node:assert/strict");
 const dir = mkdtempSync(resolve(".tmp/protocol-"));
 process.on("exit", () => rmSync(dir, { recursive: true }));
-const file = resolve(dir, "history.db");
+mkdirSync(resolve(dir, "history"));
+const file = resolve(dir, "history/history.db");
 execFileSync("bun", ["src/monitor/testing/seed.ts", file]);
 const routes = ["model", "setting", "settings", "role", "agent-model", "agent-disabled", "agent-settings", "refresh-models",
 	"models/override", "models/add", "providers/upsert", "session-refresh/events", "session-refresh/result", "config"];
@@ -27,3 +28,17 @@ for (const shutdown of [false, true]) {
 	assert.deepEqual(summary, { type: "summary", status: "empty", count: 1, known: 1, total: 0 });
 	assert.deepEqual(messages, [{ type: "ready" }, ...invalid.map(() => ({ type: "invalid" }))]);
 }
+const sessions = resolve(dir, '.pi/agent/sessions');
+mkdirSync(sessions, {recursive:true});
+const timestamp = 1700000000000;
+const rows = [{type:'session',timestamp,id:'paged'}, ...Array.from({length:1024}, (_,i) => ({type:'message',timestamp,id:`p${i}`,message:{role:'assistant',usage:{input:i,output:1}}}))];
+writeFileSync(resolve(sessions,'paged.jsonl'),rows.map(row=>JSON.stringify(row)+'\n').join(''));
+const result = spawnSync(resolve('.tmp/monitor-worker.exe'),[file],{cwd:dir,encoding:'utf8',timeout:10000,maxBuffer:2*1024*1024,
+	input:'{"type":"events"}\n{"type":"shutdown"}\n',env:{PATH:dir,HOME:dir,USERPROFILE:dir,TEMP:dir,TMP:dir,SystemRoot:process.env.SystemRoot}});
+assert.ifError(result.error);
+assert.equal(result.status,0);
+const pages = result.stdout.trim().split(/\r?\n/).map(line=>JSON.parse(line));
+assert.deepEqual(pages.map(p=>p.type),['ready','page','page','page','end','stopped']);
+const usage = pages.flatMap(p=>p.rows ?? []).filter(row=>row.session==='paged' && row.kind==='usage');
+assert.equal(new Set(usage.map(row=>row.id)).size,1024);
+assert.equal(usage.reduce((sum,row)=>sum+row.total,0),524800);

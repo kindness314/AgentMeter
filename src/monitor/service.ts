@@ -38,16 +38,18 @@ export function startMonitor(path: string, catalog: Catalog) {
 		}
 		const seen = new Set<string>();
 		const next: Report[] = [];
+		let changed = false;
 		for (const entries of groups.values()) {
 			if (stopped()) break;
 			const item = entries[0];
 			const report: Report = { ...item, custom: custom.includes(item), status: "scanning", error: null,
 				lastSuccess: history.lastSuccess(item), capabilities: capabilities[item.tool] ?? [] };
-			if (await scan(history, catalog, directory, report, entries, seen, force, stopped)) {
-				summary = history.summary();
-				revision++;
-			}
+			if (await scan(history, catalog, directory, report, entries, seen, force, stopped)) changed = true;
 			next.push(report);
+		}
+		if (changed) {
+			summary = history.summary();
+			revision++;
 		}
 		reports = next;
 	}
@@ -86,7 +88,7 @@ export function startMonitor(path: string, catalog: Catalog) {
 		return true;
 	}
 	return {
-		refresh, add, remove, events: history.events,
+		refresh, add, remove, events: history.events, iterate: history.iterate,
 		async rebuild() { await refresh(true); return !reports.some(r => r.status === "failed"); },
 		snapshot() {
 			const status = reports.some(r => r.status === "failed") ? "failed" : reports.some(r => r.status === "active") ? "active" : "empty";

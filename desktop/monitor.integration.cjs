@@ -7,6 +7,15 @@ const path = require("node:path");
 const assert = require("node:assert/strict");
 const electron = require("electron");
 
+async function checkExit(child, script) {
+	let errors = '';
+	child.stderr.setEncoding('utf8');
+	child.stderr.on('data', chunk => { errors += chunk; process.stderr.write(chunk); });
+	const [code] = await once(child, 'close');
+	assert.equal(code, 0, script);
+	assert.doesNotMatch(errors, /Object has been destroyed|No handler registered|ERR_STREAM_WRITE_AFTER_END|UnhandledPromiseRejection/);
+}
+
 async function run() {
 	const root = fs.mkdtempSync(path.resolve(__dirname, "../.tmp/desktop-"));
 	let connections = 0;
@@ -20,15 +29,13 @@ async function run() {
 		for (const script of ["monitor-smoke.cjs", "monitor-launch-check.cjs"]) {
 			const env = { ...process.env, APPDATA: root, LOCALAPPDATA: root, USERPROFILE: root, HOME: root, TEMP: root, TMP: root };
 			if (script === "monitor-launch-check.cjs") env.PATH = root;
-			const child = spawn(electron, [path.join(__dirname, script), path.basename(root)], { env, timeout: 50000, stdio: "inherit" });
-			const [code] = await once(child, "close");
-			assert.equal(code, 0, script);
+			const child = spawn(electron, [path.join(__dirname, script), path.basename(root)], { env, timeout: 50000, stdio: ['ignore','inherit','pipe'] });
+			await checkExit(child, script);
 		}
 		const parent = spawn(electron, [path.join(__dirname, "monitor-smoke.cjs"), path.basename(root), "parent-loss"], {
-			env: { ...process.env, APPDATA: root, LOCALAPPDATA: root, USERPROFILE: root, HOME: root, TEMP: root, TMP: root }, timeout: 10000, stdio: "inherit",
+			env: { ...process.env, APPDATA: root, LOCALAPPDATA: root, USERPROFILE: root, HOME: root, TEMP: root, TMP: root }, timeout: 10000, stdio: ['ignore','inherit','pipe'],
 		});
-		const [exit] = await once(parent, "close");
-		assert.equal(exit, 0);
+		await checkExit(parent, 'parent-loss');
 		const pid = Number(fs.readFileSync(path.join(root, "worker.pid"), "utf8"));
 		assert.ok(Number.isSafeInteger(pid) && pid > 0);
 		for (let attempt = 0; attempt < 30; attempt++) {
