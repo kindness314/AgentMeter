@@ -1,5 +1,6 @@
-import { createReadStream } from 'node:fs';
+import { closeSync, createReadStream, openSync, readSync } from 'node:fs';
 import { pipeline } from 'node:stream/promises';
+import { setImmediate } from 'node:timers/promises';
 import { createGunzip } from 'node:zlib';
 import type { UsageEvent } from '../events';
 
@@ -230,33 +231,48 @@ export async function read(input: { tool: string; file: string; relative: string
 			if (position >= offset) events.push(event);
 		}
 	}
-	async function scan(chunks: AsyncIterable<Buffer>) {
-		const parts: Buffer[] = [];
-		let pending = 0;
-		for await (const chunk of chunks) {
-			let start = 0;
-			while (start < chunk.length) {
-				const end = chunk.indexOf(10, start);
-				const piece = chunk.subarray(start, end < 0 ? chunk.length : end);
-				pending += piece.length;
-				if (pending > 64 * 1024 * 1024) throw Error('malformed');
-				if (end < 0) { parts.push(piece); break; }
-				if (parts.length) {
-					parts.push(piece);
-					consume(Buffer.concat(parts, pending), pending + 1);
-					parts.length = 0;
-				} else consume(piece, pending + 1);
-				pending = 0;
-				start = end + 1;
-			}
+	const parts: Buffer[] = [];
+	let pending = 0;
+	function scan(chunk: Buffer) {
+		let start = 0;
+		while (start < chunk.length) {
+			const end = chunk.indexOf(10, start);
+			const piece = chunk.subarray(start, end < 0 ? chunk.length : end);
+			pending += piece.length;
+			if (pending > 64 * 1024 * 1024) throw Error('malformed');
+			if (end < 0) { parts.push(piece); break; }
+			if (parts.length) {
+				parts.push(piece);
+				consume(Buffer.concat(parts, pending), pending + 1);
+				parts.length = 0;
+			} else consume(piece, pending + 1);
+			pending = 0;
+			start = end + 1;
+		}
+	}
+	const block = 512 * 1024;
+	try {
+		if (compressed) {
+			const stream = createReadStream(file, { end: size - 1, highWaterMark: Math.min(block, size) });
+			await pipeline(stream, createGunzip(), async (chunks: AsyncIterable<Buffer>) => {
+				for await (const chunk of chunks) scan(chunk);
+			});
+		} else {
+			// Avoid a stream pipeline per transcript. Keep the original stat boundary even during appends.
+			const fd = openSync(file, 'r');
+			try {
+				let position = state.next;
+				while (position < size) {
+					const buffer = Buffer.allocUnsafe(Math.min(block, size - position));
+					const n = readSync(fd, buffer, 0, buffer.length, position);
+					if (!n) throw Error('malformed');
+					scan(n === buffer.length ? buffer : buffer.subarray(0, n));
+					position += n;
+					if (position < size) await setImmediate();
+				}
+			} finally { closeSync(fd); }
 		}
 		if (pending) consume(parts.length === 1 ? parts[0] : Buffer.concat(parts, pending), pending, !compressed);
-	}
-	const stream = createReadStream(file, { start: state.next, end: size - 1,
-		highWaterMark: Math.min(512 * 1024, size - state.next) });
-	try {
-		if (compressed) await pipeline(stream, createGunzip(), scan);
-		else await pipeline(stream, scan);
 	} catch (error) {
 		if (error instanceof Error && error.message === 'unsupported') throw error;
 		throw Error(['EPERM','EACCES','EBUSY','ENOENT'].includes((error as NodeJS.ErrnoException).code ?? '') ? 'locked' : 'malformed');

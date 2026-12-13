@@ -104,6 +104,22 @@ test('same Claude response split across scans is counted once with a later compl
 		expect([...first.events, ...second.events].map(e => e.kind)).toEqual(['usage', 'completed']);
 	} finally { await rm(dir, { recursive: true }); }
 });
+test('omp reads split UTF-8 characters, multi-block lines and partial tails at exact byte offsets', async () => {
+	const prefix = lines(header);
+	const block = 512 * 1024;
+	const body = JSON.stringify({...message, id:undefined, message:{...message.message,content:'MARK'}});
+	const before = Buffer.byteLength(prefix + body.slice(0,body.indexOf('MARK')));
+	const large = body.replace('MARK','x'.repeat(block-before-1)+'界'+'y'.repeat(block))+'\r\n';
+	const complete = prefix + large;
+	const partial = complete + '{"type":"mess';
+	const batch = await parse('omp',partial);
+	expect(batch.next).toBe(Buffer.byteLength(complete));
+	expect(batch.events.map(e=>e.id)).toEqual(['session',`line-${Buffer.byteLength(prefix)}`]);
+	const resumed = await parse('omp',complete+lines(message),batch.next);
+	expect(resumed.events.map(e=>e.total)).toEqual([18]);
+	await expect(parse('omp',partial+'\n')).rejects.toThrow('malformed');
+});
+
 test('invalid complete records cannot advance cursor silently', async () => {
 	await expect(parse('pi', lines(header) + '{private\n')).rejects.toThrow('malformed');
 	await expect(parse('pi', lines({ unrelated: true }))).rejects.toThrow('unsupported');
