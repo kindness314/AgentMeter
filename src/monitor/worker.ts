@@ -21,9 +21,11 @@ function parse(line: string) {
 
 export async function serve(path: string, catalog: Catalog) {
 	if (!path || !isAbsolute(path)) throw new Error("Invalid storage path");
-	const monitor = startMonitor(path, catalog);
+	const importing = Promise.withResolvers<void>();
+	const monitor = startMonitor(path, catalog, importing.resolve);
 	try {
 		const initial = monitor.refresh();
+		const readable = Promise.race([initial, importing.promise]);
 		console.log('{"type":"ready"}');
 		let line = "";
 		process.stdin.setEncoding("utf8");
@@ -37,7 +39,7 @@ export async function serve(path: string, catalog: Catalog) {
 				line = "";
 				if (!request) { console.log('{"type":"invalid"}'); continue; }
 				if (request.type === "shutdown") return;
-				await initial;
+				await readable;
 				if (request.type === "snapshot") {
 					console.log(JSON.stringify({ type: "summary", ...monitor.snapshot() }));
 				} else if (request.type === "overview") {
@@ -57,6 +59,7 @@ export async function serve(path: string, catalog: Catalog) {
 					if (rows.length) console.log(JSON.stringify(rows));
 					console.log(JSON.stringify({ type:"end", append:response.append, cursor:response.cursor }));
 				} else {
+					await initial;
 					let ok = false;
 					try {
 						if (request.type === "add") ok = await monitor.add(request.tool, request.root);

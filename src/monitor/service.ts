@@ -13,7 +13,7 @@ const capabilities: Record<string, string[]> = {
 	opencode: ["会话", "用量", "模型", "费用"], dsh: ["会话", "用量", "模型"],
 };
 
-export function startMonitor(path: string, catalog: Catalog) {
+export function startMonitor(path: string, catalog: Catalog, onImport?: () => void) {
 	mkdirSync(dirname(path), { recursive: true });
 	const directory = realpathSync.native(dirname(resolve(path)));
 	if (existsSync(path) && !contains(directory, realpathSync.native(path))) throw new Error("Storage overlap");
@@ -23,6 +23,7 @@ export function startMonitor(path: string, catalog: Catalog) {
 	history.reconcileOmp();
 	let summary = history.summary();
 	let reports: Report[] = [];
+	let progress: {tool:string; done:number; total:number} | undefined;
 	let revision = 0;
 	let timer: ReturnType<typeof setTimeout>;
 	const stopped = () => closing !== undefined;
@@ -40,16 +41,26 @@ export function startMonitor(path: string, catalog: Catalog) {
 		const seen = new Set<string>();
 		const next: Report[] = [];
 		let changed = false;
+		const cold = !reports.length && summary.count === 0;
 		for (const entries of groups.values()) {
 			if (stopped()) break;
 			const item = entries[0];
 			const report: Report = { ...item, custom: custom.includes(item), status: "scanning", error: null,
 				lastSuccess: history.lastSuccess(item), capabilities: capabilities[item.tool] ?? [] };
-			if (await scan(history, catalog, directory, report, entries, seen, force, stopped)) {
+			next.push(report);
+			const publish = cold ? (done:number,total:number) => {
+				if (!total) return;
+				progress = {tool:item.tool,done,total};
+				reports = next;
+				if (total > 16 && onImport) {
+					onImport();
+					onImport = undefined;
+				}
+			} : undefined;
+			if (await scan(history, catalog, directory, report, entries, seen, force, stopped, publish)) {
 				if (item.tool === 'omp') history.reconcileOmp();
 				changed = true;
 			}
-			next.push(report);
 		}
 		if (changed) {
 			summary = history.summary();
@@ -62,6 +73,7 @@ export function startMonitor(path: string, catalog: Catalog) {
 		if (pending) return force ? pending.then(() => refresh(true)) : pending;
 		clearTimeout(timer);
 		pending = collect(force).finally(() => {
+			progress = undefined;
 			pending = undefined;
 			if (!closing) timer = setTimeout(() => void refresh(), 3000);
 		});
@@ -96,7 +108,11 @@ export function startMonitor(path: string, catalog: Catalog) {
 		async rebuild() { await refresh(true); return !reports.some(r => r.status === "failed"); },
 		snapshot() {
 			const status = reports.some(r => r.status === "failed") ? "failed" : reports.some(r => r.status === "active") ? "active" : "empty";
-			return { status, ...summary, sources: reports, revision: String(revision) };
+			if (progress) {
+				const current = history.summary();
+				return { status:'scanning', ...current, progress, sources:reports, revision:`scan-${current.count}-${current.total}` };
+			}
+			return { status, ...summary, progress:undefined, sources: reports, revision: String(revision) };
 		},
 		stop() {
 			clearTimeout(timer);

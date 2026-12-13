@@ -76,6 +76,47 @@ test("Antigravity rereads a changed database once, preserving history on persist
 	} finally { await service.stop(); rmSync(root,{recursive:true}); }
 });
 
+test('cold import publishes committed batches and isolates a conflicting transcript', async () => {
+	const root = mkdtempSync(resolve('.tmp/service-'));
+	const dir = resolve(root,'logs');
+	mkdirSync(dir);
+	for (let i=0;i<40;i++) writeFileSync(resolve(dir,`${i}.jsonl`),'x');
+	const paused = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
+	const order = new Map<string,number>();
+	let repaired = false;
+	const path = resolve(root,'history/data.db');
+	const catalog = {
+		defaults: async () => [{tool:'omp',instance:'default',root:dir}],
+		readers: [{matches:()=>true, async read({relative}:{relative:string}) {
+			const n = order.get(relative) ?? order.size;
+			order.set(relative,n);
+			if (n === 32) { paused.resolve(); await resume.promise; }
+			const event = {session:'s',id:String(n),time:1700000000000,kind:'usage',total:1};
+			return {next:1,events:n===3 && !repaired ? [event,{...event,id:'0',total:10}] : [event]};
+		}}],
+	};
+	let service = startMonitor(path,catalog);
+	try {
+		const pending = service.refresh();
+		await paused.promise;
+		const partial = service.snapshot();
+		expect(partial.progress).toMatchObject({tool:'omp',total:40});
+		expect(partial.known).toBeGreaterThan(0);
+		expect(partial.total).toBe(partial.known);
+		expect(service.events().length).toBe(partial.known);
+		expect(service.events().some(e=>e.id==='3')).toBe(false);
+		resume.resolve();
+		await pending;
+		expect(service.snapshot()).toMatchObject({status:'failed',known:39,total:39});
+		expect(service.snapshot().progress).toBeUndefined();
+		await service.stop();
+		repaired = true;
+		service = startMonitor(path,catalog);
+		await service.refresh();
+		expect(service.snapshot()).toMatchObject({status:'active',known:40,total:40});
+	} finally { resume.resolve(); await service.stop(); rmSync(root,{recursive:true}); }
+});
+
 test("rejects overlapping data roots and reports source failures", async () => {
 	const root = mkdtempSync(resolve(".tmp/service-"));
 	const service = startMonitor(`${root}/db/history.db`, fixtureSource(root));

@@ -10,6 +10,7 @@ const search = byId('search');
 const filters = byId('filters');
 const sessionDialog = byId('session-dialog');
 const messages = {
+	scanning: ['正在导入', ''],
 	active: ['正在采集', ''],
 	empty: ['无可用来源', '当前没有可用的数据源。这里保留本机已保存的历史。'],
 	failed: ['来源读取失败', '部分记录可能尚未更新。请检查数据源状态和目录权限。'],
@@ -162,7 +163,8 @@ function navigate(next) {
 	}
 	if (page !== 'sessions') previousGroup = null;
 	byId('settings').hidden = page !== 'settings';
-	byId('query').hidden = content.hidden = page === 'settings';
+	content.hidden = page === 'settings';
+	byId('query').hidden = content.hidden || !!snapshot?.progress;
 	panel.resetPages();
 	syncQuery();
 	render();
@@ -232,6 +234,22 @@ function render() {
 	clearTimeout(searchTimer);
 	query.search = search.value.trim();
 	if (page === 'settings' || !snapshot) return;
+	if (snapshot.progress) {
+		const {tool,done,total} = snapshot.progress;
+		content.setAttribute('aria-busy','false');
+		const label = `正在扫描 ${tools[tool] ?? tool}`;
+		const bar = el('progress');
+		bar.max = total;
+		bar.value = done;
+		bar.setAttribute('aria-label',label);
+		const metrics = el('dl','metrics compact');
+		for (const [name,value] of [['已入库 Token',snapshot.total],['已知用量记录',snapshot.known],['已入库事件',snapshot.count]]) {
+			metrics.append(el('div','',el('dt','',name),el('dd','',value?.toLocaleString('zh-CN') ?? '—')));
+		}
+		content.replaceChildren(el('div','heading',el('h2','',label),el('span','muted',`${done} / ${total} 个文件`)),
+			bar,metrics,el('p','muted','统计随导入更新。扫描结束后自动显示完整明细。'));
+		return;
+	}
 	const span = period();
 	if (!span) {
 		content.replaceChildren(el('p', 'warning', '请填写完整日期，结束日期不能早于开始日期。'));
@@ -316,7 +334,7 @@ async function refresh() {
 		let next, events;
 		try {
 			next = await monitor.snapshot();
-			if (next.status !== 'stopped' && (!snapshot || next.revision !== revision)) events = await monitor.events(cursor);
+			if (next.status !== 'stopped' && !next.progress && (!snapshot || next.revision !== revision)) events = await monitor.events(cursor);
 		} catch {
 			showStatus('stopped');
 			return;
@@ -326,6 +344,8 @@ async function refresh() {
 		if (!snapshot || JSON.stringify(next.sources) !== JSON.stringify(snapshot.sources)) updateSources(next.sources);
 		for (const name of ['hud', 'quick']) byId(`toggle-${name}`).setAttribute('aria-checked', String(next[name]));
 		snapshot = next;
+		byId('query').hidden = page === 'settings' || !!next.progress;
+		if (next.progress) { render(); return; }
 		if (events) {
 			applyEvents(events);
 			cursor = events.cursor;
@@ -337,7 +357,7 @@ async function refresh() {
 		if (events || (result && period()?.from !== result.metadata.from)) render();
 	} finally {
 		pending = false;
-		if (!document.hidden) timer = setTimeout(refresh, again ? 0 : 2000);
+		if (!document.hidden) timer = setTimeout(refresh, again ? 0 : snapshot?.progress ? 500 : 2000);
 		again = false;
 	}
 }

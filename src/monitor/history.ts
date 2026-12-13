@@ -15,6 +15,7 @@ export interface History {
 	firstUsage(key: StreamKey, session: string): number | null;
 	checkpoint(key: StreamKey): Checkpoint | null;
 	record(key: StreamKey, batch: Batch, stamp: string, anchor: string): boolean;
+	recordMany(files: Parameters<History['record']>[], fail: (error: unknown) => void): boolean;
 	markSuccess(source: Registration, time: number): void;
 }
 
@@ -285,6 +286,18 @@ export function openHistory(path: string) {
 			db.run("DELETE FROM positions WHERE tool=? AND instance=? AND stream=? AND generation<>?", streamArgs(s));
 			return changed;
 		});
+		const saveFiles = db.transaction((files: Parameters<History['record']>[], fail: (error: unknown) => void) => {
+			let changed = false;
+			for (const args of files) {
+				// saveBatch is a savepoint here, including this file's checkpoint and cursor.
+				try { changed = saveBatch(...args) || changed; }
+				catch (error) {
+					invalidate();
+					fail(error);
+				}
+			}
+			return changed;
+		});
 		const earliest = prepare<{ time: number | null }, [string, string, string]>(
 			"SELECT min(time) AS time FROM events WHERE tool=? AND instance=? AND session=? AND kind IN ('usage','error')");
 		const rows = prepare<HistoryRow, []>("SELECT * FROM events ORDER BY tool,instance,session,id");
@@ -310,6 +323,10 @@ export function openHistory(path: string) {
 			},
 			record(s: StreamKey, batch: Batch, stamp: string, anchor: string) {
 				try { return saveBatch(s, batch, stamp, anchor); }
+				catch (error) { invalidate(); throw error; }
+			},
+			recordMany(files: Parameters<History['record']>[], fail: (error: unknown) => void) {
+				try { return saveFiles(files, fail); }
 				catch (error) { invalidate(); throw error; }
 			},
 			sync(previous?: number) {

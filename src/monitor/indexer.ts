@@ -73,7 +73,8 @@ function sessionCutoffs(history: History, key: StreamKey) {
 	};
 }
 
-async function ingest(history: History, source: Report, item: Candidate, force: boolean) {
+type PendingFile = Parameters<History['record']>;
+async function ingest(history: History, source: Report, item: Candidate, force: boolean): Promise<PendingFile | undefined> {
 	const { reader, file, relative } = item;
 	const { tool, instance } = source;
 	const info = await stat(file);
@@ -96,7 +97,7 @@ async function ingest(history: History, source: Report, item: Candidate, force: 
 			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
 		}
 	}
-	if (!force && previous?.stamp === stamp) return false;
+	if (!force && previous?.stamp === stamp) return;
 	let offset = 0;
 	if (previous) {
 		key.generation = previous.generation + 1;
@@ -120,13 +121,13 @@ async function ingest(history: History, source: Report, item: Candidate, force: 
 	} else if (tool === 'antigravity' && file.endsWith('.json')) {
 		events = events.filter(event => !history.event(key,event.session,'session'));
 	}
-	if (next === offset && events.length === 0) return false;
+	if (next === offset && events.length === 0) return;
 	const mark = incremental ? await anchor(file, next) : "";
-	return history.record(key, { from: offset, to: next, events }, stamp, mark);
+	return [key, { from: offset, to: next, events }, stamp, mark];
 }
 
 export async function scan(history: History, catalog: Catalog, directory: string, report: Report, roots: Registration[],
-	seen: Set<string>, force: boolean, stopped: () => boolean) {
+	seen: Set<string>, force: boolean, stopped: () => boolean, progress?: (done:number,total:number) => void) {
 	let changed = false, present = false;
 	const files: Candidate[] = [];
 	const fail = (error: unknown) => {
@@ -148,23 +149,52 @@ export async function scan(history: History, catalog: Catalog, directory: string
 		const fallback = (file: Candidate) => report.tool === "omp" ? /stats\.db$/i.test(file.file) : file.file.endsWith(".json");
 		files.sort((a, b) => Number(fallback(a)) - Number(fallback(b)));
 	}
-	let accepted = 0;
+	let accepted = 0, queued = 0, done = 0;
+	const pending: PendingFile[] = [];
+	function flush() {
+		if (!pending.length) return;
+		let failed = 0;
+		try {
+			changed = (pending.length === 1 ? history.record(...pending[0]) : history.recordMany(pending, error => {
+				failed++;
+				fail(error);
+			})) || changed;
+			accepted += pending.length - failed;
+		} catch (error) { fail(error); }
+		pending.length = queued = 0;
+		progress?.(done,files.length);
+	}
+	if (files.length) progress?.(0,files.length);
 	for (const item of files) {
 		if (stopped()) break;
 		const identity = process.platform === "win32" ? item.file.toLowerCase() : item.file;
-		if (seen.has(identity)) continue;
+		if (seen.has(identity)) { done++; continue; }
 		seen.add(identity);
+		// Database backfill reads the committed transcript headers and first usage times.
+		const transcript = /\.jsonl(?:\.gz|\.zstd)?$/i.test(item.file);
+		if (!transcript) flush();
 		try {
+			let file: PendingFile | undefined;
 			try {
-				changed = await ingest(history, report, item, force) || changed;
+				file = await ingest(history, report, item, force);
 			} catch (error) {
 				if (report.tool !== 'antigravity' || !/\.db$/i.test(item.file) || (error as Error).message !== 'locked' || stopped()) throw error;
 				// Recompute the checkpoint and file size from the new snapshot as well.
-				changed = await ingest(history, report, item, force) || changed;
+				file = await ingest(history, report, item, force);
 			}
-			accepted++;
+			if (file) {
+				const count = file[1].events.length;
+				if (queued + count > 4096) flush();
+				pending.push(file);
+				queued += count;
+			} else accepted++;
 		} catch (error) { fail(error); }
+		done++;
+		if (!pending.length) progress?.(done,files.length);
+		else if (!transcript || pending.length >= 16 || queued >= 4096) flush();
 	}
+	flush();
+	progress?.(done,files.length);
 	report.status = report.error ? "failed" : accepted ? "active" : present ? "empty" : "missing";
 	if (accepted) {
 		const time = Date.now();
