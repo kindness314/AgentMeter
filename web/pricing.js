@@ -10,6 +10,16 @@ export function cacheInput(row) {
 	return row.input + row.cacheRead + row.cacheWrite;
 }
 
+// Parse once per rule. A legacy rule with no date covers the time before the first change.
+function startTime(date) {
+	if (date === undefined) return -Infinity;
+	if (typeof date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(date) && !date.startsWith('0000')) {
+		const local = new Date(`${date}T00:00:00`);
+		if (local.getDate() === Number(date.slice(-2))) return local.getTime();
+	}
+	throw new TypeError('生效日期无效，请选择有效的本地日期。');
+}
+
 export function priceBook(rules) {
 	if (!Array.isArray(rules)) throw new TypeError('单价格式无效');
 	const book = new Map();
@@ -23,10 +33,32 @@ export function priceBook(rules) {
 		if (!models) book.set(tool, models = new Map());
 		let hosts = models.get(model);
 		if (!hosts) models.set(model, hosts = new Map());
-		if (hosts.has(provider)) throw new Error('该工具、供应商和模型已有单价，请编辑已有记录。');
-		hosts.set(provider, rule);
+		let periods = hosts.get(provider);
+		if (!periods) hosts.set(provider, periods = []);
+		periods.push({ from: startTime(rule.effectiveFrom), rule });
+	}
+	for (const models of book.values()) for (const hosts of models.values()) for (const periods of hosts.values()) {
+		if (periods.length === 1) continue;
+		periods.sort((a, b) => a.from - b.from);
+		for (let i = 1; i < periods.length; i++) {
+			if (periods[i].from === periods[i - 1].from) {
+				const start = periods[i].rule.effectiveFrom ?? '基础价';
+				throw new Error(`该工具、供应商和模型在此起点（${start}）已有单价，请编辑已有记录。`);
+			}
+		}
 	}
 	return book;
+}
+
+function applicableRate(periods, time) {
+	if (!periods || time < periods[0].from) return;
+	let low = 0, high = periods.length;
+	while (low + 1 < high) {
+		const mid = (low + high) >>> 1;
+		if (periods[mid].from <= time) low = mid;
+		else high = mid;
+	}
+	return periods[low].rule;
 }
 
 // Keep calculations in millionths of the currency until the final sum. Both scenarios
@@ -45,14 +77,15 @@ export function applyPrices(rows, book) {
 	for (let i = 0; i < rows.length; i++) {
 		let row = rows[i];
 		if (row.amountType === 'local') {
-			const { amount, amountType, currency, cacheEstimate, ...source } = row;
+			const { amount, amountType, currency, cacheEstimate, localRate, ...source } = row;
 			rows[i] = row = source;
 		} else if (row.cacheEstimate) {
-			const { cacheEstimate, ...source } = row;
+			const { cacheEstimate, localRate, ...source } = row;
 			rows[i] = row = source;
 		}
 		if (row.kind !== 'usage' || row.output == null) continue;
-		const rule = book.get(row.tool)?.get(row.model)?.get(row.provider ?? '');
+		const periods = book.get(row.tool)?.get(row.model)?.get(row.provider ?? '');
+		const rule = applicableRate(periods, row.time);
 		if (!rule) continue;
 		const input = cacheInput(row);
 		if (input == null) continue;
@@ -66,7 +99,7 @@ export function applyPrices(rows, book) {
 			readSavings: row.cacheRead ? row.cacheRead * (rule.input - rule.cacheRead) : 0,
 			writePremium: writes ? writes * (rule.cacheWrite - rule.input) : 0 };
 		rows[i] = row.amount == null && !row.amountType && !row.currency
-			? { ...row, cacheEstimate, amount: withCache / 1e6, amountType: 'local', currency: rule.currency }
-			: { ...row, cacheEstimate };
+			? { ...row, localRate: rule, cacheEstimate, amount: withCache / 1e6, amountType: 'local', currency: rule.currency }
+			: { ...row, localRate: rule, cacheEstimate };
 	}
 }

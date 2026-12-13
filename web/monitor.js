@@ -439,31 +439,58 @@ async function refresh() {
 
 const rateDialog = byId('rate-dialog');
 const rateKey = 'monitorPrices';
+const rateFrom = byId('rate-from');
 const counters = ['input', 'output', 'cacheRead', 'cacheWrite'];
 let rules = [], book = new Map(), editing;
 function renderRates() {
-	byId('rates').replaceChildren(...(rules.length ? [panel.rateTable(rules, editRate)] : []));
+	const entries = [];
+	for (const models of book.values()) for (const hosts of models.values()) for (const periods of hosts.values()) {
+		for (let i = periods.length - 1; i >= 0; i--) {
+			const next = periods[i + 1];
+			entries.push({ rule: periods[i].rule, until: next && dateText(next.from - 1) });
+		}
+	}
+	byId('rates').replaceChildren(...(entries.length ? [panel.rateTable(entries, editRate)] : []));
 }
 function rateHint() {
 	const inclusive = inclusiveInput(byId('rate-tool').value);
 	byId('rate-cacheWrite').disabled = inclusive;
 	if (inclusive) byId('rate-cacheWrite').value = '';
 	byId('rate-hint').textContent = inclusive
-		? '从输入扣除缓存读取后按普通输入计价。缓存写入不单独计费。新单价适用于全部历史。'
-		: '输入、输出和缓存读写须有完整记录。免费项请填 0。新单价适用于全部历史。';
+		? '从输入扣除缓存读取后按普通输入计价。缓存写入不单独计费。'
+		: '输入、输出和缓存读写须有完整记录。免费项请填 0。';
 }
-function editRate(scope) {
+function rateScope() {
+	return { tool: byId('rate-tool').value, provider: byId('rate-provider').value.trim(), model: byId('rate-model').value.trim() };
+}
+function rateImpact() {
+	byId('remove-rate').textContent = '删除单价';
+	byId('rate-error').textContent = '';
+	const { tool, provider, model } = rateScope();
+	const periods = book.get(tool)?.get(model)?.get(provider);
+	const date = rateFrom.value;
+	const next = periods?.find(item => item.rule !== editing && item.rule.effectiveFrom > date);
+	const start = date ? `本地 ${date} 零点起` : '生效日期留空，作为基础价';
+	const end = next ? `至 ${dateText(next.from - 1)}（含当天）` : date ? '沿用至下次调价' : '适用于全部历史和新增记录';
+	byId('rate-period').textContent = !date && rateFrom.required ? '请选择新价格开始生效的本地日期。' : `${start}，${end}。`;
+}
+function editRate(scope, mode = 'add') {
 	if (byId('add-rate').hidden) return notify('无法读取已有单价。为保护原数据，已暂停编辑。');
 	if (rateDialog.open) return;
-	editing = rules.find(rule => rule.tool === scope.tool && rule.model === scope.model && rule.provider === scope.provider);
+	const change = mode === 'change';
+	const first = book.get(scope.tool)?.get(scope.model)?.get(scope.provider)?.[0].rule;
+	// An unpriced model may already have future rates. Fill its gap without editing those rates.
+	editing = mode === 'edit' ? scope : !change && first && !first.effectiveFrom ? first : null;
 	const values = editing ?? scope;
-	byId('rate-title').textContent = editing ? '编辑单价' : '添加单价';
-	byId('rate-error').textContent = '';
+	byId('rate-title').textContent = change ? '新增调价' : editing ? '编辑单价' : '添加单价';
 	byId('remove-rate').hidden = !editing;
-	byId('remove-rate').textContent = '删除单价';
-	byId('rate-currency').value = values.currency ?? 'USD';
+	byId('rate-currency').value = values.currency ?? first?.currency ?? 'USD';
+	for (const key of ['tool', 'provider', 'model']) byId(`rate-${key}`).disabled = change;
 	for (const key of ['tool', 'provider', 'model', ...counters]) byId(`rate-${key}`).value = values[key] ?? '';
+	rateFrom.required = change;
+	rateFrom.value = change ? dateText(Date.now()) : values.effectiveFrom ?? '';
 	rateHint();
+	rateImpact();
 	rateDialog.showModal();
 	rateDialog.scrollTop = 0;
 }
@@ -483,21 +510,28 @@ function saveRates(next) {
 	renderRates();
 	syncQuery();
 	render();
-	notify('已更新本地单价。缺少必要用量明细的记录仍未计价。');
+	notify('已按用量发生日期重新估算，来源金额保持不变。');
 }
 options(byId('rate-tool'), Object.fromEntries(Object.entries(tools).filter(([tool]) => supportsRates(tool))), 'omp');
-byId('rate-tool').onchange = rateHint;
+byId('rate-tool').onchange = () => { rateHint(); rateImpact(); };
+byId('rate-form').oninput = rateImpact;
+rateFrom.onchange = rateImpact;
 byId('add-rate').onclick = () => editRate({ tool: 'omp' });
 byId('cancel-rate').onclick = () => rateDialog.close();
 byId('remove-rate').onclick = event => {
 	const button = event.currentTarget;
-	if (button.textContent === '删除单价') button.textContent = '确认删除单价';
-	else saveRates(rules.filter(rule => rule !== editing));
+	if (button.textContent === '删除单价') {
+		button.textContent = '确认删除单价';
+		const periods = book.get(editing.tool).get(editing.model).get(editing.provider);
+		const previous = periods.findIndex(item => item.rule === editing) - 1;
+		byId('rate-error').textContent = previous < 0 ? '删除后，该时段将不再按本地单价估算。'
+			: `删除后，该时段将改用${periods[previous].rule.effectiveFrom ?? '基础价'}对应的单价。`;
+	} else saveRates(rules.filter(rule => rule !== editing));
 };
 byId('rate-form').onsubmit = event => {
 	event.preventDefault();
-	const rule = { tool: byId('rate-tool').value, provider: byId('rate-provider').value.trim(),
-		model: byId('rate-model').value.trim(), currency: byId('rate-currency').value.toUpperCase() };
+	const rule = { ...rateScope(), currency: byId('rate-currency').value.toUpperCase() };
+	if (rateFrom.value) rule.effectiveFrom = rateFrom.value;
 	for (const key of counters) {
 		const field = byId(`rate-${key}`);
 		rule[key] = field.disabled ? 0 : field.valueAsNumber;

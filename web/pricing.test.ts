@@ -126,6 +126,63 @@ test('zero reads and decimal break-even never signal a loss', () => {
 	expect(report(result, 'csv')).not.toContain('CNY -0');
 });
 
+test('local midnight selects the newest applicable rate, independent of insertion and arrival order', () => {
+	const leap = new Date(2024, 1, 29).getTime(), march = new Date(2024, 2, 1).getTime();
+	const change = { ...rate, effectiveFrom: '2024-02-29', output: 0 };
+	const latest = { ...rate, effectiveFrom: '2024-03-01', currency: 'EUR', input: 4 };
+	const rows = [march, leap - 1, leap, march - 1].map(time => ({ ...usage, time, id: String(time) }));
+	const original = rows.slice();
+	applyPrices(rows, priceBook([latest, rate, change]));
+	expect(rows).toMatchObject([{ amount: 0.00061, currency: 'EUR' }, { amount: 0.00041, currency: 'CNY' },
+		{ amount: 0.00025, currency: 'CNY' }, { amount: 0.00025, currency: 'CNY' }]);
+	const before = analyze(rows);
+	applyPrices(rows, priceBook([change, latest]));
+	expect(rows[1]).toEqual(original[1]);
+	expect(analyze(rows).unpricedModels[0]).toMatchObject({ total: 170, count: 1 });
+	applyPrices(rows, priceBook([rate, latest]));
+	expect(rows[2]).toMatchObject({ amount: 0.00041 });
+	expect(rows[0]).toMatchObject({ currency: 'EUR', amount: 0.00061 });
+	expect(before.totals.costs.find(item => item.currency === 'CNY').amount).toBeCloseTo(0.00091, 12);
+	applyPrices(rows, priceBook([]));
+	expect(rows).toEqual(original);
+});
+
+test('dated rules use event time for late arrivals, source-backed simulations, comparisons and exports', () => {
+	const cut = new Date(2025, 0, 1).getTime();
+	const book = priceBook([rate, { ...rate, effectiveFrom: '2025-01-01', currency: 'USD', cacheRead: 2, cacheWrite: 2 }]);
+	const rows = [{ ...usage, time: cut }, { ...usage, time: cut + 1, id: 'b', amount: 0, amountType: 'actual', currency: 'JPY' }];
+	applyPrices(rows, book);
+	const history = prepareHistory(rows);
+	const late = [{ ...usage, time: cut - 1, id: 'c' }];
+	applyPrices(late, book);
+	history.append(late);
+	const result = summarizeHistory(history, { from: cut, to: new Date(2025, 0, 2).getTime(), compare: 'previous' });
+	expect(result.totals.costs).toContainEqual({ currency: 'JPY', amountType: 'actual', amount: 0 });
+	expect(result.totals.costs).toContainEqual({ currency: 'USD', amountType: 'local', amount: 0.00046 });
+	expect(result.totals.cacheCosts).toMatchObject([{ currency: 'USD', count: 2, netSavings: 0 }]);
+	expect(result.comparison.cacheCosts).toMatchObject([{ currency: 'CNY', count: 1, netSavings: 0.00005 }]);
+	expect(JSON.parse(report(result, 'json')).comparison.costs[0].amount).toBe(0.00041);
+	for (const format of ['csv', 'md']) {
+		const text = report(result, format);
+		expect(text).toContain('本地估算 CNY 0.00041');
+		expect(text).toContain('本地估算 USD 0.00046');
+	}
+});
+
+test('date-only rules have no implicit price before the start and reject ambiguous boundaries', () => {
+	const dated = { ...rate, effectiveFrom: '2024-02-29' };
+	const rows = [usage];
+	applyPrices(rows, priceBook([dated]));
+	expect(analyze(rows).totals).toMatchObject({ costs: [], unpriced: 1, cacheCosts: [] });
+	for (const effectiveFrom of ['2023-02-29', '2024-11-31', '2024-13-01', '2024-2-9', '2024-01-01Z', '', null, 1]) {
+		expect(() => priceBook([{ ...rate, effectiveFrom }])).toThrow('日期');
+	}
+	expect(() => priceBook([dated, rate, { ...dated, currency: 'EUR' }])).toThrow('已有单价');
+	const perHost = [{ ...usage, time: new Date(2024, 2, 1).getTime(), provider: 'other' }];
+	applyPrices(perHost, priceBook([dated, { ...dated, provider: 'other', output: 0 }]));
+	expect(perHost[0]).toMatchObject({ amount: 0.00025 });
+});
+
 test('invalid or duplicate rates cannot silently change a bill', () => {
 	for (const invalid of [{ input: -1 }, { cacheRead: null }, { output: Infinity }, { currency: '123' }, { model: ' ' }, { tool: 'cursor' }]) {
 		expect(() => priceBook([{ ...rate, ...invalid }])).toThrow();

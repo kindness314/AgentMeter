@@ -159,11 +159,13 @@ function pricingLine(stats, selected, change) {
 	}
 	return line;
 }
-export function rateTable(rules, edit) {
-	return list('本地模型单价', ['模型', '工具', '供应商', '币种', '输入', '输出', '缓存读', '缓存写', '操作'], rules,
-		rule => [clipped(rule.model), display('tool', rule.tool), clipped(rule.provider || '未知'), rule.currency,
+export function rateTable(entries, edit) {
+	return list('本地模型单价', ['模型', '工具', '供应商', '生效日期', '币种', '输入', '输出', '缓存读', '缓存写', '操作'], entries,
+		({ rule, until }) => [clipped(rule.model), display('tool', rule.tool), clipped(rule.provider || '未知'),
+			el('span', '', rule.effectiveFrom ?? '基础价', until ? el('span', 'muted rate-until', `至 ${until}`) : ''), rule.currency,
 			...['input', 'output', 'cacheRead'].map(key => numeric(money.format(rule[key]))),
-			numeric(inclusiveInput(rule.tool) ? '—' : money.format(rule.cacheWrite)), button('编辑', () => edit(rule))]);
+			numeric(inclusiveInput(rule.tool) ? '—' : money.format(rule.cacheWrite)),
+			el('div', 'line', button('编辑', () => edit(rule, 'edit')), button('新增调价', () => edit(rule, 'change')))]);
 }
 function unpricedDetails(rows, drill, edit) {
 	const title = '未计价明细';
@@ -505,6 +507,9 @@ function openEvent(row) {
 			.map(([key, label]) => [label, display(key, key === 'pricing' ? pricingStatus(row) : row[key])]),
 		...measures.filter(([key]) => !['requests', 'speed'].includes(key)).map(([key, label]) => [label, num(row[key])]),
 		['耗时（毫秒）', num(row.durationMs)], ['金额', row.amount == null ? '—' : money.format(row.amount)],
+		...(row.localRate ? [['本地单价生效日', row.localRate.effectiveFrom ?? '基础价'],
+			['每百万 Token 单价', `${row.localRate.currency} · 输入 ${row.localRate.input} · 输出 ${row.localRate.output} · 缓存读 ${row.localRate.cacheRead}`
+				+ (inclusiveInput(row.tool) ? '' : ` · 缓存写 ${row.localRate.cacheWrite}`)]] : []),
 	]), row.cacheEstimate ? cacheEconomics({ count: 1, cacheCosts: [cacheCostSummary(row.cacheEstimate)] }) : '');
 	dialog.showModal();
 	dialog.scrollTop = 0;

@@ -58,7 +58,7 @@
 				<span class="muted">开启速览后，单击托盘图标即可查看今日用量。</span>
 			</div>
 			<div class="heading"><h2>本地模型单价</h2><button id="add-rate">添加单价</button></div>
-			<p class="muted">按每百万 Token 计价。用量明细完整时，可在统计页对照有无缓存的费用。只为缺少金额的记录补价，不改写来源数据。</p>
+			<p class="muted">每百万 Token 单价按用量发生时的本地日期匹配。价格变动时点“新增调价”保留旧价，纠正录入错误时点“编辑”。来源金额优先。</p>
 			<div id="rates"></div>
 			<div class="heading">
 				<h2>数据源</h2>
@@ -80,13 +80,14 @@
 				<label>供应商<input id="rate-provider" maxlength="1024" placeholder="留空只匹配未记录供应商的用量"></label>
 				<label>模型<input id="rate-model" maxlength="1024" required placeholder="与来源中的模型名称完全一致"></label>
 			</div>
-			<div class="heading"><h2>每百万 Token 单价</h2></div>
+			<div class="heading"><h2>每百万 Token 单价</h2><label>生效日期<input id="rate-from" type="date" min="0001-01-01" max="9999-12-31"></label></div>
 			<div class="rate-fields">
 				<label>普通输入<input id="rate-input" type="number" min="0" step="any" required></label>
 				<label>输出<input id="rate-output" type="number" min="0" step="any" required></label>
 				<label>缓存读取<input id="rate-cacheRead" type="number" min="0" step="any" required></label>
 				<label>缓存写入<input id="rate-cacheWrite" type="number" min="0" step="any" required></label>
 			</div>
+			<p id="rate-period" aria-live="polite"></p>
 			<p class="muted" id="rate-hint"></p>
 			<p id="rate-error" role="alert" class="warning"></p>
 			<div class="line"><button type="button" id="remove-rate">删除单价</button><button class="primary" id="save-rate">保存并重新估算</button></div>
