@@ -459,8 +459,8 @@ function antigravity(db: Database, file: string) {
 		const output = count(usage.get(3)) ?? (count(usage.get(9)) ?? 0) + (count(usage.get(10)) ?? 0);
 		const total = count(input + output + cacheRead + cacheWrite);
 		const id = text(usage.get(11)) ?? fallback;
-		if (!total || seen.has(id)) return;
-		if (!time) fail("unsupported");
+		// A later copy of this response may have a timestamp. Only reserve IDs we can date.
+		if (!time || !total || seen.has(id)) return;
 		seen.add(id);
 		events.push({ ...context, id, kind: "usage", request: id, time, model, input, output, cacheRead, cacheWrite, total,
 			metering: "输入不含缓存，输出含推理，缓存读写另计" });

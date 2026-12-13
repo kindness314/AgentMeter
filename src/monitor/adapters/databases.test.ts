@@ -225,6 +225,34 @@ test("Antigravity step usage accepts completed model steps only, with native tim
 	expect(JSON.stringify(events)).not.toContain("PRIVATE_SENTINEL");
 });
 
+test("Antigravity skips undated steps without reserving their response IDs or inventing dates", async () => {
+	const source = fixture("antigravity", conversation, agSchema);
+	const writer = new Database(source.file);
+	try {
+		writer.run("INSERT INTO steps VALUES (1,15,3,?,NULL)", [Buffer.from([74,counters.length,...counters])]);
+		expect((await source.collect()).events).toEqual([]);
+		writer.run("INSERT INTO steps VALUES (2,15,3,?,NULL)", [step]);
+		writer.run("INSERT INTO steps VALUES (3,23,3,?,NULL)", [Buffer.from([74,2,16,99])]);
+		const { events } = await source.collect();
+		expect(events.map(e => [e.id,e.time,e.total])).toEqual([["AB",time,25]]);
+	} finally { writer.close(); }
+});
+
+test("Antigravity retains dated generations on both sides of an undated call", async () => {
+	const source = fixture("antigravity", conversation, "CREATE TABLE gen_metadata(idx INTEGER, data BLOB);");
+	const writer = new Database(source.file);
+	try {
+		const timing = [74,stamp.length+2,34,stamp.length,...stamp];
+		for (const idx of [1,2,3]) {
+			const chat = [34,2,16,idx,...(idx === 2 ? [] : timing)];
+			writer.run("INSERT INTO gen_metadata VALUES (?,?)", [idx,Buffer.from([10,chat.length,...chat])]);
+		}
+	} finally { writer.close(); }
+	expect((await source.collect()).events.map(e => [e.id,e.time,e.total])).toEqual([
+		["generation:1",time,1], ["generation:3",time,3],
+	]);
+});
+
 test("Antigravity generation metadata joins step time by response ID without replaying steps, estimates or duplicated responses", async () => {
 	const source = fixture("antigravity", conversation, `${agSchema} CREATE TABLE gen_metadata(idx INTEGER, data BLOB);`);
 	const chat = [34,counters.length,...counters,154,1,3,97,98,99];
