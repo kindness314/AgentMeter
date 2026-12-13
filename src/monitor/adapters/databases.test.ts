@@ -177,6 +177,22 @@ test("OpenCode skips incomplete and duplicated tool states, reports settled tool
 	expect(JSON.stringify(events)).not.toContain("PRIVATE_SENTINEL");
 });
 
+test('omp indexed projections keep old backfill, late inserts and alias precedence', async () => {
+	const source = fixture('omp','stats.db',`
+		CREATE TABLE messages(session_file TEXT,entry_id TEXT,timestamp INTEGER,input_tokens INTEGER,output_tokens INTEGER,UNIQUE(session_file,entry_id));
+		CREATE TABLE tool_calls(session_file TEXT,tool_call_id TEXT,timestamp INTEGER,is_error INTEGER,UNIQUE(session_file,tool_call_id));
+		INSERT INTO messages VALUES ('current.jsonl','a',${time},1,2),('current.jsonl','b',${time-1},2,3),
+			('history.jsonl','x',${time},4,5),('a/copy.jsonl','c',${time},1,1),('b/copy.jsonl','c',${time-1},3,3);
+		INSERT INTO tool_calls VALUES ('current.jsonl','x',${time},0),('current.jsonl','y',${time-1},1);`);
+	const collect = () => read({tool:'omp',file:source.file,relative:'stats.db',offset:0,modified:time,size:statSync(source.file).size,
+		ompCutoff: session => session === 'history' ? Infinity : time});
+	expect((await collect()).events.map(e=>[e.id,e.time])).toEqual([['b',time-1],['x',time],['c',time],['tool:y',time-1]]);
+	const writer = new Database(source.file);
+	try { writer.exec(`INSERT INTO messages VALUES ('current.jsonl','late',${time-2},6,7)`); }
+	finally { writer.close(); }
+	expect((await collect()).events.find(e=>e.id==='late')?.total).toBe(13);
+});
+
 test('omp rounds fractional durations but keeps token counts integral and WAL files unchanged', async () => {
 	const source = fixture('omp','stats.db');
 	const writer = new Database(source.file);

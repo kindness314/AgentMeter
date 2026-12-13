@@ -37,6 +37,7 @@ export function exclude(tool: string, dir: string): boolean {
 interface Input {
 	tool: string; file: string; relative: string; offset: number; modified: number; size: number;
 	ompSessions?: ReadonlyMap<string,string>;
+	ompCutoff?: (session: string) => number;
 }
 type Row = Record<string, unknown>;
 function fail(reason: "locked" | "malformed" | "unsupported"): never { throw new Error(reason); }
@@ -116,7 +117,7 @@ export async function read(input: Input): Promise<{ next: number; events: UsageE
 			// A private WAL image is immutable once copied. Later commits belong to the next scan.
 			if (before?.wal && before.stamp !== fingerprint(file).stamp) fail("locked");
 			db.exec("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; PRAGMA temp_store=MEMORY;");
-			const events = old ? oldMessage(db, old, file) : tool === "opencode" ? openCode(db) : tool === "omp" ? omp(db, input.ompSessions)
+			const events = old ? oldMessage(db, old, file) : tool === "opencode" ? openCode(db) : tool === "omp" ? omp(db, input.ompSessions, input.ompCutoff)
 				: tool === "dsh" ? dsh(db) : antigravity(db, file);
 			if (before && !before.wal && before.stamp !== fingerprint(file).stamp) fail("locked");
 			return { next: input.size || 1, events };
@@ -346,7 +347,7 @@ function dsh(db: Database) {
 }
 
 // can1357/oh-my-pi packages/stats/src/db.ts. Read only derived metrics, never user_messages or prose.
-function omp(db: Database, sessions?: ReadonlyMap<string,string>) {
+function omp(db: Database, sessions?: ReadonlyMap<string,string>, cutoff?: (session: string) => number) {
 	const events = new Map<string, UsageEvent>();
 	const resolved = new Map<string,string>();
 	function sessionId(file: string) {
@@ -358,6 +359,37 @@ function omp(db: Database, sessions?: ReadonlyMap<string,string>) {
 		resolved.set(file, session);
 		return session;
 	}
+	function rows(table: string, id: string, projection: string) {
+		const sql = `SELECT ${projection} FROM ${table}`;
+		// Filter before materializing metrics only when a file cannot repeat an ID. Path aliases
+		// must still be folded in source order before applying the session cutoff.
+		if (!cutoff || !db.query(`SELECT 1 FROM pragma_index_list(?) l JOIN pragma_index_info(l.name) i
+			WHERE l.[unique]=1 AND l.partial=0 GROUP BY l.name HAVING count(*)=2
+			AND max(i.seqno=0 AND i.name='session_file') AND max(i.seqno=1 AND i.name=?)`).get(table,id)) {
+			return db.query<Row, []>(sql).iterate();
+		}
+		const files = new Map<string,string|null>();
+		for (const {session_file} of db.query<Row, []>(`SELECT DISTINCT session_file FROM ${table}`).iterate()) {
+			if (typeof session_file !== 'string') continue;
+			const session = sessionId(session_file);
+			files.set(session, files.has(session) ? null : session_file);
+		}
+		const limits: Record<string,number> = Object.create(null);
+		let bounded = false;
+		for (const [session,file] of files) {
+			if (!file) continue;
+			const end = cutoff(session);
+			if (Number.isFinite(end)) {
+				limits[file] = end;
+				bounded = true;
+			}
+		}
+		if (!bounded) return db.query<Row, []>(sql).iterate();
+		// Recompute the prefix on every changed snapshot so out-of-order inserts remain visible.
+		return db.query<Row,[string]>(`WITH bounds AS MATERIALIZED (SELECT key AS path,value AS stop FROM json_each(?))
+			${sql} LEFT JOIN bounds ON session_file=bounds.path COLLATE BINARY
+			WHERE bounds.stop IS NULL OR timestamp<bounds.stop`).iterate(JSON.stringify(limits));
+	}
 	for (const table of ["messages", "tool_calls"]) {
 		const cols = columns(db, table);
 		const tool = table === "tool_calls";
@@ -367,7 +399,8 @@ function omp(db: Database, sessions?: ReadonlyMap<string,string>) {
 		const projected = fields.map(f => optional(cols, f));
 		if (!tool && cols.has("error_message")) projected.push("length(error_message)>0 AS failed");
 		const detail = tool ? "tool_call_id AS id, is_error" : "entry_id AS id, input_tokens, output_tokens";
-		for (const row of db.query<Row, []>(`SELECT session_file, timestamp, ${detail}, ${projected.join(",")} FROM ${table}`).iterate()) {
+		const projection = `session_file, timestamp, ${detail}, ${projected.join(",")}`;
+		for (const row of rows(table, tool ? 'tool_call_id' : 'entry_id', projection)) {
 			if (!row.timestamp || !row.id) continue;
 			const session = sessionId(key(row.session_file));
 			const id = tool ? `tool:${key(row.id)}` : key(row.id);

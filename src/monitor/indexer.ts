@@ -3,6 +3,7 @@ import { open, readdir, realpath, stat } from "node:fs/promises";
 import { basename, isAbsolute, join, relative, sep } from "node:path";
 import type { Catalog, Reader } from "./discovery";
 import type { History, Registration } from "./history";
+import type { StreamKey } from "./events";
 
 type Candidate = { reader: Reader; file: string; relative: string };
 export interface Report extends Registration {
@@ -60,6 +61,18 @@ async function anchor(file: string, end: number) {
 	} finally { await handle.close(); }
 }
 
+function sessionCutoffs(history: History, key: StreamKey) {
+	const cutoffs = new Map<string,number>();
+	return (session: string) => {
+		let cutoff = cutoffs.get(session);
+		if (cutoff === undefined) {
+			cutoff = history.event(key,session,'session') ? history.firstUsage(key,session) ?? Infinity : Infinity;
+			cutoffs.set(session,cutoff);
+		}
+		return cutoff;
+	};
+}
+
 async function ingest(history: History, source: Report, item: Candidate, force: boolean) {
 	const { reader, file, relative } = item;
 	const { tool, instance } = source;
@@ -93,23 +106,19 @@ async function ingest(history: History, source: Report, item: Candidate, force: 
 		}
 	}
 	const ompIndex = tool === 'omp' && /stats\.db$/i.test(file);
+	const ompCutoff = ompIndex ? sessionCutoffs(history,key) : undefined;
 	const batch = await reader.read({ tool, file, relative, offset, size: info.size, modified: info.mtimeMs,
-		ompSessions: ompIndex ? history.ompSessions(instance) : undefined });
+		ompSessions: ompIndex ? history.ompSessions(instance) : undefined, ompCutoff });
 	const next = batch.next;
 	let events = batch.events;
 	// A remaining live transcript does not imply the index contains no older sessions.
-	if (ompIndex || (tool === "antigravity" && file.endsWith(".json"))) {
-		// Index IDs can differ from transcript IDs. Only backfill the missing prefix of a live session.
-		const cutoffs = new Map<string, number>();
+	if (ompCutoff) {
 		events = events.filter(event => {
-			let cutoff = cutoffs.get(event.session);
-			if (cutoff === undefined) {
-				const header = history.event(key, event.session, "session");
-				cutoff = !header ? Infinity : tool === "omp" ? history.firstUsage(key, event.session) ?? Infinity : -Infinity;
-				cutoffs.set(event.session, cutoff);
-			}
+			const cutoff = ompCutoff(event.session);
 			return event.time < cutoff && (cutoff === Infinity || !history.event(key, event.session, event.id));
 		});
+	} else if (tool === 'antigravity' && file.endsWith('.json')) {
+		events = events.filter(event => !history.event(key,event.session,'session'));
 	}
 	if (next === offset && events.length === 0) return false;
 	const mark = incremental ? await anchor(file, next) : "";

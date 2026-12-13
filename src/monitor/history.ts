@@ -109,6 +109,8 @@ export function openHistory(path: string) {
 				PRIMARY KEY(tool,instance,session,id)) STRICT, WITHOUT ROWID;
 			PRAGMA user_version=4;
 		`))();
+		// Thousands of independently committed transcripts share the journal. Keep each commit durable.
+		db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;");
 		db.exec("CREATE INDEX IF NOT EXISTS events_by_time ON events(time)");
 		// Rebuildable path index for omp transcripts whose filenames are unrelated to the session UUID.
 		db.exec(`CREATE TABLE IF NOT EXISTS omp_log_sessions (instance TEXT, stream TEXT, session TEXT NOT NULL,

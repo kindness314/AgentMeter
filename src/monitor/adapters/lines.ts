@@ -231,7 +231,7 @@ export async function read(input: { tool: string; file: string; relative: string
 		}
 	}
 	async function scan(chunks: AsyncIterable<Buffer>) {
-		let parts: Buffer[] = [];
+		const parts: Buffer[] = [];
 		let pending = 0;
 		for await (const chunk of chunks) {
 			let start = 0;
@@ -241,15 +241,19 @@ export async function read(input: { tool: string; file: string; relative: string
 				pending += piece.length;
 				if (pending > 64 * 1024 * 1024) throw Error('malformed');
 				if (end < 0) { parts.push(piece); break; }
-				consume(parts.length ? Buffer.concat([...parts, piece], pending) : piece, pending + 1);
-				parts = [];
+				if (parts.length) {
+					parts.push(piece);
+					consume(Buffer.concat(parts, pending), pending + 1);
+					parts.length = 0;
+				} else consume(piece, pending + 1);
 				pending = 0;
 				start = end + 1;
 			}
 		}
 		if (pending) consume(parts.length === 1 ? parts[0] : Buffer.concat(parts, pending), pending, !compressed);
 	}
-	const stream = createReadStream(file, { start: state.next, end: size - 1 });
+	const stream = createReadStream(file, { start: state.next, end: size - 1,
+		highWaterMark: Math.min(512 * 1024, size - state.next) });
 	try {
 		if (compressed) await pipeline(stream, createGunzip(), scan);
 		else await pipeline(stream, scan);
