@@ -14,7 +14,18 @@ export type UsageEvent = {
 	id: string;
 	time: number;
 	kind: string;
+	// Reconciliation metadata stays out of the events table and renderer payloads.
+	replaces?: string[];
+	revision?: number;
 } & Partial<Record<typeof dimensions[number], string | null> & Record<typeof measures[number], number | null>>;
+
+export function revisedUsage(event: UsageEvent, previous?: UsageEvent) {
+	if (previous && previous.id !== event.id) {
+		event.replaces = previous.replaces ?? [];
+		event.replaces.push(previous.id);
+	}
+	return event;
+}
 
 export interface Batch {
 	from: number;

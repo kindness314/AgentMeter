@@ -42,7 +42,7 @@ async function inspect(win) {
 	for (let i = 0; i < 80 && !/14 \/ 14/.test(await read()); i++) await delay(100);
 	assert.match(await read(), /14 \/ 14/);
 	assert.equal(await evaluate('document.querySelector("#total").textContent'), '9,450');
-	assert.equal(await evaluate('window.monitor.events().then(result=>JSON.stringify(result.rows).includes("DO_NOT_FORWARD"))'), false);
+	assert.equal(await evaluate('window.monitor.events().then(result=>result.pages.some(page=>page.includes("DO_NOT_FORWARD")))'), false);
 	fs.writeFileSync(path.resolve(__dirname, "../.tmp/monitor-overview.png"), (await win.webContents.capturePage()).toPNG());
 	await click('[data-group="omp"]');
 	await click('[data-session]');
@@ -66,6 +66,18 @@ async function inspect(win) {
 	append('added-after-cursor-loss');
 	await total('9,460');
 	append('added-incrementally');
+	await total('9,470');
+	async function search(text, expected) {
+		await evaluate(`(() => { const input = document.querySelector('#search'); input.value = ${JSON.stringify(text)};
+			input.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter'})); })()`);
+		await total(expected);
+	}
+	await search('ADDED-INCREMENTALLY','10');
+	await search('session-6','2,270');
+	await search('','9,470');
+	const loaded = once(win.webContents,'did-finish-load');
+	win.reload();
+	await loaded;
 	await total('9,470');
 	console.log('Cursor recovery and live incremental totals verified');
 	app.quit();

@@ -33,8 +33,15 @@ test('negative coordinates and resized modes stay visible', () => {
 	expect(drop(left, size, {x: -1300, y: 40}).side).toBe('left');
 });
 
+test('historical usage cannot make a missing or empty source appear active', () => {
+	const result = {groups:[{key:'pi',total:7},{key:'omp',total:2}]};
+	const sources = [{tool:'pi',status:'missing'},{tool:'omp',status:'empty'},{tool:'omp',status:'missing'}];
+	expect(summarize({status:'empty',sources},result).tools.map((row:any)=>row.status)).toEqual(['missing','empty']);
+	expect(summarize({status:'active',sources:[...sources,{tool:'pi',status:'active'}]},result).tools[0].status).toBe('active');
+});
+
 test('separates zero, missing, and failed tools without forwarding source paths', () => {
 	const data = summarize({status: 'active', sources: [{tool:'pi',status:'failed',root:'private'}, {tool:'omp',status:'empty'}]}, {totals:{total:0},groups:[{key:'codex',total:0}]});
-	expect(data.tools.map((row:any) => [row.tool,row.total,row.status])).toEqual([['codex',0,'active'],['pi',null,'failed'],['omp',null,'empty']]);
+	expect(data.tools.map((row:any) => [row.tool,row.total,row.status])).toEqual([['codex',0,'missing'],['pi',null,'failed'],['omp',null,'empty']]);
 	expect(JSON.stringify(data)).not.toContain('private');
 });

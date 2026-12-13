@@ -1,4 +1,4 @@
-import { Database } from "bun:sqlite";
+import { Database, type SQLQueryBindings, type Statement } from "bun:sqlite";
 import { dimensions, measures, type Batch, type StreamKey, type UsageEvent } from "./events";
 
 const fields = ["time", "kind", ...dimensions, ...measures] as const;
@@ -17,12 +17,11 @@ export interface History {
 }
 
 // The HUD needs per-tool totals and prior state for today's sessions, never the full event stream.
-function prepareOverview(db: Database) {
-	db.exec("CREATE INDEX IF NOT EXISTS events_by_time ON events(time)");
+function prepareOverview(prepare: <T, P extends SQLQueryBindings[]>(sql: string) => Statement<T, P>) {
 	const counts = ['count','known','errorCount','sessions','children','unknownSessions','active','failed'] as const;
 	const usage = ['total','input','output'] as const;
 	type Metrics = Record<typeof counts[number], number> & Record<typeof usage[number], number | null>;
-	const groupsInRange = db.query<Metrics & {key:string}, [number,number]>(`
+	const groupsInRange = prepare<Metrics & {key:string}, [number,number]>(`
 		WITH daily AS (
 			SELECT tool, instance, session, min(time) AS first,
 				count(*) FILTER (WHERE kind='usage') AS n,
@@ -61,9 +60,20 @@ function prepareOverview(db: Database) {
 
 export function openHistory(path: string) {
 	const db = new Database(path);
+	// Bun's query cache is bounded. Uncached statements retain the Windows file handle until finalized.
+	const statements: { finalize(): void }[] = [];
+	function prepare<T = unknown, P extends SQLQueryBindings[] = SQLQueryBindings[]>(sql: string) {
+		const statement = db.prepare<T, P>(sql);
+		statements.push(statement);
+		return statement;
+	}
+	function close() {
+		for (const statement of statements) statement.finalize();
+		db.close(true);
+	}
 	try {
-		const version = db.query<{ user_version: number }, []>("PRAGMA user_version").get()!.user_version;
-		if (version > 3) throw new Error("Unsupported history version");
+		const version = prepare<{ user_version: number }, []>("PRAGMA user_version").get()!.user_version;
+		if (version > 4) throw new Error("Unsupported history version");
 		if (version === 0) db.transaction(() => db.exec(`
 			CREATE TABLE events (
 				tool TEXT NOT NULL, instance TEXT NOT NULL, session TEXT NOT NULL, id TEXT NOT NULL,
@@ -92,34 +102,54 @@ export function openHistory(path: string) {
 				PRIMARY KEY(instance,session,time,id)) STRICT, WITHOUT ROWID;
 			PRAGMA user_version=3;
 		`))();
-		const remember = db.query("INSERT INTO omp_fallback VALUES (?,?,?,?)");
-		const forget = db.query("DELETE FROM omp_fallback WHERE instance=? AND session=? AND time=? AND id=?");
-		const provisional = db.query<{id:string}, [string,string,number,string,string|null,number|null,number|null,number|null]>(`
+		if (version < 4) db.transaction(() => db.exec(`
+			CREATE TABLE superseded_usage (tool TEXT, instance TEXT, session TEXT, id TEXT, revision INTEGER NOT NULL,
+				PRIMARY KEY(tool,instance,session,id)) STRICT, WITHOUT ROWID;
+			PRAGMA user_version=4;
+		`))();
+		db.exec("CREATE INDEX IF NOT EXISTS events_by_time ON events(time)");
+		// Only explicitly superseded usage has a marker. Older copies can reappear after restart.
+		const superseded = prepare<{revision:number}, [string,string,string,string]>(
+			"SELECT revision FROM superseded_usage WHERE tool=? AND instance=? AND session=? AND id=?");
+		const retire = prepare(`INSERT INTO superseded_usage VALUES (?,?,?,?,?) ON CONFLICT DO UPDATE
+			SET revision=excluded.revision WHERE excluded.revision > superseded_usage.revision`);
+		const remember = prepare("INSERT INTO omp_fallback VALUES (?,?,?,?)");
+		const forget = prepare("DELETE FROM omp_fallback WHERE instance=? AND session=? AND time=? AND id=?");
+		const provisional = prepare<{id:string}, [string,string,number,string,string|null,number|null,number|null,number|null]>(`
 			SELECT f.id FROM omp_fallback f JOIN events e USING(instance,session,time,id)
 			WHERE e.tool='omp' AND f.instance=? AND f.session=? AND f.time=? AND e.kind='usage'
 			AND (e.id=? OR (e.model IS NULL OR e.model=?) AND e.total=? AND e.input=? AND e.output=?)
 			ORDER BY e.id=?4 DESC, e.id LIMIT 1`);
-		const restore = db.query(`UPDATE events SET id=?, ${fields.map(k => `${k}=coalesce(?,${k})`).join(",")}
+		const restore = prepare(`UPDATE events SET id=?, ${fields.map(k => `${k}=coalesce(?,${k})`).join(",")}
 			WHERE tool='omp' AND instance=? AND session=? AND id=?`);
-		const cursor = db.query<{ offset: number }, [string, string, string, number]>(
+		const cursor = prepare<{ offset: number }, [string, string, string, number]>(
 			"SELECT offset FROM positions WHERE tool=? AND instance=? AND stream=? AND generation=?");
 		const position = (s: StreamKey) => cursor.get(...streamArgs(s))?.offset ?? 0;
-		const advance = db.query("INSERT OR REPLACE INTO positions VALUES (?,?,?,?,?)");
+		const advance = prepare("INSERT OR REPLACE INTO positions VALUES (?,?,?,?,?)");
 		type EventKey = [string, string, string, string];
-		const lookup = db.query<HistoryRow, EventKey>(
+		const lookup = prepare<HistoryRow, EventKey>(
 			"SELECT * FROM events WHERE tool=? AND instance=? AND session=? AND id=?");
 		const event = (s: StreamKey, session: string, id: string) => lookup.get(s.tool, s.instance, session, id);
-		const insert = db.query(`INSERT INTO events VALUES (?,?,?,?,${fields.map(() => "?").join(",")}) ON CONFLICT DO NOTHING`);
-		const totals = db.query<{ count: number; known: number; total: number | null }, []>(
-			"SELECT count(*) AS count, count(total) AS known, sum(total) AS total FROM events");
-		const enrich = db.query(`UPDATE events SET ${fields.map(k => `${k}=coalesce(${k},?)`).join(",")}
+		const insert = prepare(`INSERT INTO events VALUES (?,?,?,?,${fields.map(() => "?").join(",")}) ON CONFLICT DO NOTHING`);
+		type Summary = { count: number; known: number; total: number | null };
+		const totals = prepare<Summary, []>(`SELECT count(*) AS count,
+			count(total) FILTER (WHERE kind='usage') AS known, sum(total) FILTER (WHERE kind='usage') AS total FROM events`);
+		let summary: Summary | undefined;
+		const enrich = prepare(`UPDATE events SET ${fields.map(k => `${k}=coalesce(${k},?)`).join(",")}
 			WHERE tool=? AND instance=? AND session=? AND id=?`);
-		const settle = db.query(`UPDATE events SET ${fields.map(k => `${k}=coalesce(?,${k})`).join(",")}
+		const discardProvisional = prepare(`DELETE FROM events WHERE tool='dsh' AND instance=? AND session=? AND id=?
+			AND kind='usage' AND request=? AND attempt=?`);
+		const settle = prepare(`UPDATE events SET ${fields.map(k => `${k}=coalesce(?,${k})`).join(",")}
 			WHERE tool=? AND instance=? AND session=? AND id=?`);
 		// Single renderer. Keep only newly inserted keys between reads. Updates, long absences
 		// and lost replies require a complete snapshot rather than an ambiguous merge.
 		let additions: EventKey[] | undefined;
 		let sequence = 0;
+		// Both caches reflect this connection's writes. A correction or rollback invalidates them together.
+		function invalidate() {
+			additions = undefined;
+			summary = undefined;
+		}
 		const appendBatch = db.transaction((s: StreamKey, batch: Batch, allowEnrichment = false) => {
 			const current = position(s);
 			let changed = false;
@@ -127,13 +157,33 @@ export function openHistory(path: string) {
 			if (batch.from !== current && batch.to > current) throw new Error("Stale cursor");
 			const index = s.tool === "omp" && /stats\.db$/i.test(s.stream);
 			for (const row of batch.events) {
+				let revised = false;
+				if (allowEnrichment && row.kind === 'usage' && (s.tool === 'gemini' || s.tool === 'dsh')) {
+					const prior = superseded.get(s.tool,s.instance,row.session,row.id);
+					if (prior && (row.revision ?? 0) <= prior.revision) continue;
+					if (s.tool === 'gemini' && row.revision) {
+						revised = !!retire.run(s.tool,s.instance,row.session,row.id,row.revision-1).changes;
+					}
+				}
 				const values = fields.map(k => row[k] ?? null);
+				// A final dsh message may follow a provisional attempt in a later scan. Only retire
+				// IDs the same source explicitly folded into this request and attempt, in this transaction.
+				if (allowEnrichment && s.tool === 'dsh' && row.replaces && row.request && row.attempt != null) {
+					for (const id of row.replaces) {
+						if (id === row.id) continue;
+						retire.run(s.tool,s.instance,row.session,id,0);
+						if (discardProvisional.run(s.instance,row.session,id,row.request,row.attempt).changes) {
+							invalidate();
+							changed = true;
+						}
+					}
+				}
 				if (allowEnrichment && s.tool === "omp" && !index && row.kind === "usage") {
 					const match = provisional.get(s.instance, row.session, row.time, row.id, row.model ?? null,
 						row.total ?? null, row.input ?? null, row.output ?? null);
 					if (match && (match.id === row.id || !event(s,row.session,row.id))) {
 						restore.run(row.id,...values,s.instance,row.session,match.id);
-						additions = undefined;
+						invalidate();
 						forget.run(s.instance,row.session,row.time,match.id);
 						changed = true;
 						continue;
@@ -143,16 +193,33 @@ export function openHistory(path: string) {
 					if (index && row.kind === "usage") remember.run(s.instance,row.session,row.time,row.id);
 					if (additions && additions.length >= 4096) additions = undefined;
 					additions?.push([s.tool,s.instance,row.session,row.id]);
+					if (summary) {
+						summary.count++;
+						if (row.kind === 'usage' && row.total != null) {
+							summary.known++;
+							summary.total = (summary.total ?? 0) + row.total;
+						}
+					}
 					changed = true;
 					continue;
 				}
 				const old = event(s, row.session, row.id);
+				if (revised && old?.kind === 'usage' && old.request === row.request) {
+					if (fields.some((k,i) => values[i] != null && old[k] !== values[i])) {
+						settle.run(...values,s.tool,s.instance,row.session,row.id);
+						invalidate();
+						changed = true;
+					}
+					continue;
+				}
 				// Claude can repeat an assistant ID across files and beyond the reader's recent window.
+				if (allowEnrichment && s.tool === 'claude' && old?.kind === 'completed' && row.kind === 'completed'
+					&& row.id.endsWith(':end')) continue;
 				if (allowEnrichment && s.tool === 'claude' && old && (old.kind === 'unknown' || old.kind === 'usage') &&
 					(row.kind === 'unknown' || row.kind === 'usage') && (!old.request || !row.request || old.request === row.request)) {
 					if (row.kind === 'usage' && (old.kind === 'unknown' || (old.total == null && row.total != null))) {
 						settle.run(...values, s.tool, s.instance, row.session, row.id);
-						additions = undefined;
+						invalidate();
 						changed = true;
 					}
 					continue;
@@ -162,46 +229,50 @@ export function openHistory(path: string) {
 				}
 				if (allowEnrichment && fields.some((k, i) => old[k] == null && values[i] != null)) {
 					enrich.run(...values, s.tool, s.instance, row.session, row.id);
-					additions = undefined;
+					invalidate();
 					changed = true;
 				}
 			}
 			if (batch.to > current) advance.run(...streamArgs(s), batch.to);
 			return changed;
 		});
-		const checkpoint = db.query<Checkpoint, [string, string, string]>(`SELECT generation, stamp, anchor, offset
+		const checkpoint = prepare<Checkpoint, [string, string, string]>(`SELECT generation, stamp, anchor, offset
 			FROM checkpoints JOIN positions USING(tool,instance,stream,generation) WHERE tool=? AND instance=? AND stream=?`);
-		const save = db.query("INSERT OR REPLACE INTO checkpoints VALUES (?,?,?,?,?,?)");
+		const save = prepare("INSERT OR REPLACE INTO checkpoints VALUES (?,?,?,?,?,?)");
 		const saveBatch = db.transaction((s: StreamKey, batch: Batch, stamp: string, anchor: string) => {
 			const changed = appendBatch(s, batch, true);
 			save.run(...streamArgs(s), stamp, anchor);
 			db.run("DELETE FROM positions WHERE tool=? AND instance=? AND stream=? AND generation<>?", streamArgs(s));
 			return changed;
 		});
-		const earliest = db.query<{ time: number | null }, [string, string, string]>(
+		const earliest = prepare<{ time: number | null }, [string, string, string]>(
 			"SELECT min(time) AS time FROM events WHERE tool=? AND instance=? AND session=? AND kind IN ('usage','error')");
-		const rows = db.query<HistoryRow, []>("SELECT * FROM events ORDER BY tool,instance,session,id");
+		const rows = prepare<HistoryRow, []>("SELECT * FROM events ORDER BY tool,instance,session,id");
 		function* inserted(keys: EventKey[]) {
 			for (const key of keys) yield lookup.get(...key)!;
 		}
-		const roots = db.query<Registration, []>("SELECT * FROM roots");
-		const success = db.query<{ time: number }, [string, string]>("SELECT time FROM successes WHERE tool=? AND instance=?");
+		const roots = prepare<Registration, []>("SELECT * FROM roots");
+		const success = prepare<{ time: number }, [string, string]>("SELECT time FROM successes WHERE tool=? AND instance=?");
 		return {
 			appendBatch(s: StreamKey, batch: Batch) {
 				try { return appendBatch(s,batch); }
-				catch (error) { additions = undefined; throw error; }
+				catch (error) { invalidate(); throw error; }
 			},
-			event, position, summary: () => totals.get()!, events: () => rows.all(),
+			event, position, events: () => rows.all(),
+			summary() {
+				summary ??= totals.get()!;
+				return { ...summary };
+			},
 			record(s: StreamKey, batch: Batch, stamp: string, anchor: string) {
 				try { return saveBatch(s, batch, stamp, anchor); }
-				catch (error) { additions = undefined; throw error; }
+				catch (error) { invalidate(); throw error; }
 			},
 			sync(previous?: number) {
 				const delta = previous === sequence ? additions : undefined;
 				additions = [];
 				return {cursor:++sequence, append:!!delta, rows:delta ? inserted(delta) : rows.iterate()};
 			},
-			overview: prepareOverview(db),
+			overview: prepareOverview(prepare),
 			firstUsage: (s: StreamKey, session: string) => earliest.get(s.tool, s.instance, session)!.time,
 			checkpoint: (s: StreamKey) => checkpoint.get(s.tool, s.instance, s.stream),
 			registrations: () => roots.all(),
@@ -209,10 +280,10 @@ export function openHistory(path: string) {
 			unregister: (s: Registration) => db.run("DELETE FROM roots WHERE tool=? AND instance=?", [s.tool, s.instance]),
 			lastSuccess: (s: Registration) => success.get(s.tool, s.instance)?.time ?? null,
 			markSuccess: (s: Registration, time: number) => db.run("INSERT OR REPLACE INTO successes VALUES (?,?,?)", [s.tool, s.instance, time]),
-			close: () => db.close(),
+			close,
 		};
 	} catch (error) {
-		db.close();
+		close();
 		throw error;
 	}
 }

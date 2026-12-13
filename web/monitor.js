@@ -1,4 +1,4 @@
-import { analyze, range, report } from './analytics.js';
+import { analyze, prepareHistory, range, report } from './analytics.js';
 import * as panel from './monitor-panel.js';
 
 const { monitor } = window;
@@ -19,6 +19,7 @@ const defaults = () => ({ filters: {}, search: '', groupBy: 'tool', bucket: 'day
 let query = defaults();
 let page = 'overview';
 let rows = [];
+let history = prepareHistory(rows);
 let snapshot;
 let revision;
 let cursor;
@@ -28,6 +29,27 @@ function eventOrder(a, b) {
 		if (a[key] !== b[key]) return a[key] < b[key] ? -1 : 1;
 	}
 	return 0;
+}
+function applyEvents(events) {
+	if (events.append && !events.pages.length) return;
+	if (!events.append) rows = [];
+	const start = rows.length;
+	for (const page of events.pages) rows.push(...JSON.parse(page));
+	if (events.append && rows.length === start + 1) {
+		// A single live insert needs only a binary search, even for an older session.
+		const row = rows.pop();
+		let low = 0, high = rows.length;
+		while (low < high) {
+			const mid = Math.floor((low + high) / 2);
+			if (eventOrder(rows[mid], row) < 0) low = mid + 1;
+			else high = mid;
+		}
+		rows.splice(low, 0, row);
+	} else if (events.append) {
+		// Preserve the database tie-breaker for same-time state evidence.
+		rows.sort(eventOrder);
+	}
+	history = prepareHistory(rows);
 }
 let result;
 let lastScope;
@@ -217,7 +239,7 @@ function render() {
 	}
 	const scope = JSON.stringify([revision, span, query]);
 	if (!result || scope !== lastScope) {
-		result = analyze(rows, { ...span, ...query });
+		result = analyze(history, { ...span, ...query });
 		lastScope = scope;
 	}
 	const parts = [];
@@ -305,14 +327,7 @@ async function refresh() {
 		for (const name of ['hud', 'quick']) byId(`toggle-${name}`).setAttribute('aria-checked', String(next[name]));
 		snapshot = next;
 		if (events) {
-			if (!events.append) rows = events.rows;
-			else if (events.rows.length) {
-				// contextBridge freezes the original snapshot. Copy its references only on the first append.
-				if (Object.isFrozen(rows)) rows = rows.concat(events.rows);
-				else rows.push(...events.rows);
-				// Keep same-timestamp state evidence in the same order as a fresh database read.
-				rows.sort(eventOrder);
-			}
+			applyEvents(events);
 			cursor = events.cursor;
 			revision = next.revision;
 			filterValues = null;

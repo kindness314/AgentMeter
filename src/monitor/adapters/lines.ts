@@ -100,7 +100,12 @@ function decode(tool: string, relative: string, state: State, row: Row, position
 		const parent = text(spawn.parent_thread_id ?? h.parentSessionId ?? h.parentSession ?? h.forked_from_id ?? h.branchOf);
 		state.parent = parent?.split(/[\\/]/).pop()?.replace(/^\d{4}-\d\d-\d\dT[^_]+_/, '').replace(/\.jsonl(?:\.gz)?$/, '');
 		state.origin = source.subagent || h.forkTrigger === 'task' || (parent && !h.forkTrigger && !h.forked_from_id) ? 'child' : 'main';
-		state.session = text(h.id);
+		const session = text(h.id);
+		if (session !== state.session) {
+			state.previous = undefined;
+			state.model = undefined;
+		}
+		state.session = session;
 		state.project = text(h.cwd);
 		state.provider = text(h.model_provider);
 		state.entry = text(h.source);
@@ -110,7 +115,12 @@ function decode(tool: string, relative: string, state: State, row: Row, position
 	} else if (claude && text(row.sessionId)) {
 		const agent = text(row.agentId) ?? relative.match(/(?:^|\/)agent-([^/]+)\.jsonl(?:\.gz)?$/)?.[1];
 		const base = text(row.sessionId)!;
-		state.session = agent ? `${base}:${agent}` : base;
+		const session = agent ? `${base}:${agent}` : base;
+		if (session !== state.session) {
+			state.project = undefined;
+			state.entry = undefined;
+		}
+		state.session = session;
 		state.parent = agent ? base : text(row.parentSessionId);
 		state.origin = agent || row.isSidechain || state.parent ? 'child' : 'main';
 		state.project = text(row.cwd) ?? state.project;

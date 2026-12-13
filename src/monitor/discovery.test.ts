@@ -100,6 +100,93 @@ test("complete JSON without newline counts once, delayed duplicate cannot block 
 	} finally { await service.stop(); }
 });
 
+test("a replayed Claude completion cannot mask a new request in a second log", async () => {
+	const {home,path,source,file} = setup();
+	const done = JSON.parse(entry(1));
+	done.message.stop_reason = 'end_turn';
+	writeFileSync(file,JSON.stringify(done)+'\n');
+	const service = startMonitor(path,discover(home));
+	try {
+		await service.refresh();
+		done.timestamp = new Date(1700000020000).toISOString();
+		writeFileSync(join(source,'duplicate.jsonl'),JSON.stringify(done)+'\n'+entry(2)+'\n');
+		await service.refresh();
+		expect(service.snapshot()).toMatchObject({status:'active',known:2,total:9});
+		expect(service.events().filter(row=>row.kind==='completed').map(row=>row.time)).toEqual([1700000000001]);
+	} finally { await service.stop(); }
+});
+
+test("dsh final usage replaces only the provisional measurement of the same attempt across restarts", async () => {
+	const {home,path} = setup();
+	const dir = join(home,'.dsh','sessions','demo');
+	mkdirSync(dir,{recursive:true});
+	const file = join(dir,'session.v4.jsonl');
+	const time = 1700000000000;
+	const line = (seq:number,type:string,outputTokens?:number) => JSON.stringify({seq,type,time:time+seq,
+		data:{turn:1,step:2,usage:outputTokens == null ? undefined : {inputTokens:2,outputTokens}}})+'\n';
+	writeFileSync(file,JSON.stringify({id:'s',type:'session',createdAt:time,version:4})+'\n'+
+		line(1,'assistant/attempt',1)+line(2,'llm/retry-started')+line(3,'assistant/attempt',2));
+	let service = startMonitor(path,discover(home));
+	try {
+		await service.refresh();
+		expect(service.snapshot()).toMatchObject({known:2,total:7});
+		await service.stop();
+		service = startMonitor(path,discover(home));
+		await service.refresh();
+		const before = service.sync();
+		expect([...before.rows]).toHaveLength(3);
+		appendFileSync(file,line(4,'assistant/message',5));
+		await service.refresh();
+		const after = service.sync(before.cursor);
+		expect(after.append).toBe(false);
+		expect([...after.rows].filter(e=>e.kind==='usage').map(e=>[e.id,e.attempt,e.total])).toEqual([['usage:1',1,3],['usage:4',2,7]]);
+		const revision = service.snapshot().revision;
+		expect(await service.rebuild()).toBe(true);
+		expect(service.snapshot()).toMatchObject({known:2,total:10,revision});
+		await service.stop();
+		const alias = join(dir,'archive');
+		mkdirSync(alias);
+		writeFileSync(join(alias,'session.v4.jsonl'),readFileSync(file,'utf8').split('\n').slice(0,4).join('\n')+'\n');
+		service = startMonitor(path,discover(home));
+		await service.refresh();
+		expect(service.snapshot()).toMatchObject({status:'active',known:2,total:10});
+		expect(await service.rebuild()).toBe(true);
+		expect(service.snapshot()).toMatchObject({known:2,total:10});
+	} finally { await service.stop(); }
+});
+
+test("Gemini updates the same message in its append log without blocking subsequent messages", async () => {
+	const {home,path} = setup();
+	const dir = join(home,'.gemini','tmp','project','chats');
+	mkdirSync(dir,{recursive:true});
+	const file = join(dir,'session-demo.jsonl');
+	const timestamp = 1700000000000;
+	const line = (id:string,total:number) => JSON.stringify({id,type:'gemini',timestamp,tokens:{total}})+'\n';
+	const original = JSON.stringify({sessionId:'s',startTime:timestamp})+'\n'+line('a',2);
+	writeFileSync(file,original);
+	let service = startMonitor(path,discover(home));
+	try {
+		await service.refresh();
+		expect(service.snapshot().total).toBe(2);
+		appendFileSync(file,line('a',5)+line('b',4));
+		await service.refresh();
+		expect(service.snapshot()).toMatchObject({status:'active',known:2,total:9});
+		const revision = service.snapshot().revision;
+		expect(await service.rebuild()).toBe(true);
+		expect(service.snapshot()).toMatchObject({revision,known:2,total:9});
+		await service.stop();
+		writeFileSync(join(dir,'session-old.jsonl'),original+line('c',1));
+		service = startMonitor(path,discover(home));
+		await service.refresh();
+		expect(service.snapshot()).toMatchObject({status:'active',known:3,total:10});
+		appendFileSync(file,line('a',3));
+		await service.refresh();
+		expect(service.snapshot()).toMatchObject({status:'active',known:3,total:8});
+		expect(await service.rebuild()).toBe(true);
+		expect(service.snapshot().total).toBe(8);
+	} finally { await service.stop(); }
+});
+
 test("omp keeps historical sessions that exist only in stats.db while preferring live logs", async () => {
 	const { home, path } = setup();
 	const dir = join(home, ".omp", "agent", "sessions");

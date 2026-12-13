@@ -29,12 +29,13 @@ function stats(group) {
 		input: group?.input ?? null, output: group?.output ?? null};
 }
 
+const priority = {missing:0, empty:1, scanning:2, active:3, failed:4};
 function summarize(snapshot, result) {
-	const rows = new Map(result.groups.map(group => [group.key, {tool:group.key, ...stats(group), status:'active'}]));
+	const rows = new Map(result.groups.map(group => [group.key, {tool:group.key, ...stats(group), status:'missing'}]));
 	for (const {tool,status,lastSuccess} of snapshot.sources) {
 		if (status === 'missing' && !rows.has(tool)) continue;
 		const row = rows.get(tool) ?? {tool,...stats(),status};
-		if (status === 'failed' || row.status !== 'failed' && status === 'active') row.status = status;
+		if (priority[status] > priority[row.status]) row.status = status;
 		if (lastSuccess) row.updated = Math.max(row.updated ?? 0, lastSuccess);
 		rows.set(tool,row);
 	}

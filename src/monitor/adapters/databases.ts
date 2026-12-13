@@ -3,7 +3,7 @@ import { closeSync, lstatSync, openSync, readFileSync, readSync } from "node:fs"
 import { basename, win32 } from "node:path";
 import { pathToFileURL } from "node:url";
 import { zstdDecompressSync } from "node:zlib";
-import type { UsageEvent } from "../events";
+import { revisedUsage, type UsageEvent } from "../events";
 
 export const roots: Record<string, string[]> = {
 	opencode: [".local/share/opencode"],
@@ -325,7 +325,7 @@ function dsh(db: Database) {
 		const event = { ...base, id: `usage:${seq}`, kind: "usage", ...usage, metering: "输入不含缓存，缓存读写另计" };
 		const slot = request && `${request}:${attempt}`;
 		const previousIndex = slot ? settlements.get(slot) : undefined;
-		if (previousIndex !== undefined) events[previousIndex] = event;
+		if (previousIndex !== undefined) events[previousIndex] = revisedUsage(event, events[previousIndex]);
 		else {
 			if (slot) settlements.set(slot, events.length);
 			events.push(event);

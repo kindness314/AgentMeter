@@ -158,6 +158,7 @@ test("dsh reconciles compressed attempts with settled calls, keeps errors and tu
 	const { events } = await source.collect();
 	expect(events.find(e => e.kind === "session")).toMatchObject({ parent: "a", origin: "main", project: "demo" });
 	expect(events.filter(e => e.kind === "usage").map(e => [e.id, e.attempt, e.total])).toEqual([["usage:1",1,5],["usage:4",2,26]]);
+	expect(events.find(e=>e.id==='usage:4')?.replaces).toEqual(['usage:3']);
 	expect(events.find(e => e.kind === "error")).toMatchObject({ id: "error:1", request: "1:1", attempt: 1, errorClass: "限流" });
 	expect(events.find(e => e.kind === "completed")?.time).toBe(time + 5);
 	expect(JSON.stringify(events)).not.toContain("PRIVATE_SENTINEL");

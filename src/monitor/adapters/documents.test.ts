@@ -51,6 +51,12 @@ test("Cursor nested JSONL and plain transcripts give session evidence only", asy
 	}
 });
 
+test("Cursor file times fit integer history timestamps even on high-resolution filesystems", async () => {
+	const relative = `project/agent-transcripts/${uuid}.txt`;
+	const {events} = await read({tool:'cursor',relative,file:relative,modified:modified+0.875,size:9,offset:0});
+	expect(events[0]).toMatchObject({id:`modified:${modified}`,time:modified});
+});
+
 test("Antigravity cache excludes internal conversations and private fields", async () => {
 	const entry = {last_modified_time: new Date(modified).toISOString(), title: "PRIVATE"};
 	const data = {conversations: {[uuid]: entry, [uuid.replace("a", "b")]: {...entry, is_internal: true}}};

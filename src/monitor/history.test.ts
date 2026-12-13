@@ -54,6 +54,21 @@ test("conflict rolls back the batch, aliases deduplicate and instances remain in
 	db.close();
 });
 
+test("snapshot totals exclude failed rows, survive a rollback and never mutate previously returned values", () => {
+	const db = openHistory(file());
+	try {
+		const before = db.summary();
+		db.appendBatch(stream,{...a,events:[{...first,kind:'error'},child]});
+		const failed = db.summary();
+		expect(() => db.appendBatch(stream,{from:2,to:4,events:[zero,first]})).toThrow('conflict');
+		expect(db.summary()).toEqual({count:2,known:0,total:null});
+		db.appendBatch(stream,{from:2,to:3,events:[zero]});
+		expect(before).toEqual({count:0,known:0,total:null});
+		expect(failed).toEqual({count:2,known:0,total:null});
+		expect(db.summary()).toEqual({count:3,known:1,total:0});
+	} finally { db.close(); }
+});
+
 test("a migrated source fills missing dimensions without downgrading or double-counting", () => {
 	const db = openHistory(file());
 	const key = { ...stream, tool: "opencode" };
@@ -136,13 +151,13 @@ test("a panel hidden during a large import reloads a complete snapshot", () => {
 	} finally { db.close(); }
 });
 
-test("v2 upgrade retains usage and source offsets", () => {
+for (const version of [2, 3]) test(`v${version} upgrade retains usage and source offsets`, () => {
 	const path = file();
 	let db = openHistory(path);
 	db.record(stream, a, "old", "hash");
 	db.close();
 	const previous = new Database(path);
-	previous.exec("DROP TABLE omp_fallback; PRAGMA user_version=2");
+	previous.exec(`DROP TABLE superseded_usage; ${version === 2 ? 'DROP TABLE omp_fallback;' : ''} PRAGMA user_version=${version}`);
 	previous.close();
 	db = openHistory(path);
 	try {
@@ -151,7 +166,7 @@ test("v2 upgrade retains usage and source offsets", () => {
 	} finally { db.close(); }
 });
 
-for (const version of [0, 4]) test(`preserves existing data on migration failure v${version}`, () => {
+for (const version of [0, 5]) test(`preserves existing data on migration failure v${version}`, () => {
 	const path = file();
 	let raw = new Database(path);
 	raw.exec(`CREATE TABLE positions (n INTEGER); INSERT INTO positions VALUES (42); PRAGMA user_version=${version}`);

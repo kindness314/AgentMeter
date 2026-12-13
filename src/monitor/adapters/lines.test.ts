@@ -55,12 +55,26 @@ test('Codex handles repeated cumulative counts across resume, cache inclusion an
 	expect(events.map(e => e.total)).toEqual([7,8]);
 	expect(events[0]).toMatchObject({ parent: 'p', model: 'm', input: 5, output: 2 });
 });
+test('a new Codex header resets cumulative usage and model context in a joined archive', async () => {
+	const session = (id: string) => ({ timestamp, type: 'session_meta', payload: { id } });
+	const tokens = { timestamp, type:'event_msg', payload:{type:'token_count',info:{total_token_usage:{total_tokens:7}}} };
+	const archive = lines(session('old'), {timestamp,type:'turn_context',payload:{model:'old-model'}},tokens,session('new'),tokens);
+	const { events } = await parse('codex',archive,0,'rollout-archive.jsonl.gz');
+	expect(events.filter(e=>e.kind==='usage').map(e=>[e.session,e.model,e.total])).toEqual([['old','old-model',7],['new',undefined,7]]);
+});
+
 test('Claude subagent segments share one request and split cache accounting', async () => {
 	const row = { type: 'assistant', timestamp, sessionId: 's', requestId: 'req', message: { id: 'msg', model: 'm', usage: { input_tokens: 2, output_tokens: 4, cache_creation_input_tokens: 1, cache_read_input_tokens: 8 } } };
 	const { events } = await parse('claude', lines(row, { ...row, uuid: 'other' }), 0, 'project/s/subagents/agent-ab.jsonl');
 	expect(events.filter(e => e.kind === 'usage')).toHaveLength(1);
 	expect(events.find(e => e.kind === 'usage')).toMatchObject({ parent: 's', origin: 'child', request: 'req', total: 15 });
 });
+test('Claude project and entry metadata never cross session boundaries', async () => {
+	const message = { type:'assistant', timestamp, message: {id:'m',usage:{input_tokens:1,output_tokens:2}} };
+	const {events} = await parse('claude',lines({...message,sessionId:'a',cwd:'a',entrypoint:'cli'}, {...message,sessionId:'b'}));
+	expect(events.map(row=>[row.session,row.project,row.entry])).toEqual([['a','a','cli'],['b',undefined,undefined]]);
+});
+
 test('same Claude response split across scans is counted once with a later completion', async () => {
 	const dir = await mkdtemp('.tmp/lines-');
 	const file = `${dir}/log`;

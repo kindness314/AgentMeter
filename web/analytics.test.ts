@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { analyze, range, report } from './analytics.js';
+import { analyze, prepareHistory, range, report } from './analytics.js';
 
 const at = (month: number, day: number, hour = 0, year = 2024) => new Date(year, month - 1, day, hour).getTime();
 function row(time: number, data: Record<string, unknown> = {}) {
@@ -26,6 +26,26 @@ test('previous calendar month and previous year preserve filters and exclusive e
 	expect(result.comparison?.total).toBe(4);
 	expect(analyze(rows, { ...options, compare: 'year' }).comparison?.total).toBe(3);
 	expect(analyze(rows, { ...range('all'), bucket: 'week' }).trend.map(x => x.total)).toEqual([3, 9, 9, 6]);
+});
+
+test('repeated queries retain evidence without sharing filtered state or looking past the end date', () => {
+	const rows = [row(1, { kind: 'active', project: '中文 Alpha' }), row(2, { input: 0, request: 'r', kind: 'error' }),
+		row(3, { request: 'r', total: 0 }), row(4, { kind: 'completed' }), row(5, { instance: 'b', kind: 'failed' })];
+	const source = prepareHistory(rows);
+	for (const options of [{ search: 'ALPHA' }, { search: '中文', filters: { kind: 'error' } }, { search: '未知' },
+		{ search: '0' }, { search: 'missing' }, { from: 2, to: 4, filters: { status: 'active' } },
+		{ from: 3, to: 5, compare: 'previous' }, { from: 3, to: 5, compare: 'previous', search: 'alpha' }, { from: 2, to: 5 }, {}]) {
+		expect(analyze(source, options)).toEqual(analyze(rows, options));
+	}
+	const first = analyze(source, { from: 2, to: 4, search: 'alpha' });
+	expect(first.totals).toMatchObject({ active: 1, recovered: 1, total: 0 });
+	expect(analyze(source, { from: 2, to: 5, filters: {kind:'usage'} }).trend[0].active).toBe(0);
+	expect(first.trend[0].active).toBe(1);
+});
+
+test('a late session marker is counted only in its creation bucket', () => {
+	const result = analyze([row(at(3, 1, 8)), row(at(3, 1, 9), { kind: 'session' })], { bucket: 'hour' });
+	expect(result.trend.map(point => point.newSessions)).toEqual([0, 1]);
 });
 
 test('unknown totals remain missing and currencies never combine across price types', () => {

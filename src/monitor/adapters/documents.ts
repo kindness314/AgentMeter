@@ -1,6 +1,6 @@
 import { readFile, readdir } from "node:fs/promises";
 import { basename, dirname } from "node:path";
-import type { UsageEvent } from "../events";
+import { revisedUsage, type UsageEvent } from "../events";
 
 export const roots: Record<string, string[]> = {
 	gemini: [".gemini/tmp"],
@@ -39,7 +39,7 @@ function count(value: unknown): number | undefined {
 function timestamp(value: unknown): number {
 	const time = typeof value === "string" ? Date.parse(value) : value;
 	if (typeof time !== "number" || !Number.isFinite(time) || time <= 0 || time > 8.64e15) throw Error("malformed");
-	return time;
+	return Math.trunc(time);
 }
 function parse(text: string): RecordData {
 	let row: unknown;
@@ -87,8 +87,14 @@ function gemini(text: string, relative: string): UsageEvent[] {
 		const total = count(tokens.total), cacheRead = count(tokens.cached);
 		if (input === undefined && output === undefined && total === undefined && cacheRead === undefined) continue;
 		const id = `usage:${key}`;
-		events.set(id, {...common, id, time, model, kind: "usage", request: key, input, output, cacheRead, total,
-			metering: "输入含缓存，输出含已报告的思考量，总量取原始记录"});
+		const previous = events.get(id);
+		const event: UsageEvent = {...common, id, time, model, kind: "usage", request: key, input, output, cacheRead, total,
+			metering: "输入含缓存，输出含已报告的思考量，总量取原始记录"};
+		if (previous) {
+			const changed = previous.total !== total || previous.input !== input || previous.output !== output || previous.cacheRead !== cacheRead;
+			event.revision = (previous.revision ?? 0) + Number(changed);
+		}
+		events.set(id, event);
 	}
 	return Array.from(events.values());
 }
@@ -157,7 +163,8 @@ function dsh(text: string, version: number): UsageEvent[] {
 		const total = input === undefined || output === undefined ? undefined : input + output + (cacheRead ?? 0) + (cacheWrite ?? 0);
 		const id = `usage:${seq}`;
 		const key = request && row.type !== "compaction/summary" ? `usage:${request}:${attempt}` : id;
-		events.set(key, {...base, id, kind: "usage", input, output, cacheRead, cacheWrite, total, metering: "输入不含缓存，缓存读写另计"});
+		events.set(key, revisedUsage({...base, id, kind: "usage", input, output, cacheRead, cacheWrite, total,
+			metering: "输入不含缓存，缓存读写另计"}, events.get(key)));
 	}
 	return [first, ...events.values()];
 }

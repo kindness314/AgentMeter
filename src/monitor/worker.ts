@@ -1,6 +1,9 @@
 import { isAbsolute } from "node:path";
 import { discover, type Catalog } from "./discovery";
 import { startMonitor } from "./service";
+import { dimensions, measures } from "./events";
+
+const optional = [...dimensions, ...measures];
 
 function parse(line: string) {
 	let input;
@@ -43,13 +46,15 @@ export async function serve(path: string, catalog: Catalog) {
 					const rows = [];
 					const response = monitor.sync(request.cursor);
 					for (const row of response.rows) {
+						// SQLite returns fresh objects. Omit missing fields on the wire, retaining explicit zeros.
+						for (const key of optional) if (row[key] === null) row[key] = undefined;
 						rows.push(row);
 						if (rows.length === 512) {
-							console.log(JSON.stringify({ type: "page", rows }));
+							console.log(JSON.stringify(rows));
 							rows.length = 0;
 						}
 					}
-					if (rows.length) console.log(JSON.stringify({ type: "page", rows }));
+					if (rows.length) console.log(JSON.stringify(rows));
 					console.log(JSON.stringify({ type:"end", append:response.append, cursor:response.cursor }));
 				} else {
 					let ok = false;

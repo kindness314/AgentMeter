@@ -62,9 +62,9 @@ function dateLabel(time, bucket) {
 	return `${day} ${pad(d.getHours())}:00 ${offset < 0 ? '-' : '+'}${pad(Math.floor(Math.abs(offset) / 60))}:${pad(Math.abs(offset) % 60)}`;
 }
 
-function accumulator(from) {
+function accumulator(from, to = endOfTime) {
 	return {
-		from, seen: new Set(), output: 0, milliseconds: 0, stats: {
+		from, to, seen: new Set(), output: 0, milliseconds: 0, stats: {
 			count: 0, known: 0, total: null, input: null, output: null, cacheRead: null, cacheWrite: null,
 			requests: 0, active: 0, failed: 0, sessions: 0, children: 0, newSessions: 0, unknownSessions: 0,
 			speed: null, errorRate: null, errorCount: 0, recovered: 0, finalFailures: 0, unresolved: 0, costs: [], unpriced: 0,
@@ -78,7 +78,7 @@ function add(target, row, session, outcome, status = session.status) {
 		target.seen.add(session);
 		if (session.sessionType === 'main') {
 			s.sessions++;
-			if (session.createdAt != null && session.createdAt >= target.from) s.newSessions++;
+			if (session.createdAt >= target.from && session.createdAt < target.to) s.newSessions++;
 		} else if (session.sessionType === 'child') s.children++;
 		else s.unknownSessions++;
 		if (status === 'active') s.active++;
@@ -121,19 +121,39 @@ function field(row, session, name) {
 	return value == null || value === '' ? unknown : String(value);
 }
 
-function select(rows, options, summaryOnly) {
-	const { from, to, groupBy, bucket, filters, search } = options;
-	const criteria = Object.entries(filters);
-	const histories = new Map(), stateAtBucket = new Map();
+// A changed end date can change status and parent evidence. Retain only the two displayed periods.
+export function prepareHistory(rows) {
+	let current, comparison;
+	function period(previous, from, to) {
+		return previous?.from === from && previous.to === to ? previous : indexPeriod(rows, from, to);
+	}
+	return {
+		query(metadata) {
+			const { from, to, comparisonRange } = metadata;
+			current = period(current, from, to);
+			comparison = comparisonRange && period(comparison, comparisonRange.from, comparisonRange.to);
+			const result = select(current, metadata, false);
+			result.comparison = comparison && select(comparison, metadata, true);
+			return result;
+		},
+	};
+}
+
+function indexPeriod(rows, from, to) {
+	const histories = new Map(), priorStates = new Map();
 	const candidates = [];
+	let session;
 	for (const row of rows) {
 		if (row.time >= to) continue;
-		const key = sessionKey(row);
-		let session = histories.get(key);
-		if (!session) {
-			session = { tool: row.tool, instance: row.instance, session: row.session, startTime: row.time, lastTime: row.time,
-				project: null, parent: null, sessionType: unknown, status: 'unknown', statusTime: null };
-			histories.set(key, session);
+		// Rows from SQLite are contiguous by session. Unsorted imports can revisit a prior session.
+		if (!session || row.session !== session.session || row.instance !== session.instance || row.tool !== session.tool) {
+			const key = sessionKey(row);
+			session = histories.get(key);
+			if (!session) {
+				session = { tool: row.tool, instance: row.instance, session: row.session, startTime: row.time, lastTime: row.time,
+					project: null, parent: null, sessionType: unknown, status: 'unknown', statusTime: null };
+				histories.set(key, session);
+			}
 		}
 		session.startTime = Math.min(session.startTime, row.time);
 		session.lastTime = Math.max(session.lastTime, row.time);
@@ -146,19 +166,20 @@ function select(rows, options, summaryOnly) {
 			session.status = row.kind;
 			session.statusTime = row.time;
 		}
-		if (row.time >= from) candidates.push(row);
-		else if (!summaryOnly && states.has(row.kind) && row.time >= (stateAtBucket.get(session)?.time ?? -Infinity)) {
-			stateAtBucket.set(session, row);
+		if (row.time >= from) candidates.push({row, session, text: undefined});
+		else if (states.has(row.kind) && row.time >= (priorStates.get(session)?.time ?? -Infinity)) {
+			priorStates.set(session, row);
 		}
 	}
 	for (const session of histories.values()) {
 		if (session.sessionType === unknown && session.parent) session.sessionType = 'child';
 	}
-	candidates.sort((a, b) => a.time - b.time);
+	candidates.sort((a, b) => a.row.time - b.row.time);
 	// Index outcomes before filtering: an error-only drilldown must retain recovery evidence.
 	const outcomes = new Map(), pending = new Map();
-	for (const row of candidates) {
-		if (!row.request || !['error', 'usage', 'failed'].includes(row.kind)) continue;
+	for (const {row} of candidates) {
+		if (!row.request || (!pending.size && row.kind !== 'error')) continue;
+		if (row.kind !== 'error' && row.kind !== 'usage' && row.kind !== 'failed') continue;
 		const key = JSON.stringify([row.tool, row.instance, row.session, row.request]);
 		if (row.kind === 'error') {
 			if (!pending.has(key)) pending.set(key, []);
@@ -175,11 +196,31 @@ function select(rows, options, summaryOnly) {
 			else pending.delete(key);
 		}
 	}
-	const total = accumulator(from), groups = new Map(), trend = new Map(), sessions = new Map();
+	return { from, to, candidates, outcomes, priorStates };
+}
+
+function searchText(row, session) {
+	const values = [];
+	let missing = false;
+	for (const name of dimensions) {
+		const value = field(row, session, name);
+		if (value === unknown) missing = true;
+		else values.push(value);
+	}
+	if (missing) values.push(unknown);
+	return values.join('\0').toLowerCase();
+}
+
+function select({ from, to, candidates, outcomes, priorStates }, options, summaryOnly) {
+	const { groupBy, bucket, filters, search } = options;
+	const criteria = Object.entries(filters);
+	const stateAtBucket = summaryOnly ? null : new Map(priorStates);
+	const total = accumulator(from, to), groups = new Map(), trend = new Map(), sessions = new Map();
 	const events = [], errors = [];
 	const query = search.toLowerCase();
-	for (const row of candidates) {
-		const session = histories.get(sessionKey(row));
+	let point;
+	for (const entry of candidates) {
+		const { row, session } = entry;
 		if (!summaryOnly && states.has(row.kind)) {
 			const point = trend.get(dateLabel(row.time, bucket));
 			if (point?.seen.has(session)) {
@@ -189,14 +230,8 @@ function select(rows, options, summaryOnly) {
 			}
 			stateAtBucket.set(session, row);
 		}
-		if (criteria.some(([name, value]) => field(row, session, name) !== value)) continue;
-		if (query) {
-			let matched = false;
-			for (const name of dimensions) {
-				if (field(row, session, name).toLowerCase().includes(query)) { matched = true; break; }
-			}
-			if (!matched) continue;
-		}
+		if (criteria.length && criteria.some(([name, value]) => field(row, session, name) !== value)) continue;
+		if (query && !(entry.text ??= searchText(row, session)).includes(query)) continue;
 		const evidence = outcomes.get(row);
 		const outcome = evidence?.kind === 'usage' ? 'recovered' : evidence?.kind === 'failed' ? 'failed' : 'unknown';
 		add(total, row, session, outcome);
@@ -208,14 +243,22 @@ function select(rows, options, summaryOnly) {
 		const key = field(row, session, groupBy);
 		if (!groups.has(key)) groups.set(key, accumulator(from));
 		add(groups.get(key), row, session, outcome);
-		const date = dateLabel(row.time, bucket);
-		if (!trend.has(date)) {
-			const d = new Date(row.time);
-			const start = bucket === 'hour' ? row.time - (d.getMinutes() * 60000 + d.getSeconds() * 1000 + d.getMilliseconds())
-				: range(bucket === 'day' ? 'today' : bucket, row.time).from;
-			trend.set(date, accumulator(Math.max(from, start)));
+		if (!point || row.time >= point.to || bucket === 'hour') {
+			const date = dateLabel(row.time, bucket);
+			point = trend.get(date);
+			if (!point) {
+				if (bucket === 'hour') {
+					const d = new Date(row.time);
+					const start = row.time - (d.getMinutes() * 60000 + d.getSeconds() * 1000 + d.getMilliseconds());
+					point = accumulator(Math.max(from, start), start + 3600000);
+				} else {
+					const span = range(bucket === 'day' ? 'today' : bucket, row.time);
+					point = accumulator(Math.max(from, span.from), span.to);
+				}
+				trend.set(date, point);
+			}
 		}
-		add(trend.get(date), row, session, outcome, stateAtBucket.get(session)?.kind ?? 'unknown');
+		add(point, row, session, outcome, stateAtBucket.get(session)?.kind ?? 'unknown');
 		if (!sessions.has(session)) sessions.set(session, accumulator(from));
 		add(sessions.get(session), row, session, outcome);
 	}
@@ -277,9 +320,10 @@ export function analyze(rows, options = {}) {
 	const comparisonRange = comparisonPeriod(from, to, compare);
 	const metadata = { from, to, timeZone: zone, filters: Object.fromEntries(Object.entries(filters).filter(([k, v]) => dimensions.has(k) && v)),
 		groupBy: dimensions.has(groupBy) ? groupBy : 'tool', bucket, compare, comparisonRange, search: search.trim() };
-	const result = select(rows, metadata, false);
-	const comparison = comparisonRange ? select(rows, { ...metadata, ...comparisonRange }, true) : null;
-	return { ...result, comparison, metadata, evaluation: evaluate(result, from) };
+	const history = Array.isArray(rows) ? prepareHistory(rows) : rows;
+	const result = history.query(metadata);
+	let evaluation;
+	return { ...result, metadata, get evaluation() { return evaluation ??= evaluate(result, from); } };
 }
 
 const columns = {

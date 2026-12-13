@@ -31,18 +31,19 @@ function connect(command) {
 	const timer = setTimeout(fail, 10000);
 	const lines = createInterface({ input: child.stdout });
 	lines.on("line", line => {
+		// Event pages are JSON arrays. Decode once in the renderer, not on Electron's UI thread.
+		const pending = queue[0];
+		if (line[0] === "[" && pending?.type === "events") {
+			pending.pages.push(line);
+			return;
+		}
 		let message;
 		try { message = JSON.parse(line); } catch { fail(); return; }
 		if (message.type === "ready") return ready.resolve();
-		const pending = queue[0];
 		if (!pending) return;
-		if (message.type === "page") {
-			pending.rows.push(...message.rows);
-			return;
-		}
 		queue.shift();
 		if (message.type === "summary" || message.type === "overview") pending.resolve(message);
-		else if (message.type === "end") pending.resolve({rows:pending.rows,append:message.append,cursor:message.cursor});
+		else if (message.type === "end") pending.resolve({pages:pending.pages,append:message.append,cursor:message.cursor});
 		else pending.resolve(message.ok ?? pending.fallback);
 	});
 	function request(type, fields = {}) {
@@ -50,7 +51,8 @@ function connect(command) {
 		if (failed) return Promise.resolve(fallback);
 		const current = type === "snapshot" && queue.find(item => item.type === type);
 		if (current) return current.promise;
-		const item = { ...Promise.withResolvers(), type, fallback, rows: [] };
+		const item = { ...Promise.withResolvers(), type, fallback };
+		if (type === "events") item.pages = [];
 		queue.push(item);
 		child.stdin.write(JSON.stringify({ type, ...fields }) + "\n");
 		return item.promise;

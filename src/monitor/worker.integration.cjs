@@ -41,13 +41,16 @@ const result = spawnSync(resolve('.tmp/monitor-worker.exe'),[file],{cwd:dir,enco
 assert.ifError(result.error);
 assert.equal(result.status,0);
 const pages = result.stdout.trim().split(/\r?\n/).map(line=>JSON.parse(line));
-assert.deepEqual(pages.map(p=>p.type),['ready','overview','page','page','page','end','end','stopped']);
+assert.deepEqual(pages.map(p=>Array.isArray(p)?'page':p.type),['ready','overview','page','page','page','end','end','stopped']);
 assert.deepEqual(pages[5], {type:'end',append:false,cursor:1});
 assert.deepEqual(pages[6], {type:'end',append:true,cursor:2});
 assert.equal(pages[1].totals.total,524800);
 assert.equal(pages[1].groups[0].key,'pi');
 assert.equal(pages[1].groups[0].sessions,1);
 assert.ok(!JSON.stringify(pages[1]).includes('paged'));
-const usage = pages.flatMap(p=>p.rows ?? []).filter(row=>row.session==='paged' && row.kind==='usage');
+const events = pages.filter(Array.isArray).flat();
+assert.equal(events.find(row=>row.tool==='fixture').total,0);
+assert.equal(events.some(row=>Object.values(row).includes(null)),false);
+const usage = events.filter(row=>row.session==='paged' && row.kind==='usage');
 assert.equal(new Set(usage.map(row=>row.id)).size,1024);
 assert.equal(usage.reduce((sum,row)=>sum+row.total,0),524800);

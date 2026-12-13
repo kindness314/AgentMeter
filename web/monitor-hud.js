@@ -24,6 +24,7 @@ function usage(row) {
 function state(row) {
 	if (row.status === 'failed') return '采集异常';
 	if (row.status === 'scanning') return '扫描中';
+	if (row.status === 'missing') return '来源缺失';
 	if (row.updated && Date.now()-row.updated > 300000) return '数据过期';
 	if (row.status === 'empty') return '暂无数据';
 	return '';
@@ -53,7 +54,7 @@ function render() {
 	$('total').textContent = `${usage(summary)}${quick && percent ? '' : ' Token'}`;
 	$('total').title = `今日已知 Token ${exact(summary.total)}，打开完整统计`;
 	$('health').textContent = health(summary);
-	const warning = data.status === 'stopped' ? '采集已停止' : data.status === 'failed' ? '采集异常' : !tools.length ? '无可用来源' : state(summary);
+	const warning = data.status === 'stopped' ? '采集已停止' : data.status === 'failed' ? '采集异常' : data.status === 'empty' ? '无可用来源' : state(summary);
 	const note = quick && percent ? (data.total ? '占今日已知用量' : '今日无正数用量，无法计算占比') : summary.known < summary.count ? `已知 ${summary.known}/${summary.count}` : '';
 	$('status').textContent = [warning,note].filter(Boolean).join(' · ');
 	const list = $('rows');

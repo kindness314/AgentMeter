@@ -66,10 +66,12 @@ async function ingest(history: History, source: Report, item: Candidate, force: 
 	const info = await stat(file);
 	const key = { tool, instance, stream: file, generation: 0 };
 	const previous = history.checkpoint(key);
-	const incremental = reader.incremental && relative.endsWith(".jsonl");
+	const incremental = reader.incremental && /\.jsonl$/i.test(relative);
 	let stamp = `${info.ino}/${info.size}/${info.mtimeMs}/${info.ctimeMs}`;
 	// Revisit old checkpoints once when the decoding rules change.
-	if (incremental || (tool === "omp" && /stats\.db$/i.test(file))) stamp = `v2/${stamp}`;
+	const version = tool === 'codex' || tool === 'claude' || tool === 'dsh' || tool === 'gemini' ? 'v3/' :
+		incremental || (tool === 'omp' && /stats\.db$/i.test(file)) ? 'v2/' : '';
+	stamp = version + stamp;
 	if (/\.(?:sqlite3?|db)$/i.test(file)) {
 		try {
 			const wal = await stat(file + "-wal");
@@ -83,7 +85,7 @@ async function ingest(history: History, source: Report, item: Candidate, force: 
 	let offset = 0;
 	if (previous) {
 		key.generation = previous.generation + 1;
-		if (!force && incremental && previous.stamp.startsWith("v2/") && info.size > previous.offset && previous.anchor === await anchor(file, previous.offset)) {
+		if (!force && incremental && previous.stamp.startsWith(version) && info.size > previous.offset && previous.anchor === await anchor(file, previous.offset)) {
 			offset = previous.offset;
 			key.generation = previous.generation;
 		}
