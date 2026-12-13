@@ -4,6 +4,7 @@ import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSyn
 import { join, resolve } from "node:path";
 import { startMonitor } from "./service";
 import { discover } from "./discovery";
+import { openHistory } from "./history";
 
 mkdirSync(".tmp", { recursive: true });
 const dirs: string[] = [];
@@ -239,6 +240,69 @@ test('omp resolves a titled log by its exact path before stats backfill, includi
 		expect(await service.rebuild()).toBe(true);
 		expect(service.snapshot().total).toBe(18);
 	} finally { db.close(); await service.stop(); }
+});
+
+test('omp skips inherited measurements with shifted timestamps and retains genuine history across rebuild', async () => {
+	const {home,path} = setup();
+	const dir = join(home,'.omp','agent','sessions');
+	mkdirSync(dir,{recursive:true});
+	const time = 1700000000000;
+	const child = join(dir,'branch.jsonl');
+	const parent = join(dir,'base.jsonl');
+	const line = (row:object) => JSON.stringify(row)+'\n';
+	const usage = (id:string) => line({type:'message',id,timestamp:time,message:{role:'assistant',model:'m',provider:'p',
+		usage:{input:3,output:2,cacheRead:5}}});
+	writeFileSync(parent,line({type:'session',id:'parent',timestamp:time})+['copy','own','model','cache','parts','provider'].map(usage).join(''));
+	writeFileSync(child,line({type:'session',id:'child',parentSessionId:'parent',timestamp:time+100}));
+	const db = new Database(join(home,'.omp','stats.db'));
+	db.exec(`CREATE TABLE messages(session_file TEXT,entry_id TEXT,timestamp INTEGER,input_tokens INTEGER,output_tokens INTEGER,
+		cache_read_tokens INTEGER,cache_write_tokens INTEGER,total_tokens INTEGER,model TEXT,provider TEXT)`);
+	for (const id of ['copy','own','model','cache','parts','provider','missing']) {
+		db.run('INSERT INTO messages VALUES (?,?,?,?,?,?,?,?,?,?)',[child,id,time+(id==='own'?100:10),id==='parts'?2:3,
+			id==='parts'?3:2,id==='cache'?0:5,id==='cache'?5:0,10,id==='model'?'other':'m',id==='provider'?'other':'p']);
+	}
+	db.close();
+	const service = startMonitor(path,discover(home));
+	try {
+		await service.refresh();
+		const revision = service.snapshot().revision;
+		expect(service.snapshot()).toMatchObject({status:'active',known:12,total:120});
+		expect(service.events().filter(e=>e.session==='child' && e.kind==='usage').map(e=>e.id))
+			.toEqual(['cache','missing','model','own','parts','provider']);
+		expect(await service.rebuild()).toBe(true);
+		expect(service.snapshot()).toMatchObject({revision,total:120});
+	} finally { await service.stop(); }
+});
+
+test('omp repairs provisional copies without requiring the original stats file and refreshes a live panel', async () => {
+	const {home,path} = setup();
+	const dir = join(home,'.omp','agent','sessions');
+	mkdirSync(dir,{recursive:true});
+	const time = 1700000000000;
+	mkdirSync(join(home,'monitor'));
+	const history = openHistory(path);
+	const row = {session:'child',id:'copy',kind:'usage',time,total:5,input:3,output:2};
+	const key = {tool:'omp',instance:'default',stream:'stats.db',generation:0};
+	try {
+		for (const instance of ['default','other']) history.record({...key,instance},{from:0,to:1,events:[row]},'old','');
+		history.record({...key,stream:'child.jsonl'},{from:0,to:1,events:[{session:'child',id:'session',kind:'session',time:time+50,parent:'parent'}]},'old','');
+	} finally { history.close(); }
+	let service = startMonitor(path,discover(home));
+	try {
+		await service.refresh();
+		const initial = service.sync();
+		expect([...initial.rows].filter(e=>e.kind==='usage')).toHaveLength(2);
+		writeFileSync(join(dir,'parent.jsonl'),[{type:'session',id:'parent',timestamp:time-10},
+			{type:'message',id:'copy',timestamp:time-5,message:{role:'assistant',usage:{input:3,output:2}}}].map(r=>JSON.stringify(r)+'\n').join(''));
+		await service.refresh();
+		const corrected = service.sync(initial.cursor);
+		expect(corrected.append).toBe(false);
+		expect([...corrected.rows].filter(e=>e.kind==='usage').map(e=>[e.instance,e.session])).toEqual([['default','parent'],['other','child']]);
+		await service.stop();
+		service = startMonitor(path,discover(home));
+		await service.refresh();
+		expect(service.snapshot()).toMatchObject({known:2,total:10});
+	} finally { await service.stop(); }
 });
 
 test("restored omp transcripts replace matching index usage once and preserve distinct calls", async () => {

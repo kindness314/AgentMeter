@@ -137,6 +137,32 @@ export function openHistory(path: string) {
 		const lookup = prepare<HistoryRow, EventKey>(
 			"SELECT * FROM events WHERE tool=? AND instance=? AND session=? AND id=?");
 		const event = (s: StreamKey, session: string, id: string) => lookup.get(s.tool, s.instance, session, id);
+		// A branch can re-stamp inherited requests. Only its pre-creation index prefix is eligible.
+		function inherited(instance: string, row: UsageEvent, header: UsageEvent | null) {
+			if (!header?.parent || header.parent === row.session || row.time >= header.time || row.total == null) return false;
+			const parent = lookup.get('omp',instance,header.parent,row.id);
+			return parent?.kind === 'usage' && parent.time < header.time && parent.total === row.total
+				&& parent.input === row.input && parent.output === row.output
+				&& (parent.cacheRead ?? 0) === (row.cacheRead ?? 0) && (parent.cacheWrite ?? 0) === (row.cacheWrite ?? 0)
+				&& parent.provider === (row.provider ?? null) && parent.model === (row.model ?? null);
+		}
+		const candidates = prepare<HistoryRow, []>(`SELECT e.* FROM omp_fallback f CROSS JOIN events h CROSS JOIN events e
+			WHERE h.tool='omp' AND h.instance=f.instance AND h.session=f.session AND h.id='session'
+			AND h.parent IS NOT NULL AND f.time<h.time AND e.tool='omp' AND e.instance=f.instance
+			AND e.session=f.session AND e.id=f.id AND e.time=f.time AND e.kind='usage'`);
+		const removeCopy = prepare("DELETE FROM events WHERE tool='omp' AND instance=? AND session=? AND id=? AND kind='usage'");
+		const reconcileOmp = db.transaction(() => {
+			// Also handle an existing history or a parent transcript that arrived after the index.
+			const copies = [];
+			for (const row of candidates.iterate()) {
+				if (inherited(row.instance,row,lookup.get('omp',row.instance,row.session,'session'))) copies.push(row);
+			}
+			for (const row of copies) {
+				removeCopy.run(row.instance,row.session,row.id);
+				forget.run(row.instance,row.session,row.time,row.id);
+			}
+			if (copies.length) invalidate();
+		});
 		const insert = prepare(`INSERT INTO events VALUES (?,?,?,?,${fields.map(() => "?").join(",")}) ON CONFLICT DO NOTHING`);
 		type Summary = { count: number; known: number; total: number | null };
 		const totals = prepare<Summary, []>(`SELECT count(*) AS count,
@@ -164,6 +190,7 @@ export function openHistory(path: string) {
 			if (batch.from !== current && batch.to > current) throw new Error("Stale cursor");
 			const index = s.tool === "omp" && /stats\.db$/i.test(s.stream);
 			for (const row of batch.events) {
+				if (index && row.kind === 'usage' && inherited(s.instance,row,event(s,row.session,'session'))) continue;
 				let revised = false;
 				if (allowEnrichment && row.kind === 'usage' && (s.tool === 'gemini' || s.tool === 'dsh')) {
 					const prior = superseded.get(s.tool,s.instance,row.session,row.id);
@@ -269,7 +296,7 @@ export function openHistory(path: string) {
 				try { return appendBatch(s,batch); }
 				catch (error) { invalidate(); throw error; }
 			},
-			event, position, events: () => rows.all(),
+			event, position, reconcileOmp, events: () => rows.all(),
 			ompSessions(instance: string) {
 				const sessions = new Map<string,string>();
 				for (const row of logSessions.iterate(instance)) sessions.set(row.stream,row.session);

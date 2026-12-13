@@ -14,7 +14,7 @@ Windows 独立浮窗使用原生液态玻璃，在 GPU 上实时处理桌面画�
 
 | 工具 | 默认读取位置（相对用户目录） | 已知限制 |
 |---|---|---|
-| omp、Pi | `.omp/agent/sessions`、`.omp/profiles/*/agent/sessions`、`.pi/agent/sessions` | omp 优先使用日志，从统计库补录缺失会话和早于已知请求的记录。费用按估算标记 |
+| omp、Pi | `.omp/agent/sessions`、`.omp/profiles/*/agent/sessions`、`.pi/agent/sessions` | omp 优先使用日志，从统计库补录缺失会话和早于已知请求的记录。子会话创建前的补录如与父会话的请求 ID、模型、供应商和用量明细吻合，只计入父会话。费用按估算标记 |
 | Codex | `.codex/sessions`、`.codex/archived_sessions` | 支持 JSONL 和已封存的 gzip，缓存读取不重复相加 |
 | Claude Code | `.claude/projects`、`.claude/transcripts` | 同一响应的分段保留首条已知总量，较早的空记录可补齐 |
 | OpenCode | `.local/share/opencode` | 识别 SQLite 和旧版消息 JSON |

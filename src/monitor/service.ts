@@ -20,6 +20,7 @@ export function startMonitor(path: string, catalog: Catalog) {
 	const history = openHistory(path);
 	let pending: Promise<void> | undefined;
 	let closing: Promise<void> | undefined;
+	history.reconcileOmp();
 	let summary = history.summary();
 	let reports: Report[] = [];
 	let revision = 0;
@@ -44,7 +45,10 @@ export function startMonitor(path: string, catalog: Catalog) {
 			const item = entries[0];
 			const report: Report = { ...item, custom: custom.includes(item), status: "scanning", error: null,
 				lastSuccess: history.lastSuccess(item), capabilities: capabilities[item.tool] ?? [] };
-			if (await scan(history, catalog, directory, report, entries, seen, force, stopped)) changed = true;
+			if (await scan(history, catalog, directory, report, entries, seen, force, stopped)) {
+				if (item.tool === 'omp') history.reconcileOmp();
+				changed = true;
+			}
 			next.push(report);
 		}
 		if (changed) {
