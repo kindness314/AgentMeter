@@ -63,7 +63,9 @@ export function startMonitor(path: string, catalog: Catalog, onImport?: () => vo
 		if (stopped()) return;
 		const files = dirty.get(root);
 		if (files === null) return;
-		if (!relative) dirty.set(root,null);
+		// Windows standalone notifications can omit sibling filenames in a burst.
+		// Reconcile the affected root using checkpoints. Desktop batches retain their hints.
+		if (!relative || (!listen && process.platform === 'win32')) dirty.set(root,null);
 		else if (!files) dirty.set(root,new Set([relative]));
 		else if (files.add(relative).size > 64) dirty.set(root,null);
 		if (!pending && !files && dirty.size === 1) schedule();

@@ -200,6 +200,13 @@ async function checkWorkerWakeup() {
 		await changed(5, 21);
 		renameSync(temporary, resolve(root, 'incoming.jsonl'));
 		await changed(6, 27);
+		// A burst can produce a notification for just a subset of the modified files.
+		const incoming = resolve(root, 'incoming.jsonl');
+		for (const [path, input] of [[log,7], [nestedLog,8], [incoming,9]]) {
+			const row = entry(input);
+			appendFileSync(path, row + row);
+		}
+		await changed(9, 54);
 		child.stdin.end('{"type":"shutdown"}\n');
 		await receive('stopped');
 		const status = await closed;
