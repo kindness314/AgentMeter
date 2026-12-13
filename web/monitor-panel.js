@@ -82,7 +82,10 @@ function table(title, headers, rows) {
 
 // Keep the DOM bounded when a source has years of history.
 const pages = new Map();
-export function resetPages() { pages.clear(); }
+export function resetPages(keepGroups = false) {
+	if (keepGroups) pages.delete('会话记录');
+	else pages.clear();
+}
 function list(title, headers, rows, cells, size = 30) {
 	const container = el('div', 'list');
 	const last = Math.ceil(rows.length / size) - 1;
@@ -155,13 +158,41 @@ function pricingLine(stats, selected, change) {
 	}
 	return line;
 }
-export function breakdown(stats, selected, change) {
-	return el('section', '', heading('用量与费用'),
+function unpricedDetails(rows, drill) {
+	const title = '未计价明细';
+	const details = el('details', '', el('summary', '', `${title} · ${num(rows.length)} 组，按已知 Token 降序`));
+	details.id = 'unpriced-models';
+	function show() {
+		details.append(list(title, ['模型', '工具', '供应商', '已知 Token', '总量已知 / 未计价'], rows, row => {
+			const { tool, provider, model } = row;
+			const link = button(model, () => drill({ tool, provider, model, pricing: 'unpriced' }), 'link clip');
+			link.title = `查看 ${model} 的未计价会话`;
+			return [link, display('tool', tool), clipped(provider), numeric(num(row.total)), numeric(coverage(row))];
+		}, 8));
+	}
+	if (pages.has(title)) {
+		details.open = true;
+		show();
+	}
+	details.ontoggle = () => {
+		if (!details.isConnected) return;
+		if (!details.open) {
+			pages.delete(title);
+			details.querySelector('.list')?.remove();
+		} else if (details.childElementCount === 1) show();
+	};
+	return details;
+}
+export function breakdown(result, change, drill) {
+	const { totals: stats, unpricedModels, metadata } = result;
+	const section = el('section', '', heading('用量与费用'),
 		pairs([...measures.slice(2).map(([key, title]) => [title, num(stats[key])]), [cacheTitle, rate(stats.cacheReadRate)]], 'metrics compact'),
 		cacheNote(stats),
 		table('费用明细', costHeaders, [costCells(stats)]),
-		pricingLine(stats, selected, change),
+		pricingLine(stats, metadata.filters.pricing === 'unpriced', change),
 		note('已计价包含实际金额、估算和订阅等价。不同币种分别统计，缺少费用的记录不计入金额。'));
+	if (unpricedModels.length) section.append(unpricedDetails(unpricedModels, drill));
+	return section;
 }
 export function comparison(result) {
 	const previous = result.comparison;
@@ -236,7 +267,7 @@ export function groups(result, full, change, drill) {
 	if (full) headers.push(...measures.slice(2).map(([, label]) => label), cacheTitle, ...costHeaders);
 	return el('section', '', heading('分组明细', control('groupBy', '分组依据', dimensions, key, change)),
 		list('分组明细', headers, result.groups, row => {
-			const link = button(display(key, row.key), () => drill(key, row.key), 'link clip');
+			const link = button(display(key, row.key), () => drill({ [key]: row.key }), 'link clip');
 			link.title = `查看会话 · ${link.textContent}`;
 			link.dataset.group = row.key;
 			const cells = [link, numeric(num(row.total)), numeric(num(row.requests)), numeric(num(row.sessions)), numeric(num(row.children)), numeric(coverage(row)), numeric(rate(row.errorRate))];

@@ -314,6 +314,50 @@ test('filtered pricing gaps survive narrowed search, late records, comparisons a
 	}
 });
 
+test('unpriced models separate providers and tools, distinguish zero from missing and freeze prior rankings', () => {
+	const model = { model: 'shared', provider: 'host' };
+	const rows = [row(1, { ...model, total: 7 }), row(2, { ...model }),
+		row(3, { ...model, provider: 'second', total: 10 }), row(4, { ...model, tool: 'pi', total: 0 }),
+		row(5, {}), row(6, { ...model, kind: 'error', total: 500 }),
+		row(7, { ...model, amount: 0, currency: 'USD', amountType: 'actual', total: 200 })];
+	const history = prepareHistory(rows);
+	const before = summarizeHistory(history);
+	expect(before.unpricedModels).toEqual([
+		{ tool: 'omp', model: 'shared', provider: 'second', count: 1, known: 1, total: 10 },
+		{ tool: 'omp', ...model, count: 2, known: 1, total: 7 },
+		{ tool: 'pi', ...model, count: 1, known: 1, total: 0 },
+		{ tool: 'omp', model: '未知', provider: '未知', count: 1, known: 0, total: null },
+	]);
+	history.append([row(8, { ...model, total: 6 })]);
+	const current = summarizeHistory(history);
+	expect(current.unpricedModels[0]).toMatchObject({ ...model, total: 13, count: 3, known: 2 });
+	expect(before.unpricedModels[1]).toMatchObject({ total: 7, count: 2 });
+	for (const { tool, provider, model, count, known, total } of current.unpricedModels) {
+		const result = analyze(history, { filters: { tool, provider, model, pricing: 'unpriced' } });
+		expect(result.totals).toMatchObject({ count, known, total, unpriced: count });
+	}
+	expect(analyze(history, { filters: { pricing: 'priced' } }).unpricedModels).toEqual([]);
+});
+
+test('unpriced breakdown exports only matching aggregates with safe provider and model text', () => {
+	const rows = [row(1, { model: 'previous', total: 999 }), row(5, { model: '=a|b', provider: '@host', total: 17, id: 'private-id' }),
+		row(6, { model: 'filtered', total: 58 }), row(7, { model: '=a', total: 1, tool: 'pi' })];
+	const options = { from: 5, to: 10, compare: 'previous', search: '=a', filters: { tool: 'omp' } };
+	const result = summarizeHistory(rows, options);
+	expect(JSON.parse(report(result, 'json')).unpricedModels).toEqual([
+		{ tool: 'omp', provider: '@host', model: '=a|b', total: 17, known: 1, count: 1 },
+	]);
+	for (const format of ['json', 'csv', 'md']) {
+		const text = report(result, format);
+		expect(text).toBe(report(analyze(rows, options), format));
+		expect(text).not.toContain('private-id');
+		expect(text).not.toContain('filtered');
+	}
+	expect(report(result, 'csv')).toContain(`"未计价明细","'=a|b"`);
+	expect(report(result, 'csv')).toContain(`"'@host"`);
+	expect(report(result, 'md')).toContain('| omp | @host | =a\\|b | 17 | 1 | 1 |');
+});
+
 test('group drilldown keeps historical status evidence, parent and instance scope', () => {
 	const rows = [row(1, { kind: 'session', project: 'Alpha' }), row(2, { kind: 'waiting' }), row(3, { total: 9 }),
 		row(4, { instance: 'b', parent: 'p', origin: null, total: 3 }), row(5, { kind: 'completed' })];

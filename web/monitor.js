@@ -110,10 +110,11 @@ function syncQuery() {
 	const selection = byId('selection');
 	selection.replaceChildren();
 	if (previousGroup) selection.append(button('返回分组', () => {
-		const { key, value, origin } = previousGroup;
-		setFilter(key, value);
+		const { filters, origin, scroll } = previousGroup;
+		query.filters = filters;
 		previousGroup = null;
-		navigate(origin);
+		navigate(origin, true);
+		window.scrollTo(0, scroll);
 	}));
 	for (const [key, text] of Object.entries(dimensions)) {
 		if (key === 'tool') continue;
@@ -155,7 +156,7 @@ function clearFilters() {
 	reset();
 	changed();
 }
-function navigate(next) {
+function navigate(next, keepGroups = false) {
 	page = next;
 	document.body.dataset.page = page;
 	for (const tab of document.querySelectorAll('[data-tab]')) {
@@ -166,15 +167,15 @@ function navigate(next) {
 	byId('settings').hidden = page !== 'settings';
 	content.hidden = page === 'settings';
 	byId('query').hidden = content.hidden || !!snapshot?.progress;
-	panel.resetPages();
+	panel.resetPages(keepGroups);
 	syncQuery();
 	render();
 	window.scrollTo(0, 0);
 }
-function drill(key, value) {
-	previousGroup = { key, value: query.filters[key], origin: page };
-	setFilter(key, value);
-	navigate('sessions');
+function drill(filters) {
+	previousGroup = { filters: query.filters, origin: page, scroll: window.scrollY };
+	query.filters = { ...query.filters, ...filters };
+	navigate('sessions', true);
 }
 function openSession(target) {
 	const same = row => row.tool === target.tool && row.instance === target.instance && row.session === target.session;
@@ -302,10 +303,10 @@ function render() {
 				button('查看会话状态', () => navigate('sessions')), button('查看错误记录', () => navigate('errors'))));
 		}
 		if (query.compare) parts.push(panel.comparison(result));
-		if (page !== 'overview') parts.push(panel.breakdown(totals, query.filters.pricing === 'unpriced', value => {
+		if (page !== 'overview') parts.push(panel.breakdown(result, value => {
 			setFilter('pricing', value);
 			changed();
-		}));
+		}, drill));
 		if (eventCount || page !== 'overview') {
 			const trend = panel.trend(result, value => { query.bucket = value; changed(); });
 			const groups = panel.groups(result, page !== 'overview', value => { query.groupBy = value; changed(); }, drill);

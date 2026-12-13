@@ -88,7 +88,7 @@ function accumulator(from, to = endOfTime) {
 	};
 }
 
-function add(target, row, session, outcome, promptTokens, status = session.status) {
+function add(target, row, session, outcome, promptTokens, pricing, status = session.status) {
 	const s = target.stats;
 	if (!target.seen.has(session)) {
 		target.seen.add(session);
@@ -124,7 +124,7 @@ function add(target, row, session, outcome, promptTokens, status = session.statu
 		target.milliseconds += row.durationMs;
 		s.speed = target.output * 1000 / target.milliseconds;
 	}
-	if (pricingStatus(row) === 'unpriced') {
+	if (pricing === 'unpriced') {
 		s.unpriced++;
 		if (row.total != null) {
 			s.unpricedKnown++;
@@ -392,6 +392,37 @@ function searchSelection(index, search, filters) {
 	return { hits, covered, exact, match: exact && covered === length ? null : searchMatcher(query) };
 }
 
+// Keep distinct hosts separate even when their model identifiers are identical.
+function addUnpricedModel(tools, row) {
+	const tool = row.tool, provider = row.provider || unknown, model = row.model || unknown;
+	let providers = tools.get(tool);
+	if (!providers) tools.set(tool, providers = new Map());
+	let models = providers.get(provider);
+	if (!models) providers.set(provider, models = new Map());
+	let item = models.get(model);
+	if (!item) {
+		item = { tool, provider, model, count: 0, known: 0, total: null };
+		models.set(model, item);
+	}
+	item.count++;
+	if (row.total != null) {
+		item.known++;
+		item.total = (item.total ?? 0) + row.total;
+	}
+}
+
+function rankedModels(tools, live) {
+	const rows = [];
+	if (!tools) return rows;
+	for (const providers of tools.values()) {
+		for (const models of providers.values()) {
+			for (const item of models.values()) rows.push(live ? { ...item } : item);
+		}
+	}
+	return rows.sort((a, b) => (b.total ?? -1) - (a.total ?? -1) || b.count - a.count
+		|| a.tool.localeCompare(b.tool) || a.provider.localeCompare(b.provider) || a.model.localeCompare(b.model));
+}
+
 function select(index, options, mode) {
 	const totalsOnly = mode === 'totals', detail = mode === 'detail';
 	const { from, to, candidates, outcomes, priorStates } = index;
@@ -404,6 +435,7 @@ function select(index, options, mode) {
 	const stateAtBucket = totalsOnly ? null : saved?.stateAtBucket ?? new Map(priorStates);
 	const total = saved?.total ?? accumulator(from, to), groups = saved?.groups ?? new Map();
 	const trend = saved?.trend ?? new Map();
+	let unpriced = saved?.unpriced;
 	const sessions = detail ? saved?.sessions ?? new Map() : null;
 	const events = detail ? saved?.events.slice() ?? [] : null;
 	const errors = detail ? saved?.errors.slice() ?? [] : null;
@@ -445,12 +477,14 @@ function select(index, options, mode) {
 		const evidence = outcomes.get(row);
 		const outcome = evidence?.kind === 'usage' ? 'recovered' : evidence?.kind === 'failed' ? 'failed' : 'unknown';
 		const promptTokens = cacheInput(row);
-		add(total, row, session, outcome, promptTokens);
+		const pricing = pricingStatus(row);
+		add(total, row, session, outcome, promptTokens, pricing);
 		if (totalsOnly) continue;
+		if (pricing === 'unpriced') addUnpricedModel(unpriced ??= new Map(), row);
 		eventCount++;
 		const key = field(row, session, groupBy);
 		if (!groups.has(key)) groups.set(key, accumulator(from));
-		add(groups.get(key), row, session, outcome, promptTokens);
+		add(groups.get(key), row, session, outcome, promptTokens, pricing);
 		if (!point) {
 			if (hour) {
 				const start = row.time - (hour.getMinutes() * 60000 + hour.getSeconds() * 1000 + hour.getMilliseconds());
@@ -461,14 +495,14 @@ function select(index, options, mode) {
 			}
 			trend.set(date, point);
 		}
-		add(point, row, session, outcome, promptTokens, stateAtBucket.get(session)?.kind ?? 'unknown');
+		add(point, row, session, outcome, promptTokens, pricing, stateAtBucket.get(session)?.kind ?? 'unknown');
 		if (detail) {
 			events.push(row);
 			if (row.kind === 'error' || row.kind === 'tool_error') {
 				errors.push({ ...row, recovered: outcome === 'recovered', outcome, evidenceTime: evidence?.time ?? null });
 			}
 			if (!sessions.has(session)) sessions.set(session, accumulator(from));
-			add(sessions.get(session), row, session, outcome, promptTokens);
+			add(sessions.get(session), row, session, outcome, promptTokens, pricing);
 		}
 	}
 	// A later append must not mutate an already displayed report or its currency amounts.
@@ -481,9 +515,9 @@ function select(index, options, mode) {
 		return result;
 	}
 	if (totalsOnly) return snapshot(total);
-	if (live) index.rollup = { bucket, length:candidates.length, total, groups, trend, sessions, stateAtBucket, events, errors };
+	if (live) index.rollup = { bucket, length:candidates.length, total, groups, trend, unpriced, sessions, stateAtBucket, events, errors };
 	const series = map => Array.from(map, ([key, value]) => snapshot(value, {key}));
-	const result = { totals: snapshot(total), groups: series(groups), trend: series(trend) };
+	const result = { totals: snapshot(total), groups: series(groups), trend: series(trend), unpricedModels: rankedModels(unpriced, live) };
 	if (!detail) result.eventCount = eventCount;
 	else {
 		result.events = events;
@@ -573,26 +607,34 @@ const columns = {
 };
 
 export function report(result, format) {
-	const { metadata, totals, groups, trend, comparison } = result;
+	const { metadata, totals, groups, trend, comparison, unpricedModels } = result;
 	const scope = { ...metadata, search: metadata.search ? '已应用（隐藏关键词）' : '无', missing: '未知（JSON 为 null），数值仅合计已知项，区间不含结束时间' };
 	// Export aggregate tables only. No event payloads, session details or free-text queries.
-	if (format === 'json') return JSON.stringify({ metadata: scope, totals, comparison, groups, trend }, null, 2);
+	if (format === 'json') return JSON.stringify({ metadata: scope, totals, comparison, groups, trend, unpricedModels }, null, 2);
 	const span = ({ from, to }) => to === endOfTime && !from ? '全部历史' : `${new Date(from).toLocaleString('zh-CN')} 至 ${new Date(to).toLocaleString('zh-CN')}`;
 	const info = [['区间', span(scope)], ['时区', zone], ['筛选', JSON.stringify(scope.filters)], ['搜索', scope.search],
 		['分组', scope.groupBy], ['粒度', scope.bucket], ['说明', scope.missing]];
 	if (scope.comparisonRange) info.push([scope.compare === 'year' ? '同比' : '环比', span(scope.comparisonRange)]);
 	const header = ['统计项', '名称', ...Object.values(columns)];
+	const keys = Object.keys(columns);
 	const data = [];
 	const types = { actual: '实际', estimated: '估算', subscription: '订阅等价' };
 	function append(label, stats) {
 		const prices = stats.costs.map(c => `${types[c.amountType]} ${c.currency} ${c.amount}`).join(' / ');
-		data.push([label, stats.key ?? '全部', ...Object.keys(columns).map(k => k === 'costs' ? prices || unknown : stats[k] ?? unknown)]);
+		data.push([label, stats.key ?? '全部', ...keys.map(k => k === 'costs' ? prices || unknown : stats[k] ?? unknown)]);
 	}
 	append('合计', totals);
 	if (comparison) append('对比', comparison);
 	for (const group of groups) append('分组', group);
 	for (const point of trend) append('趋势', point);
 	if (format === 'csv') {
+		// Keep a single rectangular data table. Model details are a subset of the current total.
+		header.push('工具', '供应商');
+		for (const line of data) line.push('', '');
+		for (const { tool, provider, model, count, known, total } of unpricedModels) {
+			const stats = { count, known, total, unpriced: count, unpricedKnown: known, unpricedTokens: total, pricingRate: 0 };
+			data.push(['未计价明细', model, ...keys.map(key => stats[key] ?? unknown), tool, provider]);
+		}
 		const cell = value => {
 			const text = String(value).replaceAll('"', '""');
 			return `"${/^\s*[=+@-]/.test(text) ? "'" : ''}${text}"`;
@@ -601,6 +643,12 @@ export function report(result, format) {
 	}
 	if (format !== 'md') throw new RangeError('未知报告格式');
 	const escape = value => String(value).replace(/[\r\n]/g, ' ').replace(/[\\|`*[\]<>]/g, '\\$&');
-	return ['# 用量报告', '', ...info.map(([label, value]) => `- ${label}　${escape(value)}`), '',
-		...[header, header.map(() => '---'), ...data].map(line => `| ${line.map(escape).join(' | ')} |`)].join('\n');
+	const tableRow = line => `| ${line.map(escape).join(' | ')} |`;
+	const lines = ['# 用量报告', '', ...info.map(([label, value]) => `- ${label}　${escape(value)}`), '',
+		...[header, header.map(() => '---'), ...data].map(tableRow)];
+	if (unpricedModels.length) {
+		lines.push('', '## 当前区间未计价明细', '', '| 工具 | 供应商 | 模型 | 已知 Token | 总量已知记录 | 未计价记录 |', '| --- | --- | --- | ---: | ---: | ---: |');
+		for (const row of unpricedModels) lines.push(tableRow([row.tool, row.provider, row.model, row.total ?? unknown, row.known, row.count]));
+	}
+	return lines.join('\n');
 }
