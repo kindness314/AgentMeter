@@ -180,6 +180,30 @@ tr:hover td { background: var(--panel); }
 .empty { margin-top: 28px; border-block: 1px solid var(--border); padding: 36px; justify-content: center; color: var(--muted); }
 #settings > .heading:first-child { margin-top: 0; }
 #sources { margin-top: 16px; }
+.month-notice { font-size: 13px; margin-top: 10px; }
+.budget-view > .heading:first-child { margin-top: 0; }
+.budget-view > .heading:first-child h2 { margin-right: 0; }
+.budget-edit { margin-left: auto; }
+.budget-view > .muted { margin-top: 6px; }
+.budget-view > details { margin: 10px 0; }
+.budget-view .metrics { padding-top: 0; }
+.budget-progress { display: grid; grid-template-columns: minmax(64px, 130px) auto; gap: 3px 8px; align-items: center; }
+.budget-progress progress { width: 100%; height: 10px; accent-color: var(--accent); }
+.budget-progress:has(.warning) progress { accent-color: var(--amber); }
+.budget-progress span { grid-column: 1 / -1; }
+#budget-dialog { width: min(91vw, 560px); }
+#budget-form .heading { margin: 14px 0 10px; }
+.budget-row { display: grid; grid-template-columns: minmax(145px, 2fr) minmax(180px, 3fr) auto; gap: 14px; margin-top: 10px; }
+.budget-row label, .thresholds label { display: grid; grid-template-columns: max-content minmax(0, 1fr); }
+.budget-row input, .thresholds input { min-width: 0; }
+.thresholds { display: grid; gap: 10px; }
+.thresholds label { grid-template-columns: 1fr 38%; }
+#add-limit, #budget-error:not(:empty), #save-budget { margin-top: 12px; }
+#save-budget { margin-left: auto; }
+@media (max-width: 1080px) {
+	nav button { padding-inline: 11px; }
+	header { gap: 16px; }
+}
 #rates:not(:empty) { margin-top: 12px; }
 #rates :is(td, th) { padding-inline: 8px; }
 #rates .line { flex-wrap: nowrap; }
@@ -218,7 +242,8 @@ dialog > .heading { position: sticky; top: 0; z-index: 1; background: var(--bg);
 	.profiles { grid-template-columns: 1fr; gap: 0; }
 	header { gap: 18px; }
 	nav { gap: 0; }
-	nav button { padding: 16px 12px; }
+	nav button { padding: 16px 9px; }
+	.budget-view :is(th, td) { padding-inline: 8px; }
 	main { padding-top: 16px; }
 	.metrics { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px 20px; }
 	.compact.metrics { grid-template-columns: repeat(3, minmax(0, 1fr)); }

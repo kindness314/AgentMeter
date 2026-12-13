@@ -17,6 +17,7 @@
 			<button data-tab="sessions">会话</button>
 			<button data-tab="stats">统计</button>
 			<button data-tab="activity">活跃</button>
+			<button data-tab="budget">预算</button>
 			<button data-tab="errors">错误</button>
 			<button data-tab="evaluation">评估</button>
 			<button data-tab="reports">报告</button>
@@ -57,6 +58,8 @@
 				<button id="toggle-quick" role="switch" aria-checked="false">托盘速览</button>
 				<span class="muted">开启速览后，单击托盘图标即可查看今日用量。</span>
 			</div>
+			<div class="heading"><h2>月度预算与提醒</h2><button id="edit-budget">设置预算与提醒</button></div>
+			<p class="muted">按币种设置每月限额，在“预算”页查看进度和异常用量。只提示，不限制请求。</p>
 			<div class="heading"><h2>本地模型单价</h2><button id="add-rate">添加单价</button></div>
 			<p class="muted">每百万 Token 单价按用量发生时的本地日期匹配。价格变动时点“新增调价”保留旧价，纠正录入错误时点“编辑”。来源金额优先。</p>
 			<div id="rates"></div>
@@ -71,6 +74,22 @@
 		</section>
 		<footer>关闭窗口后可从系统托盘重新打开。要停止后台采集，请在托盘菜单中选择「退出」。</footer>
 	</main>
+	<dialog id="budget-dialog" aria-labelledby="budget-title">
+		<form id="budget-form" autocomplete="off">
+			<div class="heading"><h2 id="budget-title">月度预算与提醒</h2><button type="button" id="cancel-budget">取消</button></div>
+			<p class="muted">每月 1 日按本地时间重新累计。移除限额不会删除历史费用。</p>
+			<div id="limits"></div>
+			<button id="add-limit" type="button" class="link">添加币种预算</button>
+			<div class="heading"><h2>用量提醒阈值</h2></div>
+			<div class="thresholds">
+				<label>今日用量达到近期日均的倍数<input id="spike" type="number" min="1" step="any" required></label>
+				<label>单会话本月累计 Token<input id="sessionTokens" type="number" min="1" step="1" required></label>
+				<label>单会话 60 秒内请求次数<input id="perMinute" type="number" min="2" step="1" required></label>
+			</div>
+			<p id="budget-error" class="warning" role="alert"></p>
+			<div class="line"><button class="primary" id="save-budget">保存设置</button></div>
+		</form>
+	</dialog>
 	<dialog id="rate-dialog" aria-labelledby="rate-title">
 		<form id="rate-form" autocomplete="off">
 			<div class="heading"><h2 id="rate-title">添加单价</h2><button type="button" id="cancel-rate">取消</button></div>

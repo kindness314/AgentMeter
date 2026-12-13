@@ -34,7 +34,7 @@ async function run() {
 	await shown(/1 \/ 2/);
 	const evaluate = script => desktop.win.webContents.executeJavaScript(script);
 	assert.equal(await evaluate('typeof require + ":" + typeof window.monitor.invoke'), "undefined:undefined");
-	assert.equal(await evaluate('document.querySelectorAll("[data-tab]").length'), 8);
+	assert.equal(await evaluate('document.querySelectorAll("[data-tab]").length'), 9);
 	const foreign = new BrowserWindow({ show: false, webPreferences: { preload: path.join(__dirname, "monitor-preload.cjs") } });
 	try {
 		await foreign.loadFile(path.resolve(__dirname, "../web/monitor.html"));
@@ -50,13 +50,30 @@ async function run() {
 	assert.equal(desktop.win.isVisible(), true);
 	console.log("Restored", await evaluate('document.querySelector("#coverage").textContent'));
 	const click = selector => evaluate(`document.querySelector(${JSON.stringify(selector)}).click()`);
-	for (const tab of ["sessions", "stats", "activity", "errors", "evaluation", "reports", "settings"]) {
+	async function toggle(selector) {
+		// A native show/hide event can precede the renderer completing the previous IPC action.
+		const disabled = () => evaluate(`document.querySelector(${JSON.stringify(selector)}).disabled`);
+		for (let i = 0; i < 40 && await disabled(); i++) await delay(50);
+		assert.equal(await disabled(), false, `${selector} must be enabled before clicking`);
+		await click(selector);
+	}
+	for (const tab of ["sessions", "stats", "activity", "budget", "errors", "evaluation", "reports", "settings"]) {
 		await click(`[data-tab="${tab}"]`);
 		assert.equal(await evaluate('document.body.dataset.page'), tab);
 		if (tab === 'activity') {
 			await click('.heatmap button');
 			assert.ok(await evaluate('document.querySelector("#day-dialog").open && !!document.querySelector("#day-body [data-event]")'));
 			await click('#close-day');
+		}
+		if (tab === 'budget') {
+			await shown(/本月预算/);
+			assert.ok(await evaluate('document.querySelector("#query").hidden'));
+			await click('#content .budget-edit');
+			await click('#add-limit');
+			await click('#cancel-budget');
+			await click('#content .budget-edit');
+			assert.equal(await evaluate('document.querySelectorAll("#limits input").length'), 0);
+			await click('#cancel-budget');
 		}
 		if (tab === "reports") {
 			assert.equal(await evaluate('document.querySelector("#format").options.length'), 3);
@@ -110,7 +127,7 @@ async function run() {
 		return win;
 	}));
 	let background = backgrounds[0];
-	await click('#toggle-hud');
+	await toggle('#toggle-hud');
 	const hud = await surface('standard');
 	assert.equal(screen.getDisplayMatching(hud.getBounds()).id,target.id);
 	function backdrop(color) {
@@ -161,26 +178,24 @@ async function run() {
 	await hud.webContents.executeJavaScript('document.querySelector("#restore").click()');
 	for (let i = 0; i < 30 && await docked(); i++) await delay(50);
 	assert.ok(!await docked() && hud.getBounds().width > 250);
-	await click('#toggle-hud');
+	await toggle('#toggle-hud');
 	for (let i=0; i<40 && hud.isVisible(); i++) await delay(50);
 	assert.equal(hud.isVisible(),false);
-	for (let i=0; i<40 && await evaluate('document.getElementById("toggle-hud").disabled'); i++) await delay(50);
 	background.moveTop();
-	await click('#toggle-hud');
+	await toggle('#toggle-hud');
 	for (let i=0; i<40 && !hud.isVisible(); i++) await delay(50);
 	assert.equal(hud.isVisible(),true);
 	backdrop('white');
 	await glassState('bright');
 	for (const win of backgrounds) win.destroy();
-	await click('#toggle-hud');
-	for (let i = 0; i < 30 && await evaluate('document.getElementById("toggle-quick").disabled'); i++) await delay(50);
-	await click('#toggle-quick');
+	await toggle('#toggle-hud');
+	await toggle('#toggle-quick');
 	for (let i = 0; i < 30 && !(await desktop.snapshot()).quick; i++) await delay(100);
 	for (let i = 0; i < 30 && await evaluate('document.getElementById("toggle-hud").disabled'); i++) await delay(50);
 	assert.equal(hud.isVisible(), false);
 	// Bound both windows by the first possible poll after the HUD becomes visible again.
 	const pollDeadline = performance.now() + 3000;
-	await click('#toggle-hud');
+	await toggle('#toggle-hud');
 	assert.equal(await surface('standard'), hud);
 	desktop.win.close();
 	desktop.tray.emit("click");
@@ -229,10 +244,9 @@ async function run() {
 	assert.equal(desktop.win.isVisible(), true);
 	assert.equal(quick.isVisible(), false);
 	await click('[data-tab="settings"]');
-	await click('#toggle-hud');
-	for (let i = 0; i < 30 && await evaluate('document.getElementById("toggle-quick").disabled'); i++) await delay(50);
-	await click('#toggle-quick');
-	console.log('Eight tabs, daily usage, report formats, docking, restore, percentages and filtered navigation passed');
+	await toggle('#toggle-hud');
+	await toggle('#toggle-quick');
+	console.log('Nine tabs, budget cancellation, daily usage, report formats, docking, restore, percentages and filtered navigation passed');
 	await desktop.stop();
 	assert.equal(desktop.tray.isDestroyed(), true);
 	assert.equal(desktop.child.exitCode, 0);

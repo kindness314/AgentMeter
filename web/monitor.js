@@ -1,5 +1,6 @@
 import { activityHistory, analyze, comparisonPeriod, decodePage, prepareHistory, range, report, summarizeHistory } from './analytics.js';
 import * as panel from './monitor-panel.js';
+import { defaults as watchDefaults, monthlyWatch, validatePolicy, watchSpan } from './budget.js';
 import { applyPrices, inclusiveInput, priceBook, supportsRates } from './pricing.js';
 
 const { monitor } = window;
@@ -33,6 +34,7 @@ function decodeEvents(events) {
 	return batch;
 }
 function applyEvents(events) {
+	watch = null;
 	const batch = decodeEvents(events);
 	if (events.append) history.append(batch);
 	else {
@@ -59,6 +61,7 @@ function dateText(ms) {
 	return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
 }
 function period() {
+	if (page === 'budget') return watchSpan();
 	if (preset.value !== 'custom') return range(preset.value);
 	const from = new Date(`${byId('from').value}T00:00:00`);
 	const end = new Date(`${byId('to').value}T00:00:00`);
@@ -68,8 +71,14 @@ function period() {
 function eventRanges(span) {
 	if (!span) return null;
 	if (preset.value === 'all') return undefined;
+	if (page === 'budget') return [span];
 	const comparison = comparisonPeriod(span.from, span.to, query.compare);
-	return comparison ? [span, comparison] : [span];
+	if (comparison) return [span, comparison];
+	if (page === 'overview' && policy !== watchDefaults) {
+		const month = watchSpan();
+		if (span.from > month.from || span.to < month.to) return [span, month];
+	}
+	return [span];
 }
 function setPeriod(value) {
 	preset.value = value;
@@ -168,7 +177,7 @@ function navigate(next, keepGroups = false) {
 	if (page !== 'sessions') previousGroup = null;
 	byId('settings').hidden = page !== 'settings';
 	content.hidden = page === 'settings';
-	byId('query').hidden = content.hidden || !!snapshot?.progress;
+	byId('query').hidden = content.hidden || page === 'budget' || !!snapshot?.progress;
 	panel.resetPages(keepGroups);
 	syncQuery();
 	render();
@@ -286,11 +295,17 @@ function render() {
 		void refresh();
 		return;
 	}
+	const budget = page === 'budget';
+	const overviewAlerts = page === 'overview' && policy !== watchDefaults && !query.compare;
+	if ((budget || overviewAlerts) && (!watch || Date.now() >= watch.nextAt)) watch = monthlyWatch(rows, policy);
 	const summary = page === 'overview' || page === 'stats' || page === 'reports';
 	const activity = page === 'activity';
 	const scope = JSON.stringify([span, query, activity]);
 	// Reuse an open drilldown's aggregates until the selection or the data changes.
-	if (!result || scope !== lastScope || (!activity && !summary && !result.events)) {
+	if (budget) {
+		result = { metadata: span, watch };
+		lastScope = 'budget';
+	} else if (!result || scope !== lastScope || (!activity && !summary && !result.events)) {
 		const read = activity ? activityHistory : summary ? summarizeHistory : analyze;
 		result = read(history, { ...span, ...query });
 		lastScope = scope;
@@ -299,7 +314,9 @@ function render() {
 	const { totals, metadata } = result;
 	if (page === 'reports') parts.push(reportActions());
 	const eventCount = result.events?.length ?? result.eventCount;
-	if (activity) {
+	if (budget) {
+		parts.push(panel.budgetView(result.watch, policy, policyError, editBudget));
+	} else if (activity) {
 		const spanText = preset.value === 'all' ? '全部历史' : `${dateText(span.from)} 至 ${dateText(span.to - 1)}`;
 		parts.push(panel.activityView(result, spanText));
 	} else if (summary) {
@@ -308,6 +325,7 @@ function render() {
 			parts.push(el('div', 'line activity', `运行中 ${totals.active}　异常 ${totals.failed}`,
 				button('查看会话状态', () => navigate('sessions')), button('查看错误记录', () => navigate('errors'))));
 		}
+		if (overviewAlerts) parts.push(panel.budgetNotice(watch, () => navigate('budget')));
 		if (query.compare) parts.push(panel.comparison(result));
 		if (page !== 'overview') parts.push(panel.breakdown(result, value => {
 			setFilter('pricing', value);
@@ -322,7 +340,7 @@ function render() {
 	} else if (page === 'sessions') parts.push(panel.sessions(result, openSession));
 	else if (page === 'errors') parts.push(panel.errors(result, openSession));
 	else if (page === 'evaluation') parts.push(panel.evaluation(result, () => navigate('sessions')));
-	if (!eventCount) {
+	if (!budget && !eventCount) {
 		const empty = activity ? '没有符合条件的用量记录。' : '没有符合条件的事件。';
 		parts.push(el('div', 'empty', snapshot.count ? empty : '本机历史库中暂无事件。',
 			snapshot.count ? button('清除筛选', clearFilters) : button('查看数据源', () => navigate('settings'))));
@@ -399,7 +417,7 @@ async function refresh() {
 		}
 		snapshot = next;
 		const controls = byId('query');
-		const hidden = page === 'settings' || !!next.progress;
+		const hidden = page === 'settings' || page === 'budget' || !!next.progress;
 		if (controls.hidden !== hidden) controls.hidden = hidden;
 		if (next.progress) {
 			if (page !== 'settings') render();
@@ -429,13 +447,80 @@ async function refresh() {
 		// A loading screen or the first record elsewhere can change the view even with no new rows.
 		// Relative periods also roll over at local midnight without new events.
 		if (!lastScope || view !== (next.count ? 'results' : 'empty-library') ||
-			span.from !== result.metadata.from || span.to !== result.metadata.to) render();
+			span.from !== result.metadata.from || span.to !== result.metadata.to ||
+			((page === 'budget' || (page === 'overview' && !query.compare && policy !== watchDefaults)) && watch && Date.now() >= watch.nextAt)) render();
 	} finally {
 		pending = false;
 		if (visible) timer = setTimeout(refresh, again ? 0 : snapshot?.progress ? 500 : 2000);
 		again = false;
 	}
 }
+
+const budgetDialog = byId('budget-dialog');
+const limits = byId('limits');
+const thresholdKeys = ['sessionTokens', 'perMinute', 'spike'];
+const policyKey = 'monitorBudget';
+let policy = watchDefaults, watch, policyError = '';
+try {
+	const stored = localStorage.getItem(policyKey);
+	if (stored !== null) {
+		const parsed = JSON.parse(stored);
+		validatePolicy(parsed);
+		policy = parsed;
+	}
+} catch {
+	policyError = '无法读取原预算，已保留原设置并暂停编辑。用量提醒使用默认阈值。';
+}
+function addLimit(item) {
+	const currency = el('input', 'currency');
+	currency.required = true;
+	currency.maxLength = 3;
+	currency.pattern = '[a-zA-Z]{3}';
+	currency.placeholder = 'CNY / USD';
+	currency.value = item?.currency ?? '';
+	const limit = el('input', 'limit');
+	limit.type = 'number';
+	limit.min = '0';
+	limit.step = 'any';
+	limit.required = true;
+	limit.value = item?.limit ?? '';
+	const remove = button('移除', () => {
+		row.remove();
+		byId('budget-error').textContent = '';
+	});
+	remove.type = 'button';
+	const row = el('div', 'budget-row', el('label', '', '币种', currency), el('label', '', '每月限额', limit), remove);
+	limits.append(row);
+	if (!item) currency.focus();
+}
+function editBudget() {
+	if (policyError) return notify(policyError);
+	limits.replaceChildren();
+	for (const item of policy.budgets) addLimit(item);
+	for (const key of thresholdKeys) byId(key).value = policy[key];
+	byId('budget-error').textContent = '';
+	budgetDialog.showModal();
+	budgetDialog.scrollTop = 0;
+}
+byId('edit-budget').onclick = editBudget;
+byId('cancel-budget').onclick = () => budgetDialog.close();
+byId('add-limit').onclick = () => addLimit();
+byId('budget-form').oninput = byId('budget-form').onchange = () => { byId('budget-error').textContent = ''; };
+byId('budget-form').onsubmit = event => {
+	event.preventDefault();
+	const next = { budgets: Array.from(limits.children, row => ({ currency: row.querySelector('.currency').value.toUpperCase(),
+		limit: row.querySelector('.limit').valueAsNumber })) };
+	for (const key of thresholdKeys) next[key] = byId(key).valueAsNumber;
+	try { validatePolicy(next); }
+	catch (error) { byId('budget-error').textContent = error.message; return; }
+	try { localStorage.setItem(policyKey, JSON.stringify(next)); }
+	catch { byId('budget-error').textContent = '无法保存预算，请检查本地存储权限和空间。'; return; }
+	policy = next;
+	watch = null;
+	budgetDialog.close();
+	render();
+	notify('已保存每月预算与提醒阈值。');
+};
 
 const rateDialog = byId('rate-dialog');
 const rateKey = 'monitorPrices';
@@ -503,6 +588,7 @@ function saveRates(next) {
 	rules = next;
 	book = nextBook;
 	applyPrices(rows, book);
+	watch = null;
 	history = prepareHistory(rows);
 	lastScope = undefined;
 	filterValues = null;
@@ -600,6 +686,7 @@ for (const [name, toggle] of [['hud', monitor.toggleHud], ['quick', monitor.togg
 	});
 }
 monitor.onFilter(tool => {
+	budgetDialog.close();
 	rateDialog.close();
 	byId('event-dialog').close();
 	byId('day-dialog').close();

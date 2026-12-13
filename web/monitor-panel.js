@@ -243,16 +243,81 @@ export function comparison(result) {
 		table('区间对比', ['区间', 'Token 总量', '请求', '主会话', '子任务', '请求错误率', cacheTitle, ...costHeaders],
 			[result.totals, previous].map((stats, i) => [i ? title : '当前区间', ...[stats.total, stats.requests, stats.sessions, stats.children].map(v => numeric(num(v))), numeric(rate(stats.errorRate)), cacheCell(stats), ...costCells(stats)])));
 }
+const budgetStatus = { unset: '未设限额', empty: '暂无计价', ok: '预算内', near: '已用八成以上', forecast: '预计超支', reached: '已达限额', over: '已超支' };
+const alertTitle = { spike: '今日用量突增', session: '高消耗会话', burst: '高频请求' };
+const budgetWarning = cost => ['over', 'reached', 'forecast', 'near'].includes(cost.status);
+const amountText = amount => amount == null ? '—' : money.format(amount);
+
+export function budgetNotice(watch, open) {
+	const warnings = watch.costs.filter(budgetWarning).map(cost => `${cost.currency} ${budgetStatus[cost.status]}`);
+	if (watch.alerts.length) warnings.push(`${num(watch.alerts.length)} 项用量提醒`);
+	const line = el('div', 'line month-notice', el('span', 'muted', '本月 · 全部工具'));
+	if (warnings.length) line.append(el('span', 'warning', warnings.join(' · ')));
+	line.append(button('查看预算与提醒', open));
+	return line;
+}
+
+function budgetRow(cost) {
+	const progress = el('div', 'budget-progress');
+	if (cost.limit && cost.count) {
+		const bar = el('progress');
+		bar.max = cost.limit;
+		bar.value = cost.spent;
+		bar.setAttribute('aria-label', `${cost.currency} 预算使用率`);
+		progress.append(bar, rate(cost.spent / cost.limit));
+	}
+	progress.append(el('span', budgetWarning(cost) ? 'warning' : 'muted', budgetStatus[cost.status]));
+	return [cost.currency, numeric(amountText(cost.limit)), numeric(amountText(cost.count ? cost.spent : null)), progress,
+		numeric(cost.remaining < 0 ? el('span', 'warning', amountText(cost.remaining)) : amountText(cost.remaining)),
+		...[cost.daily, cost.forecast].map(value => numeric(value == null ? '—' : amountText(Number(value.toPrecision(6)))))];
+}
+
+function alertRow(alert) {
+	const { kind, events, value } = alert;
+	const first = events[0];
+	const scope = kind === 'spike' ? '全部工具' : `${display('tool', first.tool)} · ${first.session} · ${first.instance}`;
+	const detail = kind === 'spike' ? `${num(value)} Token · 日均的 ${num(value / alert.baseline)} 倍`
+		: kind === 'burst' ? `60 秒内 ${num(value)} 次` : `本月 ${num(value)} Token`;
+	const label = alertTitle[kind];
+	return [button(label, () => openRecords(label, events)), clipped(scope), detail, time(events.at(-1).time)];
+}
+
+export function budgetView(watch, policy, error, edit) {
+	const month = new Date(watch.from);
+	const root = el('section', 'budget-view', heading('本月预算', el('span', 'muted', `${month.getFullYear()} 年 ${month.getMonth() + 1} 月 · 本地时间 · 全部工具`),
+		button('设置预算与提醒', edit, 'budget-edit')));
+	if (error) root.append(el('p', 'warning', error));
+	if (watch.costs.length) {
+		root.append(table('月度预算', ['币种', '月限额', '已用', '预算进度', '剩余', '日均', '月底预计'], watch.costs.map(budgetRow)));
+		const breakdown = el('details', '', el('summary', '', '费用构成'));
+		breakdown.append(table('预算费用构成', ['币种', '实际金额', '估算金额', '已计入记录'], watch.costs.map(cost => [cost.currency,
+			numeric(amountText(cost.actual)), numeric(amountText(cost.estimated)), numeric(num(cost.count))])));
+		root.append(breakdown);
+	} else root.append(note('本月暂无可计入的金额。可以先设置预算，或在设置页补充模型单价。'));
+	root.append(el('p', 'muted', `计入 ${num(watch.count - watch.unpriced - watch.subscriptions)} / ${num(watch.count)} 条用量（实际金额、来源及本地估算）。排除`,
+		el('span', watch.unpriced ? 'warning' : '', `未计价 ${num(watch.unpriced)} 条`), `、订阅等价 ${num(watch.subscriptions)} 条。`),
+		note(`日均按本月已过 ${watch.elapsed} 天（含今天）计算，月底预计按 ${watch.days} 天推算。缺失记录可能导致低估。`),
+		heading('用量提醒', el('span', 'muted', '仅在面板提示，不限制请求')),
+		pairs([['今日已知 Token', num(watch.todayTotal)], ['近期日均 Token', num(watch.baseline)], ['基准样本', `${watch.sampleDays} / 7 天`],
+			['本月提醒', num(watch.alerts.length)]], 'metrics compact'));
+	if (watch.alerts.length) root.append(list('用量提醒', ['查看记录', '工具 · 会话 · 实例', '触发依据', '最后记录'], watch.alerts, alertRow, 10));
+	else root.append(note('本月暂无达到阈值的用量记录。'));
+	root.append(note(`今日已知 Token 达到前 7 天活跃日日均的 ${num(policy.spike)} 倍时提示。基准仅含总量完整且大于零的日期，至少需要 3 天。`),
+		note(`单会话本月累计达到 ${num(policy.sessionTokens)} Token，或任意 60 秒内达到 ${num(policy.perMinute)} 次请求（含请求错误）时提示。高频仅列最密集的一段。`));
+	return root;
+}
+
 const weekLabels = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'];
 const hourLabels = Array.from({ length: 24 }, (_, i) => String(i).padStart(2, '0') + ':00');
 const activityText = (label, bin) => `${label} · ${num(bin.count)} 条用量 · 已知 Token ${num(bin.total)} · 总量已知 ${num(bin.known)} 条`;
 let activityYear, activityUnit = 'total';
 
-function openDay(day) {
+function openRecords(label, rows, daily = false) {
 	const dialog = document.getElementById('day-dialog');
-	pages.delete('当日用量');
-	document.getElementById('day-title').textContent = `${day.key} · ${num(day.count)} 条用量`;
-	document.getElementById('day-body').replaceChildren(events(day.events, '当日用量'));
+	const title = daily ? '当日用量' : label;
+	pages.delete(title);
+	document.getElementById('day-title').textContent = `${label} · ${num(rows.length)} 条${daily ? '用量' : '记录'}`;
+	document.getElementById('day-body').replaceChildren(events(rows, title));
 	dialog.showModal();
 	dialog.scrollTop = 0;
 }
@@ -284,7 +349,7 @@ function heatmap(year, scope) {
 		}
 		const value = day[activityUnit];
 		const level = value == null ? 'unknown' : value === 0 ? 'zero' : Math.ceil(4 * Math.sqrt(value / peak));
-		const cell = button('', () => openDay(day), `heat-cell heat-${level}`);
+		const cell = button('', () => openRecords(day.key, day.events, true), `heat-cell heat-${level}`);
 		cell.id = `day-${day.key}`;
 		cell.title = activityText(day.key, day);
 		cell.setAttribute('aria-label', cell.title);
