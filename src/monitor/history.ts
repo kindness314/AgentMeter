@@ -16,6 +16,49 @@ export interface History {
 	markSuccess(source: Registration, time: number): void;
 }
 
+// The HUD needs per-tool totals and prior state for today's sessions, never the full event stream.
+function prepareOverview(db: Database) {
+	db.exec("CREATE INDEX IF NOT EXISTS events_by_time ON events(time)");
+	const counts = ['count','known','errorCount','sessions','children','unknownSessions','active','failed'] as const;
+	const usage = ['total','input','output'] as const;
+	type Metrics = Record<typeof counts[number], number> & Record<typeof usage[number], number | null>;
+	const groupsInRange = db.query<Metrics & {key:string}, [number,number]>(`
+		WITH daily AS (
+			SELECT tool, instance, session, min(time) AS first,
+				count(*) FILTER (WHERE kind='usage') AS n,
+				count(total) FILTER (WHERE kind='usage') AS known,
+				count(*) FILTER (WHERE kind='error') AS errors,
+				sum(total) FILTER (WHERE kind='usage') AS tokens,
+				sum(input) FILTER (WHERE kind='usage') AS input,
+				sum(output) FILTER (WHERE kind='usage') AS output
+			FROM events WHERE time>=?1 AND time<?2 GROUP BY tool,instance,session
+		), evidence AS MATERIALIZED (
+			SELECT d.*,
+				(SELECT max(CASE WHEN origin='child' THEN 3 WHEN origin='main' THEN 2
+					WHEN parent IS NOT NULL THEN 1 ELSE 0 END) FROM events e
+					WHERE e.tool=d.tool AND e.instance=d.instance AND e.session=d.session AND e.time<?2) AS role,
+				(SELECT kind FROM events e WHERE e.tool=d.tool AND e.instance=d.instance AND e.session=d.session
+					AND e.time<?2 AND kind IN ('active','waiting','completed','exited','failed','unknown')
+					ORDER BY time DESC,id DESC LIMIT 1) AS state
+			FROM daily d
+		)
+		SELECT tool AS key, sum(n) AS count, sum(known) AS known, sum(errors) AS errorCount,
+			sum(tokens) AS total, sum(input) AS input, sum(output) AS output,
+			sum(role=2) AS sessions, sum(role IN (1,3)) AS children, sum(role=0) AS unknownSessions,
+			count(*) FILTER (WHERE state='active') AS active, count(*) FILTER (WHERE state='failed') AS failed
+		FROM evidence GROUP BY tool ORDER BY min(first),tool`);
+	return (from:number,to:number) => {
+		const groups = groupsInRange.all(from,to);
+		const totals: Metrics = {count:0,known:0,errorCount:0,sessions:0,children:0,unknownSessions:0,active:0,failed:0,
+			total:null,input:null,output:null};
+		for (const group of groups) {
+			for (const key of counts) totals[key] += group[key];
+			for (const key of usage) if (group[key] != null) totals[key] = (totals[key] ?? 0) + group[key];
+		}
+		return {groups,totals};
+	};
+}
+
 export function openHistory(path: string) {
 	const db = new Database(path);
 	try {
@@ -62,7 +105,8 @@ export function openHistory(path: string) {
 			"SELECT offset FROM positions WHERE tool=? AND instance=? AND stream=? AND generation=?");
 		const position = (s: StreamKey) => cursor.get(...streamArgs(s))?.offset ?? 0;
 		const advance = db.query("INSERT OR REPLACE INTO positions VALUES (?,?,?,?,?)");
-		const lookup = db.query<UsageEvent, [string, string, string, string]>(
+		type EventKey = [string, string, string, string];
+		const lookup = db.query<HistoryRow, EventKey>(
 			"SELECT * FROM events WHERE tool=? AND instance=? AND session=? AND id=?");
 		const event = (s: StreamKey, session: string, id: string) => lookup.get(s.tool, s.instance, session, id);
 		const insert = db.query(`INSERT INTO events VALUES (?,?,?,?,${fields.map(() => "?").join(",")}) ON CONFLICT DO NOTHING`);
@@ -72,6 +116,10 @@ export function openHistory(path: string) {
 			WHERE tool=? AND instance=? AND session=? AND id=?`);
 		const settle = db.query(`UPDATE events SET ${fields.map(k => `${k}=coalesce(?,${k})`).join(",")}
 			WHERE tool=? AND instance=? AND session=? AND id=?`);
+		// Single renderer. Keep only newly inserted keys between reads. Updates, long absences
+		// and lost replies require a complete snapshot rather than an ambiguous merge.
+		let additions: EventKey[] | undefined;
+		let sequence = 0;
 		const appendBatch = db.transaction((s: StreamKey, batch: Batch, allowEnrichment = false) => {
 			const current = position(s);
 			let changed = false;
@@ -85,6 +133,7 @@ export function openHistory(path: string) {
 						row.total ?? null, row.input ?? null, row.output ?? null);
 					if (match && (match.id === row.id || !event(s,row.session,row.id))) {
 						restore.run(row.id,...values,s.instance,row.session,match.id);
+						additions = undefined;
 						forget.run(s.instance,row.session,row.time,match.id);
 						changed = true;
 						continue;
@@ -92,6 +141,8 @@ export function openHistory(path: string) {
 				}
 				if (batch.from === current && insert.run(s.tool, s.instance, row.session, row.id, ...values).changes) {
 					if (index && row.kind === "usage") remember.run(s.instance,row.session,row.time,row.id);
+					if (additions && additions.length >= 4096) additions = undefined;
+					additions?.push([s.tool,s.instance,row.session,row.id]);
 					changed = true;
 					continue;
 				}
@@ -101,6 +152,7 @@ export function openHistory(path: string) {
 					(row.kind === 'unknown' || row.kind === 'usage') && (!old.request || !row.request || old.request === row.request)) {
 					if (row.kind === 'usage' && (old.kind === 'unknown' || (old.total == null && row.total != null))) {
 						settle.run(...values, s.tool, s.instance, row.session, row.id);
+						additions = undefined;
 						changed = true;
 					}
 					continue;
@@ -110,6 +162,7 @@ export function openHistory(path: string) {
 				}
 				if (allowEnrichment && fields.some((k, i) => old[k] == null && values[i] != null)) {
 					enrich.run(...values, s.tool, s.instance, row.session, row.id);
+					additions = undefined;
 					changed = true;
 				}
 			}
@@ -119,7 +172,7 @@ export function openHistory(path: string) {
 		const checkpoint = db.query<Checkpoint, [string, string, string]>(`SELECT generation, stamp, anchor, offset
 			FROM checkpoints JOIN positions USING(tool,instance,stream,generation) WHERE tool=? AND instance=? AND stream=?`);
 		const save = db.query("INSERT OR REPLACE INTO checkpoints VALUES (?,?,?,?,?,?)");
-		const record = db.transaction((s: StreamKey, batch: Batch, stamp: string, anchor: string) => {
+		const saveBatch = db.transaction((s: StreamKey, batch: Batch, stamp: string, anchor: string) => {
 			const changed = appendBatch(s, batch, true);
 			save.run(...streamArgs(s), stamp, anchor);
 			db.run("DELETE FROM positions WHERE tool=? AND instance=? AND stream=? AND generation<>?", streamArgs(s));
@@ -127,12 +180,28 @@ export function openHistory(path: string) {
 		});
 		const earliest = db.query<{ time: number | null }, [string, string, string]>(
 			"SELECT min(time) AS time FROM events WHERE tool=? AND instance=? AND session=? AND kind IN ('usage','error')");
-		const rows = db.query<HistoryRow, []>("SELECT * FROM events");
+		const rows = db.query<HistoryRow, []>("SELECT * FROM events ORDER BY tool,instance,session,id");
+		function* inserted(keys: EventKey[]) {
+			for (const key of keys) yield lookup.get(...key)!;
+		}
 		const roots = db.query<Registration, []>("SELECT * FROM roots");
 		const success = db.query<{ time: number }, [string, string]>("SELECT time FROM successes WHERE tool=? AND instance=?");
 		return {
-			appendBatch, event, position, record, summary: () => totals.get()!, events: () => rows.all(),
-			iterate: () => rows.iterate(),
+			appendBatch(s: StreamKey, batch: Batch) {
+				try { return appendBatch(s,batch); }
+				catch (error) { additions = undefined; throw error; }
+			},
+			event, position, summary: () => totals.get()!, events: () => rows.all(),
+			record(s: StreamKey, batch: Batch, stamp: string, anchor: string) {
+				try { return saveBatch(s, batch, stamp, anchor); }
+				catch (error) { additions = undefined; throw error; }
+			},
+			sync(previous?: number) {
+				const delta = previous === sequence ? additions : undefined;
+				additions = [];
+				return {cursor:++sequence, append:!!delta, rows:delta ? inserted(delta) : rows.iterate()};
+			},
+			overview: prepareOverview(db),
 			firstUsage: (s: StreamKey, session: string) => earliest.get(s.tool, s.instance, session)!.time,
 			checkpoint: (s: StreamKey) => checkpoint.get(s.tool, s.instance, s.stream),
 			registrations: () => roots.all(),

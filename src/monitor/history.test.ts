@@ -2,6 +2,8 @@ import { Database } from "bun:sqlite";
 import { afterEach, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { openHistory } from "./history";
+import { analyze } from "../../web/analytics.js";
+import { summarize } from "../../desktop/monitor-hud.cjs";
 
 mkdirSync(".tmp", { recursive: true });
 const roots: string[] = [];
@@ -64,6 +66,74 @@ test("a migrated source fills missing dimensions without downgrading or double-c
 	expect(db.summary()).toEqual({ count: 2, known: 1, total: 12 });
 	expect(() => db.record({ ...key, stream: "bad" }, { from: 0, to: 1, events: [{ ...first, total: 15 }] }, "d", "")).toThrow("conflict");
 	db.close();
+});
+
+test("daily surface matches full analytics across midnight, instance aliases, unknown costs and equal-time status changes", () => {
+	const db = openHistory(file());
+	const from = new Date(2026, 2, 8).getTime(), to = new Date(2026, 2, 9).getTime();
+	const snapshot = {status:"active",sources:[]};
+	try {
+		const batch = [
+			{session:"same",id:"before",kind:"active",time:from-1,origin:"main"},
+			{session:"same",id:"request",kind:"usage",time:from,input:3,output:5,total:8},
+			{session:"same",id:"tomorrow",kind:"failed",time:to,origin:"child"},
+			{session:"child",id:"parent",kind:"session",time:from-50,parent:"same"},
+			{session:"child",id:"a",kind:"completed",time:from+5},
+			{session:"child",id:"b",kind:"failed",time:from+5},
+			{session:"child",id:"err",kind:"error",time:from+6,total:1234},
+			{session:"child",id:"tool",kind:"tool_error",time:from+7},
+			{session:"hidden",id:"old",kind:"usage",time:from-1,total:999},
+		];
+		db.appendBatch(stream,{from:0,to:1,events:batch});
+		db.appendBatch({...stream,instance:"i2"},{from:0,to:1,events:[{session:"same",id:"x",kind:"usage",time:to-1,total:0,origin:"main",parent:"fork"}]});
+		db.appendBatch({...stream,tool:"cursor"},{from:0,to:1,events:[{session:"s",id:"unknown",kind:"usage",time:from,total:null}]});
+		for (const period of [{from,to},{from:to,to:to+1},{from:to+1,to:to+2}]) {
+			const expected = summarize(snapshot,analyze(db.events(),period));
+			const actual = summarize(snapshot,db.overview(period.from,period.to));
+			expect(actual).toEqual(expected);
+		}
+	} finally { db.close(); }
+});
+
+test("history sync sends new rows once, reloads on cursor loss and replaces corrected values", () => {
+	const db = openHistory(file());
+	const key = {...stream,tool:"claude"};
+	try {
+		db.record(key,{from:0,to:1,events:[first]},"a","");
+		const initial = db.sync();
+		expect([...initial.rows]).toEqual(db.events());
+		db.record(key,{from:1,to:2,events:[child]},"b","");
+		const delta = db.sync(initial.cursor);
+		expect(delta.append).toBe(true);
+		expect([...delta.rows].map(row=>row.id)).toEqual([child.id]);
+		const stale = db.sync(initial.cursor);
+		expect(stale.append).toBe(false);
+		expect([...stale.rows]).toEqual(db.events());
+		db.record(key,{from:2,to:3,events:[{...child,total:22}]},"c","");
+		const corrected = db.sync(stale.cursor);
+		expect(corrected.append).toBe(false);
+		expect([...corrected.rows].map(row=>row.total).sort()).toEqual([12,22]);
+		expect(() => db.record(key,{from:3,to:4,events:[zero,{...first,kind:"failed"}]},"d","")).toThrow("conflict");
+		const next = db.sync(corrected.cursor);
+		expect([...next.rows]).toEqual(next.append ? [] : db.events());
+		expect(db.summary().count).toBe(2);
+	} finally { db.close(); }
+});
+
+test("a panel hidden during a large import reloads a complete snapshot", () => {
+	const db = openHistory(file());
+	try {
+		db.appendBatch(stream,a);
+		const initial = db.sync();
+		expect([...initial.rows]).toHaveLength(2);
+		const imported = Array.from({length:4097},(_,i)=>({...zero,id:`import-${i}`}));
+		db.appendBatch(stream,{from:2,to:4099,events:imported});
+		const result = db.sync(initial.cursor);
+		expect(result.append).toBe(false);
+		const all = [...result.rows];
+		expect(all).toHaveLength(4099);
+		expect(all.some(row=>row.id === first.id && row.total === 12)).toBe(true);
+	} finally { db.close(); }
 });
 
 test("v2 upgrade retains usage and source offsets", () => {

@@ -88,7 +88,7 @@ export function startMonitor(path: string, catalog: Catalog) {
 		return true;
 	}
 	return {
-		refresh, add, remove, events: history.events, iterate: history.iterate,
+		refresh, add, remove, events: history.events, sync: history.sync, overview: history.overview,
 		async rebuild() { await refresh(true); return !reports.some(r => r.status === "failed"); },
 		snapshot() {
 			const status = reports.some(r => r.status === "failed") ? "failed" : reports.some(r => r.status === "active") ? "active" : "empty";

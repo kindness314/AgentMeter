@@ -42,7 +42,7 @@ async function inspect(win) {
 	for (let i = 0; i < 80 && !/14 \/ 14/.test(await read()); i++) await delay(100);
 	assert.match(await read(), /14 \/ 14/);
 	assert.equal(await evaluate('document.querySelector("#total").textContent'), '9,450');
-	assert.equal(await evaluate('window.monitor.events().then(rows=>JSON.stringify(rows).includes("DO_NOT_FORWARD"))'), false);
+	assert.equal(await evaluate('window.monitor.events().then(result=>JSON.stringify(result.rows).includes("DO_NOT_FORWARD"))'), false);
 	fs.writeFileSync(path.resolve(__dirname, "../.tmp/monitor-overview.png"), (await win.webContents.capturePage()).toPNG());
 	await click('[data-group="omp"]');
 	await click('[data-session]');
@@ -56,6 +56,18 @@ async function inspect(win) {
 	assert.equal(await evaluate('document.documentElement.scrollWidth <= innerWidth'), true);
 	fs.writeFileSync(path.resolve(__dirname, "../.tmp/monitor-small.png"), (await win.webContents.capturePage()).toPNG());
 	console.log("Native samples, usage coverage, total, privacy, event drilldown and compact layout verified");
+	await click('#reset');
+	const file = path.join(root,'.pi','agent','sessions','6.jsonl');
+	const append = id => fs.appendFileSync(file,JSON.stringify({type:'message',id,timestamp:new Date().toISOString(),message:{role:'assistant',usage:{input:4,output:6}}})+'\n');
+	async function total(expected) {
+		for (let i=0; i<80 && !(await read()).includes(expected); i++) await delay(100);
+		assert.equal(await evaluate('document.querySelector("#total").textContent'),expected);
+	}
+	append('added-after-cursor-loss');
+	await total('9,460');
+	append('added-incrementally');
+	await total('9,470');
+	console.log('Cursor recovery and live incremental totals verified');
 	app.quit();
 }
 app.once("browser-window-created", (_, win) => inspect(win).catch(error => { console.error(error); app.exit(1); }));

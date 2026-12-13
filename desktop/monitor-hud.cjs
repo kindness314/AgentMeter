@@ -41,7 +41,7 @@ function summarize(snapshot, result) {
 	return {status:snapshot.status, ...stats(result.totals), tools:[...rows.values()]};
 }
 
-function createSurfaces({snapshot,events,open,settings,save}) {
+function createSurfaces({snapshot,overview,open,settings,save}) {
 	const {BrowserWindow,ipcMain,screen} = require('electron');
 	const file = path.join(__dirname,'../web/monitor-hud.html');
 	const url = pathToFileURL(file).href;
@@ -59,11 +59,12 @@ function createSurfaces({snapshot,events,open,settings,save}) {
 	}
 	async function today() {
 		const current = await snapshot();
-		const {range,analyze} = await import('../web/analytics.js');
+		const {range} = await import('../web/analytics.js');
 		const period = range('today');
-		if (!cache || cache.revision !== current.revision || cache.from !== period.from) {
-			const {totals,groups} = analyze(await events(),{...period,groupBy:'tool'});
-			cache = {revision:current.revision, from:period.from, totals, groups};
+		if (!cache || cache.revision !== current.revision || cache.from !== period.from || cache.to !== period.to) {
+			const result = await overview(period);
+			if (!result) return summarize({...current,status:'stopped'}, {groups:[]});
+			cache = {revision:current.revision, ...period, totals:result.totals, groups:result.groups};
 		}
 		return summarize(current,cache);
 	}

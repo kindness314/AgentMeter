@@ -8,6 +8,9 @@ function parse(line: string) {
 	if (!input || typeof input !== "object" || Array.isArray(input)) return;
 	const count = Object.keys(input).length;
 	if (count === 1 && ["snapshot", "shutdown", "events", "rebuild"].includes(input.type)) return input;
+	if (count === 2 && input.type === "events" && Number.isSafeInteger(input.cursor) && input.cursor > 0) return input;
+	if (count === 3 && input.type === "overview" && Number.isSafeInteger(input.from) && Number.isSafeInteger(input.to)
+		&& input.from >= 0 && input.to > input.from) return input;
 	if (count !== 3 || typeof input.tool !== "string") return;
 	if (input.type === "add" && typeof input.root === "string" && !input.root.includes("\0")) return input;
 	if (input.type === "remove" && typeof input.instance === "string") return input;
@@ -34,9 +37,12 @@ export async function serve(path: string, catalog: Catalog) {
 				await initial;
 				if (request.type === "snapshot") {
 					console.log(JSON.stringify({ type: "summary", ...monitor.snapshot() }));
+				} else if (request.type === "overview") {
+					console.log(JSON.stringify({type:"overview", ...monitor.overview(request.from, request.to)}));
 				} else if (request.type === "events") {
 					const rows = [];
-					for (const row of monitor.iterate()) {
+					const response = monitor.sync(request.cursor);
+					for (const row of response.rows) {
 						rows.push(row);
 						if (rows.length === 512) {
 							console.log(JSON.stringify({ type: "page", rows }));
@@ -44,7 +50,7 @@ export async function serve(path: string, catalog: Catalog) {
 						}
 					}
 					if (rows.length) console.log(JSON.stringify({ type: "page", rows }));
-					console.log('{"type":"end"}');
+					console.log(JSON.stringify({ type:"end", append:response.append, cursor:response.cursor }));
 				} else {
 					let ok = false;
 					try {

@@ -40,7 +40,18 @@ try {
     $rejected = $false
     try { & $installer -InstallRoot $target -ShortcutDirectory "$root\missing" } catch { $rejected = $true }
     if (!$rejected -or (Get-Content $exe) -ne 'v1') { throw 'Shortcut failure did not restore previous version' }
-    Install-Fixture
+    # A closing process can still hold a child file without FILE_SHARE_DELETE.
+    $handle = [IO.File]::OpenRead($exe)
+    $release = [PowerShell]::Create()
+    try {
+        [void]$release.AddScript('param($file) Start-Sleep -Milliseconds 500; $file.Dispose()').AddArgument($handle)
+        $pending = $release.BeginInvoke()
+        Install-Fixture
+        $release.EndInvoke($pending)
+    } finally {
+        $handle.Dispose()
+        $release.Dispose()
+    }
     if ((Get-Content $exe) -ne 'v2' -or (Test-Path "$target\current\obsolete.dll")) { throw 'Upgrade failed' }
     if ((Get-Content $history) -ne 'synthetic history') { throw 'History changed' }
     Write-Output 'Sandbox installation, shortcut, rejected upgrade and history retention passed.'

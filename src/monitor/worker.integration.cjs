@@ -11,6 +11,8 @@ execFileSync("bun", ["src/monitor/testing/seed.ts", file]);
 const routes = ["model", "setting", "settings", "role", "agent-model", "agent-disabled", "agent-settings", "refresh-models",
 	"models/override", "models/add", "providers/upsert", "session-refresh/events", "session-refresh/result", "config"];
 const invalid = [...routes.map(route => JSON.stringify({ type: `/api/${route}` })), "{", "null", "X".repeat(6000),
+	'{"type":"overview","from":0,"to":-1}', '{"type":"overview","from":"0","to":100}',
+	'{"type":"events","cursor":-1}', '{"type":"events","cursor":"1"}',
 	JSON.stringify({ type: "shutdown", path: "PRIVATE" })];
 for (const shutdown of [false, true]) {
 	const lines = [...invalid, '{"type":"snapshot"}'];
@@ -34,11 +36,18 @@ const timestamp = 1700000000000;
 const rows = [{type:'session',timestamp,id:'paged'}, ...Array.from({length:1024}, (_,i) => ({type:'message',timestamp,id:`p${i}`,message:{role:'assistant',usage:{input:i,output:1}}}))];
 writeFileSync(resolve(sessions,'paged.jsonl'),rows.map(row=>JSON.stringify(row)+'\n').join(''));
 const result = spawnSync(resolve('.tmp/monitor-worker.exe'),[file],{cwd:dir,encoding:'utf8',timeout:10000,maxBuffer:2*1024*1024,
-	input:'{"type":"events"}\n{"type":"shutdown"}\n',env:{PATH:dir,HOME:dir,USERPROFILE:dir,TEMP:dir,TMP:dir,SystemRoot:process.env.SystemRoot}});
+	input:`{"type":"overview","from":${timestamp},"to":${timestamp+1}}\n{"type":"events"}\n{"type":"events","cursor":1}\n{"type":"shutdown"}\n`,
+	env:{PATH:dir,HOME:dir,USERPROFILE:dir,TEMP:dir,TMP:dir,SystemRoot:process.env.SystemRoot}});
 assert.ifError(result.error);
 assert.equal(result.status,0);
 const pages = result.stdout.trim().split(/\r?\n/).map(line=>JSON.parse(line));
-assert.deepEqual(pages.map(p=>p.type),['ready','page','page','page','end','stopped']);
+assert.deepEqual(pages.map(p=>p.type),['ready','overview','page','page','page','end','end','stopped']);
+assert.deepEqual(pages[5], {type:'end',append:false,cursor:1});
+assert.deepEqual(pages[6], {type:'end',append:true,cursor:2});
+assert.equal(pages[1].totals.total,524800);
+assert.equal(pages[1].groups[0].key,'pi');
+assert.equal(pages[1].groups[0].sessions,1);
+assert.ok(!JSON.stringify(pages[1]).includes('paged'));
 const usage = pages.flatMap(p=>p.rows ?? []).filter(row=>row.session==='paged' && row.kind==='usage');
 assert.equal(new Set(usage.map(row=>row.id)).size,1024);
 assert.equal(usage.reduce((sum,row)=>sum+row.total,0),524800);

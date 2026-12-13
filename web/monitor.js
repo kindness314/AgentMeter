@@ -21,6 +21,14 @@ let page = 'overview';
 let rows = [];
 let snapshot;
 let revision;
+let cursor;
+const eventKeys = ['tool','instance','session','id'];
+function eventOrder(a, b) {
+	for (const key of eventKeys) {
+		if (a[key] !== b[key]) return a[key] < b[key] ? -1 : 1;
+	}
+	return 0;
+}
 let result;
 let lastScope;
 let previousGroup;
@@ -286,7 +294,7 @@ async function refresh() {
 		let next, events;
 		try {
 			next = await monitor.snapshot();
-			if (next.status !== 'stopped' && (!snapshot || next.revision !== revision)) events = await monitor.events();
+			if (next.status !== 'stopped' && (!snapshot || next.revision !== revision)) events = await monitor.events(cursor);
 		} catch {
 			showStatus('stopped');
 			return;
@@ -297,7 +305,15 @@ async function refresh() {
 		for (const name of ['hud', 'quick']) byId(`toggle-${name}`).setAttribute('aria-checked', String(next[name]));
 		snapshot = next;
 		if (events) {
-			rows = events;
+			if (!events.append) rows = events.rows;
+			else if (events.rows.length) {
+				// contextBridge freezes the original snapshot. Copy its references only on the first append.
+				if (Object.isFrozen(rows)) rows = rows.concat(events.rows);
+				else rows.push(...events.rows);
+				// Keep same-timestamp state evidence in the same order as a fresh database read.
+				rows.sort(eventOrder);
+			}
+			cursor = events.cursor;
 			revision = next.revision;
 			filterValues = null;
 			if (!filters.hidden) syncQuery();

@@ -41,15 +41,15 @@ function connect(command) {
 			return;
 		}
 		queue.shift();
-		if (message.type === "summary") pending.resolve(message);
-		else if (message.type === "end") pending.resolve(pending.rows);
+		if (message.type === "summary" || message.type === "overview") pending.resolve(message);
+		else if (message.type === "end") pending.resolve({rows:pending.rows,append:message.append,cursor:message.cursor});
 		else pending.resolve(message.ok ?? pending.fallback);
 	});
 	function request(type, fields = {}) {
-		const fallback = type === "snapshot" ? { status: "stopped", sources: [] } : type === "events" ? [] : false;
+		const fallback = type === "snapshot" ? { status: "stopped", sources: [] } : false;
 		if (failed) return Promise.resolve(fallback);
-		const current = queue.find(item => item.type === type);
-		if (current && (type === "snapshot" || type === "events")) return current.promise;
+		const current = type === "snapshot" && queue.find(item => item.type === type);
+		if (current) return current.promise;
 		const item = { ...Promise.withResolvers(), type, fallback, rows: [] };
 		queue.push(item);
 		child.stdin.write(JSON.stringify({ type, ...fields }) + "\n");
@@ -120,8 +120,11 @@ async function startDesktop(directory, command = file => [worker, file]) {
 		win.removeMenu();
 		win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
 		win.webContents.on("will-navigate", event => event.preventDefault());
-		const events = () => connection.request("events");
-		surfaces = createSurfaces({ snapshot, events, settings, save, open(tool) {
+		const events = cursor => {
+			if (cursor !== undefined && (!Number.isSafeInteger(cursor) || cursor < 1)) return false;
+			return connection.request("events", {cursor});
+		};
+		surfaces = createSurfaces({ snapshot, overview: period => connection.request("overview", period), settings, save, open(tool) {
 			lifetime.show();
 			win.webContents.send("monitor:filter", tool);
 		} });
