@@ -143,14 +143,49 @@ test('a vanished transcript leaves its neighbors readable across duplicate roots
 	try {
 		await service.refresh();
 		expect(service.snapshot()).toMatchObject({status:'failed',total:19});
+		expect(service.snapshot().sources[0]).toMatchObject({filesRead:19,filesFailed:1,filesSkipped:19,duplicateFiles:19});
 		writeFileSync(missing,'1\n');
 		await service.refresh();
 		expect(service.snapshot()).toMatchObject({status:'active',total:20});
 		expect(reads).toBe(20);
+		expect(service.snapshot().sources[0]).toMatchObject({filesRead:1,filesFailed:0,filesSkipped:39,duplicateFiles:20});
 		await service.refresh(true);
 		expect(reads).toBe(40);
 		expect(service.snapshot().total).toBe(20);
 	} finally { await service.stop(); rmSync(root,{recursive:true}); }
+});
+
+test('forced source checks respect earlier owners and isolate unrelated changes', async () => {
+	const home = mkdtempSync(resolve('.tmp/rescan-'));
+	const parent = resolve(home,'logs'), child = resolve(parent,'nested'), other = resolve(home,'other');
+	mkdirSync(child,{recursive:true});
+	mkdirSync(other);
+	for (const dir of [parent,child,other]) writeFileSync(resolve(dir,'rows'),'1\n');
+	const source = fixtureSource(parent);
+	source.readers[0].matches = () => true;
+	const entries = [other,child,parent].map((root,i) => ({root,tool:'codex',instance:String(i)}));
+	const service = startMonitor(resolve(home,'db/history.db'),{readers:source.readers,defaults:async () => entries},
+		undefined,undefined,() => ({close(){}}));
+	try {
+		await service.refresh();
+		expect(service.snapshot().total).toBe(3);
+		const untouched = service.snapshot().sources[0];
+		appendFileSync(resolve(other,'rows'),'5\n');
+		source.opened.length = 0;
+		expect(await service.rescan('codex','unknown')).toBe(false);
+		expect(await service.rescan('codex','2')).toBe(true);
+		expect(source.opened).toEqual(['rows']);
+		const reports = service.snapshot().sources;
+		expect(reports[0]).toBe(untouched);
+		expect(reports[1]).toMatchObject({filesSkipped:1,filesRead:0});
+		expect(reports[2]).toMatchObject({scope:'forced',filesRead:1,filesSkipped:1,duplicateFiles:1,filesFailed:0});
+		expect(reports[2].checkedAt).toBeGreaterThan(0);
+		expect(service.snapshot().total).toBe(3);
+		writeFileSync(resolve(parent,'rows'),'broken\n');
+		expect(await service.rescan('codex','2')).toBe(false);
+		expect(service.snapshot().sources[2]).toMatchObject({status:'failed',filesFailed:1,filesRead:0});
+		expect(service.snapshot().total).toBe(3);
+	} finally { await service.stop(); rmSync(home,{recursive:true}); }
 });
 
 function desktopSweeps(known:() => number) {

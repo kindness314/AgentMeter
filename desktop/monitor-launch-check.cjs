@@ -7,6 +7,8 @@ const { once } = require("node:events");
 const { setTimeout: delay } = require("node:timers/promises");
 const name = process.argv[2];
 assert.match(name, /^desktop-[a-zA-Z0-9]+$/);
+assert.equal(process.env.OMP_SEE_TEST_SECONDARY,'1');
+assert.equal(process.env.USERPROFILE,path.resolve(__dirname,'../.tmp',name));
 app.setPath("appData", path.resolve(__dirname, "../.tmp", name));
 require("./monitor.cjs");
 async function inspect(win) {
@@ -223,6 +225,15 @@ async function inspect(win) {
 		assert.ok(performance.now() < deadline, `Late desktop update for ${size} concurrent appends`);
 	}
 	console.log('Live desktop totals and known usage verified for 64 and 65 concurrent appends');
+	await click('[data-tab="budget"]');
+	await click('#content .budget-edit');
+	await evaluate('document.querySelector("#perMinute").value=2');
+	await click('#save-budget');
+	await click('[data-tab="overview"]');
+	for (let i=0; i<50 && !/单会话 60 秒内/.test(await read()); i++) await delay(100);
+	assert.match(await read(), /单会话 60 秒内/);
+	assert.equal(await evaluate('document.querySelector("#live").hidden'), false);
+	console.log('Live session alert and updated policy verified');
 	app.quit();
 }
 app.once("browser-window-created", (_, win) => inspect(win).catch(error => { console.error(error); app.exit(1); }));

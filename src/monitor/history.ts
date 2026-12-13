@@ -1,6 +1,7 @@
 import { Database, type SQLQueryBindings, type Statement } from "bun:sqlite";
 import { dimensions, measures, type Batch, type StreamKey, type UsageEvent } from "./events";
 import { win32 } from "node:path";
+import { liveUsage, type LiveConfig } from './live';
 
 const fields = ["time", "kind", ...dimensions, ...measures] as const;
 const streamArgs = (s: StreamKey) => [s.tool, s.instance, s.stream, s.generation] as const;
@@ -320,6 +321,17 @@ export function openHistory(path: string) {
 			return { cursor: ++billingSequence, append: !!prior, nextAt: nextCharge.get(to)!.time,
 				rows: chargeRows(prior?.to ?? from, to, prior?.late) };
 		}
+		const recent = prepare<Omit<HistoryRow,'id'>,[number,number]>(`SELECT ${chargeColumns},instance,session,total
+			FROM events INDEXED BY events_by_time WHERE time>? AND time<=? AND kind IN ('usage','error')`);
+		const upcoming = prepare<{time:number|null},[number]>(`SELECT min(time) AS time FROM events INDEXED BY events_by_time
+			WHERE time>? AND kind IN ('usage','error')`);
+		let pulse: (ReturnType<typeof liveUsage> & {asOf:number; config:LiveConfig}) | undefined;
+		function live(now: number, config: LiveConfig) {
+			if (pulse && pulse.config === config && now >= pulse.asOf && now < pulse.next) return pulse.data;
+			const reading = liveUsage(recent.iterate(now - 3600000, now), now, config);
+			pulse = { ...reading, asOf:now, config, next:Math.min(reading.next, upcoming.get(now)!.time ?? Infinity) };
+			return pulse.data;
+		}
 		const overview = prepareOverview(prepare);
 		// Persist only the last requested tool totals at shutdown. No extra commit per HUD refresh.
 		const savedDay = prepare<{revision:number;day:string|null;data_version:number},[number,number]>(
@@ -349,6 +361,7 @@ export function openHistory(path: string) {
 		// A correction or rollback invalidates all views of this connection's writes.
 		function invalidate() {
 			overview.clear();
+			pulse = undefined;
 			billing = undefined;
 			additions = undefined;
 			selection = undefined;
@@ -406,6 +419,10 @@ export function openHistory(path: string) {
 				if (batch.from === current && insert.run(s.tool, s.instance, row.session, row.id, ...values).changes) {
 					if (index && row.kind === "usage") remember.run(s.instance,row.session,row.time,row.id);
 					queueAddition(s,row);
+					if (pulse && row.time > pulse.asOf - 3600000 && (row.kind === 'usage' || row.kind === 'error')) {
+						if (row.time <= pulse.asOf) pulse = undefined;
+						else pulse.next = Math.min(pulse.next, row.time);
+					}
 					// Newer timestamps are already covered by the next indexed range scan.
 					if (billing && row.kind === 'usage' && row.time >= billing.from && row.time < billing.to) {
 						if (billing.late.length >= 4096) billing = undefined;
@@ -543,7 +560,7 @@ export function openHistory(path: string) {
 				selection = undefined;
 				return {cursor,append:false,rows:ranges ? readKeys(selectSessions(ranges)) : rows.iterate()};
 			},
-			overview: readOverview, charges,
+			overview: readOverview, charges, live,
 			firstUsage: (s: StreamKey, session: string) => earliest.get(s.tool, s.instance, session)!.time,
 			checkpoint({tool,instance,stream}: StreamKey) {
 				const cached = checkpoints.get(stream);

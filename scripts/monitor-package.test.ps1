@@ -12,7 +12,7 @@ $inputDir = "$root\.pi\agent\sessions"
 $exe = "$target\current\OmpSeeMonitor.exe"
 $bun = (Get-Command bun.exe).Source
 function Install-LocalPackage {
-    & "$root\package\monitor-install.ps1" -InstallRoot $target -ShortcutDirectory $root
+    & "$root\package\monitor-install.ps1" -InstallRoot $target -ShortcutDirectory "$root\Desktop"
 }
 function Test-Launch([int] $expected) {
     $options = New-Object System.Diagnostics.ProcessStartInfo
@@ -76,5 +76,7 @@ try {
     Test-Launch 17
     Write-Output 'Packaged binary starts without developer tools on PATH and retains history on reinstall.'
 } finally {
-    if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
+    if (Test-Path -LiteralPath "$root\AppData") {
+        Get-ChildItem -LiteralPath $root -Force | Where-Object { $_.Name -notin @('AppData','Desktop','Documents','Downloads') } | Remove-Item -Recurse -Force
+    } elseif (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
 }

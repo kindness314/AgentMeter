@@ -13,6 +13,12 @@ export interface Report extends Registration {
 	error: string | null;
 	lastSuccess: number | null;
 	capabilities: string[];
+	checkedAt?: number;
+	scope?: 'full' | 'watch' | 'forced';
+	filesRead?: number;
+	filesSkipped?: number;
+	filesFailed?: number;
+	duplicateFiles?: number;
 }
 
 export function contains(root: string, path: string) {
@@ -147,7 +153,7 @@ function sessionCutoffs(history: History, key: StreamKey) {
 }
 
 type PendingFile = Parameters<History['record']>;
-async function ingest(history: History, source: Report, item: Candidate, force: boolean, metadata?: Stats): Promise<PendingFile | undefined> {
+async function ingest(history: History, source: Report, item: Candidate, force: boolean, metadata?: Stats): Promise<PendingFile | undefined | null> {
 	const { reader, file, relative } = item;
 	const { tool, instance } = source;
 	const info = metadata ?? await stat(file);
@@ -162,7 +168,7 @@ async function ingest(history: History, source: Report, item: Candidate, force: 
 		incremental ? 'v2/' : '';
 	let stamp = version + fileStamp(info);
 	if (/\.(?:sqlite3?|db)$/i.test(file)) stamp = await databaseStamp(file,stamp);
-	if (!force && previous?.stamp === stamp) return;
+	if (!force && previous?.stamp === stamp) return null;
 	let offset = 0;
 	if (previous) {
 		key.generation = previous.generation + 1;
@@ -228,7 +234,7 @@ export async function scan(history: History, catalog: Catalog, directory: string
 		const fallback = (file: Candidate) => report.tool === "omp" ? /stats\.db$/i.test(file.file) : file.file.endsWith(".json");
 		files.sort((a, b) => Number(fallback(a)) - Number(fallback(b)));
 	}
-	let accepted = 0, queued = 0, done = 0;
+	let read = 0, unchanged = 0, duplicates = 0, failures = 0, queued = 0, done = 0;
 	const pending: PendingFile[] = [];
 	function flush() {
 		if (!pending.length) return;
@@ -238,8 +244,12 @@ export async function scan(history: History, catalog: Catalog, directory: string
 				failed++;
 				fail(error);
 			})) || changed;
-			accepted += pending.length - failed;
-		} catch (error) { fail(error); }
+			read += pending.length - failed;
+			failures += failed;
+		} catch (error) {
+			failures += pending.length;
+			fail(error);
+		}
 		pending.length = queued = 0;
 		progress?.(done,files.length);
 	}
@@ -248,8 +258,8 @@ export async function scan(history: History, catalog: Catalog, directory: string
 	async function consume(item: Candidate, transcript: boolean, result: PromiseSettledResult<Stats | null>) {
 		try {
 			if (result.status === 'rejected') throw result.reason;
-			if (!result.value) { done++; return; }
-			let file: PendingFile | undefined;
+			if (!result.value) { duplicates++; done++; return; }
+			let file: PendingFile | undefined | null;
 			try {
 				file = await ingest(history, report, item, force, result.value);
 			} catch (error) {
@@ -262,8 +272,9 @@ export async function scan(history: History, catalog: Catalog, directory: string
 				if (queued + count > 4096) flush();
 				pending.push(file);
 				queued += count;
-			} else accepted++;
-		} catch (error) { fail(error); }
+			} else if (file === null) unchanged++;
+			else read++;
+		} catch (error) { failures++; fail(error); }
 		done++;
 		if (!pending.length) progress?.(done,files.length);
 		else if (!transcript || pending.length >= 16 || queued >= 4096) flush();
@@ -292,9 +303,16 @@ export async function scan(history: History, catalog: Catalog, directory: string
 	}
 	flush();
 	progress?.(done,files.length);
+	const time = Date.now();
+	report.checkedAt = time;
+	report.scope = force ? 'forced' : hints ? 'watch' : 'full';
+	report.filesRead = read;
+	report.filesSkipped = unchanged + duplicates;
+	report.filesFailed = failures;
+	report.duplicateFiles = duplicates;
+	const accepted = read + unchanged;
 	report.status = report.error ? "failed" : accepted ? "active" : present ? "empty" : "missing";
 	if (accepted) {
-		const time = Date.now();
 		if (changed || !report.lastSuccess || time - report.lastSuccess >= 60000) {
 			history.markSuccess(report, time);
 			report.lastSuccess = time;

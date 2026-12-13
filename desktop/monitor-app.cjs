@@ -1,5 +1,6 @@
 const { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, Tray } = require("electron");
-const { existsSync, readFileSync, renameSync, writeFileSync } = require("node:fs");
+const { existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } = require("node:fs");
+const { randomUUID } = require('node:crypto');
 const { writeFile } = require("node:fs/promises");
 const { createSurfaces } = require("./monitor-hud.cjs");
 const { spawn } = require("node:child_process");
@@ -66,9 +67,9 @@ function connect(command, notify) {
 		else pending.resolve(message.ok ?? pending.fallback);
 	});
 	function request(type, fields = {}, receive) {
-		const fallback = type === "snapshot" ? { status: "stopped", sources: [] } : false;
+		const fallback = type === 'dashboard' ? { status: 'stopped', sources: [] } : false;
 		if (failed) return Promise.resolve(fallback);
-		const current = type === "snapshot" && queue.find(item => item.type === type);
+		const current = type === 'dashboard' && queue.find(item => item.type === type);
 		if (current) return current.promise;
 		const item = { ...Promise.withResolvers(), type, fallback, receive };
 		if (type === "events") item.pages = [];
@@ -114,13 +115,16 @@ async function startDesktop(directory, command = file => [worker, file, '--deskt
 	});
 	const channels = [];
 	const settingsPath = path.join(directory, "desktop.json");
+	const preferences = path.join(directory, 'renderer.json');
+	const restored = path.join(directory, 'renderer.restore.json');
+	let previousPreferences;
 	const settings = { hud: false, quick: false };
 	function save() {
 		writeFileSync(settingsPath + ".new", JSON.stringify(settings));
 		renameSync(settingsPath + ".new", settingsPath);
 	}
 	async function snapshot() {
-		return { ...await connection.request("snapshot"), hud: settings.hud, quick: settings.quick };
+		return { ...await connection.request('dashboard'), hud: settings.hud, quick: settings.quick };
 	}
 	function handle(name, action) {
 		const channel = `monitor:${name}`;
@@ -178,6 +182,32 @@ async function startDesktop(directory, command = file => [worker, file, '--deskt
 			win.webContents.send("monitor:filter", tool);
 		} });
 		handle("snapshot", snapshot);
+		handle('restored', () => existsSync(restored) ? JSON.parse(readFileSync(restored, 'utf8')) : null);
+		handle('preferences', async value => {
+			const keys = ['monitorPeriod', 'monitorBudget', 'monitorPrices'];
+			if (!value || !keys.every(key => value[key] === null || typeof value[key] === 'string')) return false;
+			const text = JSON.stringify(value, keys);
+			if (existsSync(restored)) {
+				const expected = JSON.parse(readFileSync(restored, 'utf8'));
+				if (keys.some(key => expected[key] !== value[key])) return false;
+			}
+			if (text === previousPreferences) return true;
+			const temp = `${preferences}.${randomUUID()}`;
+			writeFileSync(temp, text, {flag:'wx'});
+			renameSync(temp, preferences);
+			if (!await connection.request('preferences')) return false;
+			previousPreferences = text;
+			if (existsSync(restored)) unlinkSync(restored);
+			surfaces?.changed();
+			return true;
+		});
+		handle('backups', () => connection.request('backups'));
+		handle('backup', () => connection.request('backup'));
+		handle('cancelRestore', () => connection.request('cancelRestore'));
+		for (const action of ['restore','verify']) handle(action, id => typeof id === 'string' && id.length < 128 && connection.request(action, {id}));
+		handle('layout', () => surfaces.layout());
+		handle('configureLayout', value => surfaces.configureLayout(value));
+		handle('rescan', (tool, instance) => typeof tool === 'string' && typeof instance === 'string' && connection.request('rescan', {tool,instance}));
 		handle("events", events);
 		handle("session", (...session) => {
 			if (session.length !== 3 || !session.every(value => typeof value === 'string')) return false;
@@ -201,7 +231,7 @@ async function startDesktop(directory, command = file => [worker, file, '--deskt
 		handle("save", async (format, text) => {
 			if (!["md", "csv", "json"].includes(format) || typeof text !== "string") return false;
 			const name = `本地用量报告.${format}`;
-			const result = await dialog.showSaveDialog(win, { defaultPath: testDisplay ? path.join(directory, name) : name,
+			const result = await dialog.showSaveDialog(win, { defaultPath: testDisplay ? path.join(process.env.USERPROFILE, 'Documents', name) : name,
 				properties: testDisplay ? ['dontAddToRecent'] : [],
 				filters: [{ name: format.toUpperCase(), extensions: [format] }] });
 			if (result.canceled || path.extname(result.filePath).toLowerCase() !== `.${format}`) return false;
@@ -210,7 +240,12 @@ async function startDesktop(directory, command = file => [worker, file, '--deskt
 		});
 		tray = new Tray(trayImage());
 		tray.setToolTip("本地用量监控");
-		const menu = Menu.buildFromTemplate([{ label: "打开监控", click: lifetime.show }, { label: "退出", click: () => app.quit() }]);
+		const openTab = name => { lifetime.show(); win.webContents.send('monitor:filter', name); };
+		const menu = Menu.buildFromTemplate([{ label: '打开监控', click: lifetime.show },
+			{ label: '实时用量', click: () => openTab('overview') }, { label: '本月预算', click: () => openTab('budget') },
+			{ label: '显示或隐藏浮窗', click: () => { surfaces.toggleHud(); win.webContents.send('monitor:changed'); } },
+			{ label: '数据源与备份', click: () => openTab('settings') },
+			{ type: 'separator' }, { label: '退出', click: () => app.quit() }]);
 		tray.setContextMenu(menu);
 		tray.on("click", () => { if (!surfaces.trayClick()) lifetime.show(); });
 		await win.loadFile(page);

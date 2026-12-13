@@ -278,10 +278,20 @@ export function prepareHistory(rows) {
 		query(metadata, mode = 'detail') {
 			periods(metadata);
 			const result = select(current, metadata, mode);
-			result.comparison = comparison && select(comparison, metadata, 'totals');
+			result.comparison = comparison && comparisonTotals(comparison, metadata);
 			return result;
 		},
 	};
+}
+
+// Current-period arrivals leave the comparison index untouched. Keep just its last summary.
+function comparisonTotals(index, metadata) {
+	const scope = JSON.stringify([metadata.search, metadata.filters]);
+	if (index.summary?.scope !== scope) {
+		index.summary = { scope, totals: select(index, metadata, 'totals') };
+	}
+	const { totals } = index.summary;
+	return { ...totals, costs: totals.costs.map(cost => ({ ...cost })), cacheCosts: totals.cacheCosts.map(cost => ({ ...cost })) };
 }
 
 function indexPeriod(rows, from, to, previous) {
@@ -359,6 +369,7 @@ function indexPeriod(rows, from, to, previous) {
 	if (previous) {
 		for (const entry of candidates) previous.candidates.push(entry);
 		previous.rollup = rollup;
+		previous.summary = undefined;
 		return previous;
 	}
 	return { from, to, candidates, outcomes, priorStates, histories, pending };
@@ -396,8 +407,8 @@ function searchSelection(index, search, filters) {
 	const length = index.candidates.length;
 	let hits = previous?.hits;
 	if (!hits || hits.length < length) {
-		// One byte per candidate, with one page of headroom for live arrivals.
-		hits = new Uint8Array(length + 512);
+		// Grow geometrically so repeated small appends don't recopy the full history every page.
+		hits = new Uint8Array(length + (covered ? Math.max(512, Math.ceil(length / 8)) : 512));
 		if (covered) hits.set(previous.hits);
 	}
 	const exact = previous?.query === query;
@@ -502,7 +513,7 @@ function select(index, options, mode, visit) {
 	const trend = totalsOnly ? null : saved?.trend ?? new Map();
 	let unpriced = saved?.unpriced;
 	const sessions = detail ? saved?.sessions ?? new Map() : null;
-	const events = detail ? saved?.events.slice() ?? [] : null;
+	const events = detail && !live ? [] : null;
 	const errors = detail ? saved?.errors.slice() ?? [] : null;
 	let eventCount = saved?.length ?? 0;
 	const selection = searchSelection(index, search, filters);
@@ -574,7 +585,7 @@ function select(index, options, mode, visit) {
 		}
 		add(point, row, session, outcome, promptTokens, pricing, stateAtBucket.get(session)?.kind ?? 'unknown');
 		if (detail) {
-			events.push(row);
+			if (events) events.push(row);
 			if (row.kind === 'error' || row.kind === 'tool_error') {
 				errors.push({ ...row, recovered: outcome === 'recovered', outcome, evidenceTime: evidence?.time ?? null });
 			}
@@ -595,12 +606,13 @@ function select(index, options, mode, visit) {
 	if (visit) return;
 	if (activity) return activity.result();
 	if (totalsOnly) return snapshot(total);
-	if (live) index.rollup = { bucket, length:candidates.length, total, groups, trend, unpriced, sessions, stateAtBucket, events, errors };
+	if (live) index.rollup = { bucket, length:candidates.length, total, groups, trend, unpriced, sessions, stateAtBucket, errors };
 	const series = map => Array.from(map, ([key, value]) => snapshot(value, {key}));
 	const result = { totals: snapshot(total), groups: series(groups), trend: series(trend), unpricedModels: rankedModels(unpriced, live) };
 	if (!detail) result.eventCount = eventCount;
 	else {
-		result.events = events;
+		// Unfiltered detail already has the complete ordered stream in the period index.
+		result.events = events ?? candidates.slice();
 		result.errors = errors;
 		result.sessions = Array.from(sessions, ([session, value]) => snapshot(value, session)).sort((a, b) => b.lastTime - a.lastTime);
 	}

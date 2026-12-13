@@ -49,6 +49,45 @@ function renderBudget(cost) {
 		estimated ? `含估算 ${estimated}` : '', unpriced ? `另有 ${exact(unpriced)} 条未计价` : '',
 		warnings > 1 ? `${warnings} 个币种有提醒` : '', '点击查看全部预算'].filter(Boolean).join('\n');
 }
+function renderMetrics(current) {
+	const {live,quick,layout,mode,budget} = data;
+	const {metrics,fontSize,opacity,locked} = layout;
+	document.body.style.fontSize = `${fontSize}px`;
+	document.body.style.opacity = opacity / 100;
+	$('handle').title = quick ? '本地时间' : locked ? '已锁定拖动' : '按住拖动，靠近左右边缘停靠';
+	$('handle').dataset.locked = String(locked);
+	for (const id of ['total','health','rate','alerts','budget','tools']) {
+		const node = $(id === 'tools' ? 'rows' : id);
+		const index = metrics.indexOf(id);
+		node.hidden = index < 0;
+		node.style.order = index;
+	}
+	if (metrics.includes('budget')) {
+		renderBudget(budget);
+		if (!budget && metrics.length === 1) {
+			$('budget').hidden = false;
+			$('budget').className = '';
+			$('budget').title = '查看预算';
+			$('spent').textContent = '暂无月预算数据';
+			$('remaining').textContent = '查看预算';
+		}
+	}
+	const rate = $('rate'), alerts = $('alerts');
+	rate.hidden ||= !!current;
+	alerts.hidden ||= !!current;
+	if (current) return;
+	const detail = quick || mode === 2;
+	const lines = [`${number(live?.perMinute)} Token/分`, `近5分 ${number(live?.five)}`, `近1小时 ${number(live?.hour)}`];
+	if (live?.top) lines.push(`用量最高 ${names[live.top]}`);
+	if (live?.count > live?.known) lines.push(`已知 ${live.known}/${live.count}`);
+	for (const {currency,amount} of live?.costs ?? []) lines.push(`${currency} ${exact(amount)}`);
+	rate.textContent = (detail ? lines : lines.slice(0,2)).join(' · ');
+	rate.title = lines.join('\n');
+	const warnings = live?.alerts ?? [];
+	alerts.textContent = warnings.length ? warnings.join(' · ') : live ? '暂无实时提醒' : '暂无实时数据';
+	alerts.className = warnings.length ? 'warning' : '';
+	alerts.hidden ||= !warnings.length && metrics.some(id => id !== 'alerts' && (id !== 'budget' || budget));
+}
 function render() {
 	const {quick,mode,docked,tools} = data;
 	const current = detail && tools.find(t => t.tool === selected);
@@ -58,10 +97,12 @@ function render() {
 	document.body.className = quick ? 'quick' : ['tiny','standard','expanded'][mode];
 	$('restore').hidden = quick || !docked;
 	document.querySelector('main').hidden = !quick && docked;
-	$('restore').textContent = `今日\n${number(data.total)}`;
+	const alert = data.layout.metrics.includes('alerts') && data.live?.alerts.length;
+	$('restore').textContent = alert ? `提醒\n${alert}` : data.layout.metrics.includes('total') ? `今日\n${number(data.total)}` : '展开';
+	$('restore').title = alert ? data.live.alerts.join('\n') : '展开浮窗';
+	renderMetrics(current);
 	if (!quick && docked) return;
 	$('handle').textContent = current ? names[selected] : quick ? '今日速览' : '今日用量';
-	$('handle').title = quick ? '本地时间' : '按住拖动，靠近左右边缘停靠';
 	$('mode').hidden = $('dock').hidden = quick;
 	$('mode').textContent = ['极简','简洁','详细'][mode];
 	$('mode').title = `切换至${['简洁','详细','极简'][mode]}`;
@@ -77,8 +118,8 @@ function render() {
 	const warning = data.status === 'stopped' ? '采集已停止' : data.status === 'failed' ? '采集异常' : data.status === 'empty' ? '无可用来源' : data.status === 'scanning' ? '扫描中' : state(summary);
 	const note = quick && percent ? (data.total ? '占今日已知用量' : '今日无正数用量，无法计算占比') : summary.known < summary.count ? `已知 ${summary.known}/${summary.count}` : '';
 	$('status').textContent = [warning,note].filter(Boolean).join(' · ');
-	renderBudget(data.budget);
 	const list = $('rows');
+	if (list.hidden) return;
 	const focused = list.contains(document.activeElement) ? document.activeElement.id : '';
 	const offset = detail ? list.scrollTop : scroll;
 	list.replaceChildren();
@@ -89,6 +130,7 @@ function render() {
 			list.append(line);
 		}
 	} else {
+		if (!tools.length) list.append(element('div','今日暂无工具数据'));
 		const ids = [...new Set([...order,...tools.map(t=>t.tool)])];
 		const sorted = [...tools].sort((a,b)=>ids.indexOf(a.tool)-ids.indexOf(b.tool));
 		for (const [index,row] of sorted.entries()) {
@@ -161,7 +203,7 @@ $('order').onclick = () => {ordering = !ordering; render();};
 window.onkeydown = e => { if (e.key === 'Escape') detail || ordering ? overview() : api.hide(); };
 const handle = $('handle');
 handle.onpointerdown = e => {
-	if (!data || data.quick || e.button !== 0) return;
+	if (!data || data.quick || data.layout.locked || e.button !== 0) return;
 	handle.setPointerCapture(e.pointerId);
 	api.start();
 };

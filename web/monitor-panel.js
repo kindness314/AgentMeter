@@ -834,13 +834,18 @@ function openEvent(row) {
 }
 
 const sourceStates = { active: '正在采集', empty: '暂无记录', scanning: '扫描中', missing: '未发现目录', failed: '读取失败' };
-export function sources(rows, remove) {
+export function sources(rows, remove, rescan) {
 	if (!rows.length) return note('未发现工具目录。选择工具后点击「添加目录」可接入本机历史。');
-	return table('数据源状态', ['工具 / 实例', '状态 / 最近成功', '目录 / 采集能力', '操作'], rows.map(source => {
+	const scopes = {full:'常规检查', forced:'强制复查', watch:'变动检查'};
+	return table('数据源状态', ['工具 / 实例', '状态 / 最近成功', '最近检查 · 文件数', '目录 / 采集能力', '操作'], rows.map(source => {
 		const action = source.custom ? button('移除', () => remove(source)) : el('span', 'muted', '自动发现');
 		if (source.custom) action.dataset.remove = source.instance;
 		return [el('div', '', display('tool', source.tool), note(source.instance)),
 			el('div', '', el('span', source.status === 'failed' ? 'bad' : source.status === 'active' ? 'good' : '', sourceStates[source.status] ?? '未知'), note(time(source.lastSuccess))),
-			el('div', 'path', source.root, note(source.capabilities.join('、') || '尚无能力信息'), source.error ? el('p', 'bad', source.error) : ''), action];
+			el('div', '', scopes[source.scope] ?? '检查中', note(time(source.checkedAt)), source.filesRead == null ? '' :
+				note(`读取 ${source.filesRead} · 跳过 ${source.filesSkipped} · 失败 ${source.filesFailed}`),
+				source.duplicateFiles ? note(`跳过中含 ${source.duplicateFiles} 个重复文件`) : ''),
+			el('div', 'path', source.root, note(source.capabilities.join('、') || '尚无能力信息'), source.error ? el('p', 'bad', source.error) : ''),
+			el('div', '', button('复查', () => rescan(source)), action)];
 	}));
 }

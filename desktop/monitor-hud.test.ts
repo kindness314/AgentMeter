@@ -19,6 +19,35 @@ const left = { x: -1280, y: -200, width: 1280, height: 720 };
 const primary = { x: 0, y: 40, width: 1920, height: 1040 };
 const size = { width: 320, height: 360 };
 
+const { validateLayout, displayState, confinedPoint } = require('./monitor-hud.cjs');
+const screens = [{id:1,workArea:primary},{id:2,workArea:left}];
+test('layout accepts ordered subsets and rejects unusable or unavailable settings', () => {
+	const layout = {metrics:['rate','total'],fontSize:16,opacity:50,locked:true,display:2};
+	expect(validateLayout({...layout,extra:'private'},screens)).toEqual(layout);
+	for (const change of [{metrics:[]},{metrics:['rate','rate']},{metrics:['path']},{fontSize:10},{fontSize:17},
+		{opacity:49},{opacity:100.1},{locked:1},{display:3}]) {
+		expect(() => validateLayout({...layout,...change},screens)).toThrow();
+	}
+	expect(() => validateLayout({...layout,display:1},screens.slice(1))).toThrow();
+});
+
+test('unplugging preserves independent docking and restores the preferred display', () => {
+	const settings = {hudPosition:{display:2,x:1,y:0.4,side:'right'},hudPositions:{1:{x:0.3,y:0.7,side:null}}};
+	const fallback = displayState(settings,screens.slice(0,1));
+	expect(fallback).toMatchObject({display:1,x:0.3,y:0.7,side:null});
+	expect(displayState(settings,screens)).toEqual(settings.hudPosition);
+	expect(displayState({...settings,hudPosition:{display:1,x:0,y:0}},screens.slice(1))).toMatchObject({display:2,side:null,x:0.96});
+	expect(confinedPoint(left,size,{x:1000,y:2000})).toEqual({x:-320,y:160});
+	expect(confinedPoint(left,primary,{x:-9999,y:-9999})).toEqual({x:left.x,y:left.y});
+});
+
+test('live statistics exclude private fields and unrecognized tool identifiers', () => {
+	const live = {five:0,hour:45,perMinute:null,alerts:['速率异常'],known:0,count:1,top:'private',
+		costs:[{currency:'USD',amount:1,path:'private'}],session:'private'};
+	const result = summarize({sources:[],live},{groups:[]});
+	expect(result.live).toEqual({five:0,hour:45,perMinute:null,alerts:['速率异常'],known:0,count:1,top:null,costs:[{currency:'USD',amount:1}]});
+});
+
 test('dock follows display edges and restores within a replacement work area', () => {
 	const state = drop(left, size, { x: -324, y: 160 });
 	expect(state.side).toBe('right');

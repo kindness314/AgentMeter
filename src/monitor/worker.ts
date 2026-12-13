@@ -1,4 +1,8 @@
-import { isAbsolute } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
+import { readFileSync } from 'node:fs';
+import { applyPendingRestore, backupStatus, cancelRestore, createBackup, listBackups, protectBeforeUpgrade, scheduleRestore, verifyBackup } from './backups';
+import { defaults, validatePolicy } from '../../web/budget.js';
+import { priceBook } from '../../web/pricing.js';
 import { discover, type Catalog } from "./discovery";
 import { startMonitor } from "./service";
 import { desktopWatches } from "./watch";
@@ -100,7 +104,8 @@ function parse(line: string, desktop: boolean) {
 			(Array.isArray(input.files) && input.files.length > 0 && input.files.length <= 64 &&
 			input.files.every((file:unknown) => typeof file === 'string')))) return input;
 	}
-	if (count === 1 && ["snapshot", "shutdown", "rebuild"].includes(input.type)) return input;
+	if (count === 1 && ['snapshot', 'dashboard', 'shutdown', 'rebuild', 'preferences', 'backups', 'backup', 'cancelRestore'].includes(input.type)) return input;
+	if (count === 2 && ['restore', 'verify'].includes(input.type) && typeof input.id === 'string') return input;
 	if (input.type === "events") {
 		if (input.session !== undefined) {
 			if (count === 2 && Array.isArray(input.session) && input.session.length === 3 &&
@@ -126,14 +131,27 @@ function parse(line: string, desktop: boolean) {
 	}
 	if (count !== 3 || typeof input.tool !== "string") return;
 	if (input.type === "add" && typeof input.root === "string" && !input.root.includes("\0")) return input;
-	if (input.type === "remove" && typeof input.instance === "string") return input;
+	if ((input.type === 'remove' || input.type === 'rescan') && typeof input.instance === 'string') return input;
 }
 
 export async function serve(path: string, catalog: Catalog, useDesktopWatch = false) {
 	if (!path || !isAbsolute(path)) throw new Error("Invalid storage path");
+	applyPendingRestore(path);
+	protectBeforeUpgrade(path, '4');
 	const importing = Promise.withResolvers<void>();
 	const desktop = useDesktopWatch ? desktopWatches(message => console.log(JSON.stringify(message))) : undefined;
 	const monitor = startMonitor(path, catalog, importing.resolve, () => console.log('{"type":"changed"}'), desktop?.listen);
+	let renderer: string | undefined, scheduled: string | undefined;
+	let config = { ...defaults, book: priceBook([]) };
+	let autoFailed = false, autoTimer: ReturnType<typeof setInterval> | undefined;
+	function automatic() {
+		if (!renderer || scheduled || !monitor.snapshot().count) return;
+		try {
+			const last = listBackups(path).find(item => item.kind === 'auto');
+			if (!last || Date.now() - last.createdAt >= 86400000) createBackup(path, renderer, 'auto');
+			autoFailed = false;
+		} catch { autoFailed = true; }
+	}
 	try {
 		const initial = monitor.refresh();
 		const readable = Promise.race([initial, importing.promise]);
@@ -155,8 +173,27 @@ export async function serve(path: string, catalog: Catalog, useDesktopWatch = fa
 					continue;
 				}
 				await readable;
-				if (request.type === "snapshot") {
-					console.log(JSON.stringify({ type: "summary", ...monitor.snapshot() }));
+				if (request.type === 'snapshot' || request.type === 'dashboard') {
+					const summary = monitor.snapshot();
+					const live = request.type === 'dashboard' && !summary.progress ? monitor.live(Date.now(), config) : undefined;
+					console.log(JSON.stringify({ type: 'summary', ...summary, live }));
+				} else if (request.type === 'preferences') {
+					let ok = false;
+					try {
+						const text = readFileSync(join(dirname(path), 'renderer.json'), 'utf8');
+						const settings = JSON.parse(text);
+						const policy = JSON.parse(settings.monitorBudget ?? 'null') ?? defaults;
+						validatePolicy(policy);
+						config = { ...policy, book: priceBook(JSON.parse(settings.monitorPrices ?? '[]')) };
+						renderer = text;
+						if (scheduled) scheduleRestore(path, scheduled, renderer);
+						if (!autoTimer) {
+							autoTimer = setInterval(automatic, 3600000);
+							void initial.then(() => { if (autoTimer) automatic(); });
+						}
+						ok = true;
+					} catch { renderer = undefined; }
+					console.log(JSON.stringify({type:'result', ok}));
 				} else if (request.type === "overview") {
 					console.log(JSON.stringify({type:"overview", ...monitor.overview(request.from, request.to)}));
 				} else if (request.type === 'events' || request.type === 'charges') {
@@ -176,17 +213,32 @@ export async function serve(path: string, catalog: Catalog, useDesktopWatch = fa
 						nextAt: 'nextAt' in response ? response.nextAt : undefined }));
 				} else {
 					await initial;
-					let ok = false;
+					let ok: unknown = false;
 					try {
-						if (request.type === "add") ok = await monitor.add(request.tool, request.root);
-						else if (request.type === "remove") ok = await monitor.remove(request.tool, request.instance);
-						else ok = await monitor.rebuild();
+						if (request.type === 'add') ok = await monitor.add(request.tool, request.root);
+						else if (request.type === 'remove') ok = await monitor.remove(request.tool, request.instance);
+						else if (request.type === 'rescan') ok = await monitor.rescan(request.tool, request.instance);
+						else if (request.type === 'rebuild') ok = await monitor.rebuild();
+						else if (request.type === 'backups') ok = { ...backupStatus(path), scheduled, autoFailed };
+						else if (request.type === 'backup' && renderer) ok = createBackup(path, renderer);
+						else if (request.type === 'verify') ok = verifyBackup(path, request.id);
+						else if (request.type === 'restore' && renderer) {
+							scheduleRestore(path, request.id, renderer);
+							scheduled = request.id;
+							ok = true;
+						} else if (request.type === 'cancelRestore') {
+							cancelRestore(path);
+							scheduled = undefined;
+							ok = true;
+						}
 					} catch { /* A selected directory can disappear before the scan. Never return a raw path error. */ }
 					console.log(JSON.stringify({ type: "result", ok }));
 				}
 			}
 		}
 	} finally {
+		clearInterval(autoTimer);
+		autoTimer = undefined;
 		await monitor.stop();
 		console.log('{"type":"stopped"}');
 	}

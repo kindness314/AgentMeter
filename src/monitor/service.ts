@@ -83,8 +83,8 @@ export function startMonitor(path: string, catalog: Catalog, onImport?: () => vo
 
 	// Recheck every registration even on quiet ticks. A newly overlapping root needs the full
 	// ordered scan, otherwise the second source could claim files owned by the first one.
-	async function resolveRoots() {
-		const entries = groups.flatMap(group => group.entries);
+	async function resolveRoots(sources: SourceGroup[]) {
+		const entries = sources.flatMap(group => group.entries);
 		const paths = await Promise.allSettled(entries.map(entry => realpath(entry.root)));
 		return new Map(entries.map((entry,i) => [entry,paths[i]]));
 	}
@@ -113,10 +113,82 @@ export function startMonitor(path: string, catalog: Catalog, onImport?: () => vo
 		return previous.directories.size > 0 && present === previous.directories.size + Number(!!previous.index);
 	}
 
+	function newReport({entries,custom}: SourceGroup, previous?: Report): Report {
+		const item = entries[0];
+		const lastSuccess = previous?.tool === item.tool && previous.instance === item.instance
+			? previous.lastSuccess : history.lastSuccess(item);
+		return { ...item, custom, status: 'scanning', error: null, lastSuccess, capabilities: capabilities[item.tool] ?? [] };
+	}
+
+	function publishReports(next: Report[], changed: boolean, initial: boolean) {
+		if (changed) {
+			summary = history.summary();
+			revision++;
+		}
+		reports = next;
+		if (changed && !initial && !stopped()) onChange?.();
+	}
+
+	async function rescan(tool: string, instance: string): Promise<boolean> {
+		if (stopped()) return false;
+		if (pending) return pending.then(() => rescan(tool,instance));
+		clearTimeout(timer);
+		partial = true;
+		let success = false;
+		async function check() {
+			const sources = await discoverGroups();
+			const target = sources.findIndex(({entries:[item]}) => item.tool === tool && item.instance === instance);
+			if (target < 0 || stopped()) return;
+			// Only earlier registrations can own a target file. Include their dependencies too,
+			// resolving aliases afresh even when a directory was missing at the last sweep.
+			sources.length = target + 1;
+			const paths = await resolveRoots(sources);
+			const roots = new Set<string>();
+			const selected = new Set<SourceGroup>();
+			for (let i = target; i >= 0; i--) {
+				const group = sources[i];
+				const current = group.entries.flatMap(entry => {
+					const path = paths.get(entry)!;
+					return path.status === 'fulfilled' ? [path.value] : [];
+				});
+				if (i !== target && !current.some(path => {
+					for (const root of roots) if (contains(root,path) || contains(path,root)) return true;
+					return false;
+				})) continue;
+				selected.add(group);
+				for (const root of current) roots.add(root);
+			}
+			const seen = new Set<string>();
+			const next = reports.slice();
+			let changed = false;
+			for (const group of sources) {
+				if (!selected.has(group) || stopped()) continue;
+				const item = group.entries[0];
+				const index = next.findIndex(r => r.tool === item.tool && r.instance === item.instance);
+				const report = newReport(group,next[index]);
+				const force = group === sources[target];
+				if (await scan(history,catalog,directory,report,group.entries,seen,force,stopped,undefined,undefined,undefined,paths)) {
+					if (item.tool === 'omp') history.reconcileOmp();
+					changed = true;
+				}
+				if (index >= 0 && groups[index]) groups[index].quiet = 0;
+				next[index < 0 ? next.length : index] = report;
+				if (force) success = report.status !== 'failed';
+			}
+			publishReports(next,changed,!reports.length);
+		}
+		pending = check().finally(() => {
+			pending = undefined;
+			if (!stopped()) schedule();
+		});
+		await pending;
+		return success && !stopped();
+	}
+
 	async function collect(force: boolean, changedRoots?: Changes, periodic?: Changes) {
 		const prior = groups;
 		if (!changedRoots) groups = await discoverGroups();
-		const paths = periodic && prior.some(canDefer) ? await resolveRoots() : undefined;
+		const paths = periodic ? await resolveRoots(groups) : undefined;
 		const selected = changedRoots && groups.filter(group => affected(group.directories, changedRoots));
 		const active = changedRoots ? undefined : new Set<string>();
 		const seen = new Set<string>();
@@ -137,7 +209,7 @@ export function startMonitor(path: string, catalog: Catalog, onImport?: () => vo
 			// A notification, explicit refresh, read failure or registration change resets the interval.
 			const quiet = periodic && !custom && transcriptTools.has(item.tool)
 				&& previous?.status === 'active' && previous.tool === item.tool && previous.instance === item.instance
-				&& old.entries.length === entries.length && entries.every((entry,i) => entry.root === old.entries[i].root)
+				&& old?.entries.length === entries.length && entries.every((entry,i) => entry.root === old.entries[i].root)
 				&& !affected(old.directories,periodic);
 			if (quiet && paths && canDefer(old) && await covered(group,old,paths)) {
 				group.directories = old.directories;
@@ -148,9 +220,20 @@ export function startMonitor(path: string, catalog: Catalog, onImport?: () => vo
 				continue;
 			}
 			group.quiet = 0;
-			const report: Report = { ...item, custom, status: "scanning", error: null,
-				lastSuccess: history.lastSuccess(item), capabilities: capabilities[item.tool] ?? [] };
+			const report = newReport(group,previous);
 			next.push(report);
+			// The parallel root checks already established absence. Avoid a second pass
+			// through the scanner for tools that are not installed.
+			if (paths && entries.every(entry => {
+				const path = paths.get(entry)!;
+				return path.status === 'rejected' && path.reason.code === 'ENOENT';
+			})) {
+				report.status = 'missing';
+				report.scope = 'full';
+				report.checkedAt = Date.now();
+				report.filesRead = report.filesSkipped = report.filesFailed = report.duplicateFiles = 0;
+				continue;
+			}
 			const publish = cold ? (done:number,total:number) => {
 				if (!total) return;
 				progress = {tool:item.tool,done,total};
@@ -178,12 +261,8 @@ export function startMonitor(path: string, catalog: Catalog, onImport?: () => vo
 			}
 		}
 		if (active) watchers.prune(active);
-		if (changed) {
-			summary = history.summary();
-			revision++;
-		}
-		reports = next;
-		if (changed && !initial && !stopped()) onChange?.();
+		else for (let i = groups.length; i < reports.length; i++) next.push(reports[i]);
+		publishReports(next,changed,initial);
 	}
 	// Batch notifications from the first write. Never postpone reconciliation of unwatched roots.
 	function schedule() {
@@ -236,7 +315,7 @@ export function startMonitor(path: string, catalog: Catalog, onImport?: () => vo
 		return true;
 	}
 	return {
-		refresh, add, remove, events: history.events, sync: history.sync, overview: history.overview,
+		refresh, rescan, add, remove, events: history.events, sync: history.sync, live: history.live, overview: history.overview,
 		sessionEvents: history.sessionEvents, charges: history.charges,
 		async rebuild() { await refresh(true); return !reports.some(r => r.status === "failed"); },
 		snapshot() {

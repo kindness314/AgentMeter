@@ -39,6 +39,22 @@ test('currency attribution separates hosts, counts zero charges and excludes sub
 	for (const format of ['md', 'csv', 'json']) expect(report(filtered, format)).not.toContain('item-');
 });
 
+test('model evidence normalizes missing fields and keeps delimiter-bearing identifiers distinct', () => {
+	const history = prepareHistory([row(1, { provider: null, model: '', total: 2 }), row(10, { provider: '', model: null, total: 4 }),
+		row(11, { provider: 'a,b', model: 'c', total: 6 }), row(12, { provider: 'a', model: 'b,c', total: 3 })]);
+	const meta = summarizeHistory(history, period).metadata;
+	const result = changes(history, meta, 'model', '');
+	expect(result.items.map(item => item.delta)).toEqual([6, 3, 2]);
+	const evidence = changeEvidence(history, meta, 'model', JSON.stringify(['omp', null, null]));
+	expect(evidence.current.map(r => r.time)).toEqual([10]);
+	expect(evidence.previous.map(r => r.time)).toEqual([1]);
+});
+
+test('unknown attempts count separately while repeated zero and later known attempts count once', () => {
+	const events = [null, 0, 0, null, 1, 1].map((attempt, i) => row(i, { request: 'r', attempt }));
+	expect(diagnostics(events)[0]).toMatchObject({ requests: 6, attempts: 4, signals: 1 });
+});
+
 const sample = (time: number, fields = {}) => row(time, { input: time <= 3 ? 200 : 8000, cacheRead: time <= 3 ? 800 : 0,
 	cacheWrite: 0, amount: time <= 3 ? 0.25 : 0.5, amountType: 'estimated', currency: 'USD', ...fields });
 

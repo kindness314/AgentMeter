@@ -11,10 +11,13 @@
 <button id="restore" hidden title="展开浮窗">展开</button>
 <main>
 <header><button id="back" hidden>返回</button><strong id="handle" title="按住拖动，靠近左右边缘停靠">今日用量</strong><button id="unit" hidden>占比</button><button id="mode">简洁</button><button id="dock">停靠</button><button id="close" aria-label="隐藏">×</button></header>
-<section><button id="total" title="打开完整统计">读取中</button><span id="health"></span></section>
 <div id="status" role="status"></div>
+<section id="metrics">
+<button id="total" title="打开完整统计">读取中</button><span id="health"></span>
+<div id="rate"></div><div id="alerts" role="status"></div>
 <button id="budget" hidden><span id="spent"></span><strong id="remaining"></strong></button>
 <div id="rows"></div>
+</section>
 <footer hidden><button id="order">调整顺序</button><button id="all">完整统计</button></footer>
 </main>
 </body></html>

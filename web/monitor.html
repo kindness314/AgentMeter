@@ -50,30 +50,60 @@
 			<div id="selection" class="line" hidden></div>
 		</section>
 		<div id="detail" class="line" hidden></div>
+		<section id="live" aria-label="实时用量" hidden></section>
 		<section id="content" aria-label="查询结果" aria-busy="true"></section>
 		<section id="settings" hidden>
 			<div class="heading"><h2>桌面显示</h2></div>
 			<div class="line switches">
 				<button id="toggle-hud" role="switch" aria-checked="false">桌面浮窗</button>
 				<button id="toggle-quick" role="switch" aria-checked="false">托盘速览</button>
+				<button id="edit-layout">浮窗布局</button>
 				<span class="muted">开启速览后，单击托盘图标即可查看今日用量。</span>
 			</div>
+			<div class="heading"><h2>历史备份与恢复</h2><button id="create-backup">立即备份</button><button id="show-backups">管理备份</button></div>
+			<p id="backup-status" class="muted" role="status"></p>
+			<p class="muted">有记录时每天自动备份一次，保留最近 7 份。手动和恢复前备份单独保留。包含历史、来源路径、桌面设置、单价和预算，仅保存在本机。</p>
 			<div class="heading"><h2>月度预算与提醒</h2><button id="edit-budget">设置预算与提醒</button></div>
 			<p class="muted">按币种设置每月限额。浮窗和托盘速览显示使用比例最高的币种，点击可查看全部预算。只提示，不限制请求。</p>
 			<div class="heading"><h2>本地模型单价</h2><button id="add-rate">添加单价</button></div>
 			<p class="muted">每百万 Token 单价按用量发生时的本地日期匹配。价格变动时点“新增调价”保留旧价，纠正录入错误时点“编辑”。来源金额优先。</p>
 			<div id="rates"></div>
 			<div class="heading">
-				<h2>数据源</h2>
+				<h2>数据源健康</h2>
+				<button id="export-health">导出脱敏诊断</button>
 				<select id="source-tool" aria-label="新增数据源的工具"></select>
 				<button id="add-source" class="primary">添加目录</button>
 				<button id="rebuild">重建索引</button>
 			</div>
 			<p class="muted">只读扫描工具的本地记录。可为同一工具添加多个目录，按实例区分。移除目录后将停止采集该来源。</p>
+			<p class="muted" id="source-health"></p>
 			<div id="sources"></div>
 		</section>
 		<footer>关闭窗口后可从系统托盘重新打开。要停止后台采集，请在托盘菜单中选择「退出」。</footer>
 	</main>
+	<dialog id="layout-dialog" aria-labelledby="layout-title">
+		<div class="heading"><h2 id="layout-title">浮窗布局</h2><button id="cancel-layout">取消</button></div>
+		<form id="layout-form">
+			<label>显示器<select id="hud-display" required></select></label>
+			<div class="line">
+				<label>字号<input id="hud-size" type="number" min="11" max="16" required></label>
+				<label>不透明度 (%)<input id="hud-opacity" type="number" min="50" max="100" required></label>
+				<label><input id="hud-lock" type="checkbox">锁定拖动</label>
+			</div>
+			<p class="muted">勾选要显示的内容，用上下按钮调整顺序。位置按显示器分别记忆。</p>
+			<div id="hud-metrics"></div>
+			<p id="layout-error" class="warning" role="alert"></p>
+			<div class="line"><button id="save-layout" class="primary">保存布局</button></div>
+		</form>
+	</dialog>
+	<dialog id="backup-dialog" aria-labelledby="backup-title">
+		<div class="heading"><h2 id="backup-title">本地备份</h2><button id="close-backups">关闭</button></div>
+		<p class="muted path" id="backup-directory"></p>
+		<div id="backup-pending" class="line"></div>
+		<div id="backup-list"></div>
+		<p class="muted">恢复会在下次启动时替换历史和已备份设置。当前库会先备份，源日志保留，仍在来源目录的记录会再次采集。</p>
+		<p id="backup-result" role="status"></p>
+	</dialog>
 	<dialog id="budget-dialog" aria-labelledby="budget-title">
 		<form id="budget-form" autocomplete="off">
 			<div class="heading"><h2 id="budget-title">月度预算与提醒</h2><button type="button" id="cancel-budget">取消</button></div>
@@ -86,6 +116,7 @@
 				<label>单会话本月累计 Token<input id="sessionTokens" type="number" min="1" step="1" required></label>
 				<label>单会话 60 秒内请求次数<input id="perMinute" type="number" min="2" step="1" required></label>
 			</div>
+			<p class="muted">实时提醒也用上述倍数比较相邻两个 5 分钟的用量。最近 60 秒单会话请求数达到阈值或请求错误达到 3 次时提醒。</p>
 			<p id="budget-error" class="warning" role="alert"></p>
 			<div class="line"><button class="primary" id="save-budget">保存设置</button></div>
 		</form>

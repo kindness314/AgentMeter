@@ -6,6 +6,31 @@ const modes = [{width: 286,height: 134}, {width: 330,height: 318}, {width: 378,h
 const tab = {width: 56,height: 64};
 const quickSize = {width: 374,height: 520};
 const ratio = value => Math.max(0, Math.min(1, value));
+const defaults = {metrics:['total','health','rate','alerts','budget','tools'],fontSize:13,opacity:100,locked:false};
+
+function validateLayout(value, displays) {
+	const {metrics,fontSize,opacity,locked,display} = value ?? {};
+	if (!Array.isArray(metrics) || !metrics.length || metrics.length > defaults.metrics.length ||
+		new Set(metrics).size !== metrics.length || metrics.includes(undefined) || !metrics.every(key => defaults.metrics.includes(key)) ||
+		!Number.isInteger(fontSize) || fontSize < 11 || fontSize > 16 || !Number.isInteger(opacity) || opacity < 50 || opacity > 100 ||
+		typeof locked !== 'boolean' || !displays.some(d => d.id === display)) throw new Error('浮窗布局无效或显示器已断开');
+	return {metrics:[...metrics],fontSize,opacity,locked,display};
+}
+
+function displayState(settings, displays, preferred = settings.hudPosition?.display) {
+	const display = (displays.find(d => d.id === preferred) ?? displays[0])?.id;
+	if (display == null) return null;
+	const old = settings.hudPosition;
+	const saved = settings.hudPositions?.[display] ?? (old?.display == null || old.display === display ? old : null);
+	if (!Number.isFinite(saved?.x) || !Number.isFinite(saved?.y)) return {display,x:0.96,y:0.1,side:null};
+	const side = ['left','right'].includes(saved.side) ? saved.side : null;
+	return {display,x:side ? Number(side === 'right') : ratio(saved.x),y:ratio(saved.y),side};
+}
+
+function confinedPoint(work, size, point) {
+	return {x:Math.max(work.x,Math.min(work.x+work.width-size.width,point.x)),
+		y:Math.max(work.y,Math.min(work.y+work.height-size.height,point.y))};
+}
 
 function drop(work, size, point) {
 	const dx = point.x - work.x;
@@ -39,7 +64,13 @@ function summarize(snapshot, result, now = Date.now()) {
 		if (lastSuccess) row.stale = (row.stale ?? true) && now - lastSuccess > 300000;
 		rows.set(tool,row);
 	}
-	return {status:snapshot.status, ...stats(result.totals), tools:[...rows.values()]};
+	const summary = {status:snapshot.status, ...stats(result.totals), tools:[...rows.values()]};
+	if (snapshot.live) {
+		const {five,hour,perMinute,alerts,top,known,count,costs} = snapshot.live;
+		summary.live = {five,hour,perMinute,alerts,top:tools.includes(top) ? top : null,known,count,
+			costs:costs.map(({currency,amount}) => ({currency,amount}))};
+	}
+	return summary;
 }
 
 // Only the active currency and totals reach the HUD. Discard metering rows page by page.
@@ -122,13 +153,44 @@ function createSurfaces({snapshot,overview,charges,open,settings,save,testDispla
 	const url = pathToFileURL(file).href;
 	let hud, quick, drag, lens;
 	let mode = [0,1,2].includes(settings.hudMode) ? settings.hudMode : 1;
-	let position = settings.hudPosition;
-	if (!Number.isFinite(position?.x) || !Number.isFinite(position?.y)) position = {x:0.96,y:0.1,side:null};
-	position = {...position,x:ratio(position.x),y:ratio(position.y)};
-	const display = () => testDisplay ?? screen.getAllDisplays().find(d => d.id === position.display) ?? screen.getPrimaryDisplay();
-	const bounds = () => place(display().workArea, position.side ? tab : modes[mode], position);
+	function available() {
+		const all = screen.getAllDisplays();
+		if (testDisplay) return all.filter(d => d.id === testDisplay.id && (d.bounds.x !== 0 || d.bounds.y !== 0));
+		const primary = screen.getPrimaryDisplay().id;
+		return all.sort((a,b) => Number(b.id === primary) - Number(a.id === primary));
+	}
+	let displays = available();
+	let position = displayState(settings,displays);
+	let style = defaults;
+	if (settings.hudLayout && position) {
+		try { style = validateLayout({...settings.hudLayout,display:position.display},displays); }
+		catch { style = defaults; }
+	}
+	const display = () => displays.find(d => d.id === position?.display);
+	const bounds = () => place(display().workArea,position.side ? tab : modes[mode],position);
+	function remember(next) {
+		const positions = settings.hudPositions ??= {};
+		const old = settings.hudPosition;
+		if (Number.isInteger(old?.display)) positions[old.display] ??= old;
+		if (position) positions[position.display] = position;
+		positions[next.display] = next;
+		settings.hudPosition = position = next;
+	}
+	function layout() {
+		return {...style,metrics:[...style.metrics],display:position?.display ?? null,
+			displays:displays.map(({id,label,workArea},i) => ({id,label:`${i+1} · ${label || '显示器'} (${workArea.width}×${workArea.height})`}))};
+	}
+	function configureLayout(value) {
+		const next = validateLayout(value,displays);
+		drag = null;
+		remember(displayState(settings,displays,next.display));
+		style = settings.hudLayout = next;
+		save();
+		refreshHud();
+		return layout();
+	}
 	function quickBounds() {
-		if (testDisplay) return place(testDisplay.workArea,quickSize,{x:0.5,y:0.5});
+		if (testDisplay) return place(display().workArea,quickSize,{x:0.5,y:0.5});
 		const cursor = screen.getCursorScreenPoint();
 		const work = screen.getDisplayNearestPoint(cursor).workArea;
 		return place(work,quickSize,drop(work,quickSize,{x:cursor.x-quickSize.width/2,y:cursor.y-quickSize.height-8}));
@@ -165,9 +227,11 @@ function createSurfaces({snapshot,overview,charges,open,settings,save,testDispla
 		return win;
 	}
 	function showHud() {
+		if (!position) return;
 		if (!hud) {
 			hud = make(bounds());
-			lens = attachGlass(hud,screen,() => !!drag);
+			const glassScreen = testDisplay ? {getAllDisplays:available,dipToScreenRect:(win,rect) => screen.dipToScreenRect(win,rect)} : screen;
+			lens = attachGlass(hud,glassScreen,() => !!drag);
 			if (!lens && process.platform === 'win32') hud.setBackgroundMaterial('acrylic');
 		}
 		hud.setBounds(bounds());
@@ -189,6 +253,7 @@ function createSurfaces({snapshot,overview,charges,open,settings,save,testDispla
 	}
 	function trayClick() {
 		if (!settings.quick) return false;
+		if (!position) return true;
 		if (!quick) {
 			quick = make(quickBounds());
 			if (process.platform === 'win32') quick.setBackgroundMaterial('acrylic');
@@ -208,11 +273,11 @@ function createSurfaces({snapshot,overview,charges,open,settings,save,testDispla
 	ipcMain.handle('surface:read', async event => {
 		const win = sender(event);
 		if (!win) return;
-		return {...await today.read(),quick:win === quick,mode,docked:!!position.side,glass:win === hud ? lens?.state() : null};
+		return {...await today.read(),quick:win === quick,mode,docked:!!position?.side,layout:win === hud ? style : defaults,glass:win === hud ? lens?.state() : null};
 	});
 	function command(event,action,value) {
 		const win = sender(event);
-		if (!win?.isVisible()) return;
+		if (!position || !win?.isVisible()) return;
 		if (action === 'open' && (value === '' || value === 'budget' || tools.includes(value))) {
 			quick?.hide();
 			open(value);
@@ -220,6 +285,7 @@ function createSurfaces({snapshot,overview,charges,open,settings,save,testDispla
 			if (win === hud) toggleHud(); else quick.hide();
 		} else if (win === hud) {
 			if (action === 'start') {
+				if (style.locked || position.side) return;
 				const cursor = screen.getCursorScreenPoint();
 				const rect = hud.getBounds();
 				drag = {x:cursor.x-rect.x,y:cursor.y-rect.y};
@@ -227,34 +293,48 @@ function createSurfaces({snapshot,overview,charges,open,settings,save,testDispla
 			}
 			if (drag && (action === 'move' || action === 'end')) {
 				const cursor = screen.getCursorScreenPoint();
-				const point = {x:cursor.x-drag.x,y:cursor.y-drag.y};
+				const raw = {x:cursor.x-drag.x,y:cursor.y-drag.y};
+				const point = testDisplay ? confinedPoint(display().workArea,modes[mode],raw) : raw;
 				if (action === 'move') return hud.setPosition(point.x,point.y);
-				const target = screen.getDisplayNearestPoint(cursor);
-				position = {...drop(target.workArea,modes[mode],point),display:target.id};
+				const target = testDisplay ? display() : screen.getDisplayNearestPoint(cursor);
+				remember({...drop(target.workArea,modes[mode],point),display:target.id});
 				drag = null;
 			} else if (action === 'mode') settings.hudMode = mode = (mode+1)%3;
-			else if (action === 'restore') position.side = null;
+			else if (action === 'restore') remember({...position,side:null});
 			else if (action === 'dock') {
-				position.x = Math.round(position.x);
-				position.side = position.x ? 'right' : 'left';
+				const x = Math.round(position.x);
+				remember({...position,x,side:x ? 'right' : 'left'});
 			} else return;
-			settings.hudPosition = position;
-			hud.setBounds(bounds());
-			lens?.sync();
-			hud.webContents.send('surface:refresh');
+			refreshHud();
 			save();
 		}
 	}
 	ipcMain.on('surface:command',command);
+	function refreshHud(reset = false) {
+		if (hud?.isVisible()) {
+			hud.setBounds(bounds());
+			hud.webContents.send('surface:refresh');
+		}
+		lens?.sync(reset);
+	}
 	function reposition() {
-		if (!drag && hud?.isVisible()) hud.setBounds(bounds());
-		lens?.sync(true);
+		drag = null;
+		displays = available();
+		position = displayState(settings,displays);
+		if (!position) {
+			hud?.hide();
+			quick?.hide();
+			lens?.sync(true);
+			return;
+		}
+		if (settings.hud && !hud?.isVisible()) showHud();
+		refreshHud(true);
 		if (quick?.isVisible()) quick.setBounds(quickBounds());
 	}
 	const changes = ['display-added','display-removed','display-metrics-changed'];
 	for (const name of changes) screen.on(name,reposition);
 	if (settings.hud) showHud();
-	return {toggleHud,toggleQuick,trayClick,configureBudget,changed:today.changed,destroy() {
+	return {toggleHud,toggleQuick,trayClick,configureBudget,layout,configureLayout,changed:today.changed,destroy() {
 		for (const name of changes) screen.off(name,reposition);
 		ipcMain.removeHandler('surface:read');
 		ipcMain.off('surface:command',command);
@@ -264,4 +344,4 @@ function createSurfaces({snapshot,overview,charges,open,settings,save,testDispla
 		quick?.destroy();
 	}};
 }
-module.exports = {createSurfaces,createTodayReader,createBudgetReader,place,drop,summarize};
+module.exports = {createSurfaces,createTodayReader,createBudgetReader,place,drop,summarize,validateLayout,displayState,confinedPoint};

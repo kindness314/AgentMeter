@@ -4,17 +4,29 @@ const rounded = value => Number(value.toPrecision(14));
 const billable = row => row.amountType !== 'subscription' && pricingStatus(row) === 'priced';
 const bin = () => ({ count: 0, samples: 0, value: null });
 
-function groupKey(dimension, row, project) {
-	if (dimension === 'project') return project;
-	if (dimension === 'model') return JSON.stringify([row.tool, row.provider || null, row.model || null]);
-	return row.tool;
+function keyForDimension(dimension) {
+	if (dimension === 'project') return (row, project) => project;
+	if (dimension !== 'model') return row => row.tool;
+	// Serialize each distinct model once per traversal, including across the period boundary.
+	const tools = new Map();
+	return row => {
+		const provider = row.provider || null, model = row.model || null;
+		let providers = tools.get(row.tool);
+		if (!providers) tools.set(row.tool, providers = new Map());
+		let models = providers.get(provider);
+		if (!models) providers.set(provider, models = new Map());
+		let key = models.get(model);
+		if (!key) models.set(model, key = JSON.stringify([row.tool, provider, model]));
+		return key;
+	};
 }
 
 // Attribute known totals only. No matches in either period is different from a measured zero.
 export function changes(history, metadata, dimension, currency) {
 	const groups = new Map();
+	const groupKey = keyForDimension(dimension);
 	const collect = period => (row, project) => {
-		const key = groupKey(dimension, row, project);
+		const key = groupKey(row, project);
 		let item = groups.get(key);
 		if (!item) {
 			item = { key, current: bin(), previous: bin() };
@@ -57,8 +69,9 @@ export function changes(history, metadata, dimension, currency) {
 
 export function changeEvidence(history, metadata, dimension, key) {
 	const current = [], previous = [];
+	const groupKey = keyForDimension(dimension);
 	const collect = rows => (row, project) => {
-		if (groupKey(dimension, row, project) === key) rows.push(row);
+		if (groupKey(row, project) === key) rows.push(row);
 	};
 	history.visitUsage(metadata, collect(current), collect(previous));
 	return { current, previous };
@@ -95,9 +108,14 @@ function compareWindows(item, first, last) {
 
 function attemptCount(attempts, row) {
 	let record = attempts.get(row.request);
-	if (!record) {
-		attempts.set(row.request, { count: 1, first: row.attempt });
+	// Most requests occur once. Store the first attempt directly until a retry arrives.
+	if (record === undefined) {
+		attempts.set(row.request, row.attempt ?? null);
 		return 1;
+	}
+	if (record === null || typeof record !== 'object') {
+		if (record != null && record === row.attempt) return 1;
+		attempts.set(row.request, record = { count: 1, first: record });
 	}
 	if (row.attempt != null) {
 		if (record.first === row.attempt || record.seen?.has(row.attempt)) return record.count;

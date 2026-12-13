@@ -57,13 +57,12 @@ async function run() {
 		server.close();
 		// An IME can outlive the dialog and continue resolving folders under the same profile.
 		const items = fs.readdirSync(root);
-		const retained = items.some(item => item.toLowerCase() === 'appdata');
 		for (const item of items) {
-			if (item.toLowerCase() === 'appdata' || (retained && folders.includes(item))) continue;
+			if (item.toLowerCase() === 'appdata' || folders.includes(item)) continue;
 			fs.rmSync(path.join(root,item), {recursive:true,maxRetries:3});
 		}
-		if (!fs.readdirSync(root).length) fs.rmdirSync(root);
-		else console.log('Retained external input-method data and shell folders in',root);
+		for (const folder of folders) assert.ok(fs.statSync(path.join(root,folder)).isDirectory());
+		console.log('Retained shell folders and any external input-method data in',root);
 	}
 }
 run().catch(error => { console.error(error); process.exitCode = 1; });

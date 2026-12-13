@@ -2,6 +2,7 @@ import { activityHistory, analyze, comparisonPeriod, decodePage, prepareHistory,
 import * as panel from './monitor-panel.js';
 import { defaults as watchDefaults, monthlyWatch, validatePolicy, watchSpan } from './budget.js';
 import { applyPrices, inclusiveInput, priceBook, supportsRates } from './pricing.js';
+import { healthReport, restorePreferences, setupControls, showLive, syncPreferences } from './monitor-controls.js';
 
 const { monitor } = window;
 const { el, button, display, tools, dimensions, options } = panel;
@@ -55,6 +56,14 @@ let visible = false;
 let pending = false;
 let again = false;
 let busy = false;
+const loadBackups = setupControls(runAction, notify);
+try { await restorePreferences(); }
+catch { notify('无法恢复本地设置，已保留恢复文件。'); }
+function savePreferences() {
+	void syncPreferences().then(ok => {
+		if (!ok) notify('单价或预算无法同步，请检查设置及备份状态。');
+	}).catch(() => notify('未能同步本地备份设置。'));
+}
 
 function dateText(ms) {
 	const date = new Date(ms);
@@ -164,6 +173,7 @@ function reset(tool = '') {
 }
 function clearFilters() {
 	localStorage.setItem('monitorPeriod', 'all');
+	savePreferences();
 	reset();
 	changed();
 }
@@ -176,6 +186,11 @@ function navigate(next, keepGroups = false) {
 	}
 	if (page !== 'sessions') previousGroup = null;
 	byId('settings').hidden = page !== 'settings';
+	showLive(snapshot?.live, page === 'overview');
+	if (page === 'settings') {
+		if (snapshot) updateSources(snapshot.sources);
+		void loadBackups();
+	}
 	content.hidden = page === 'settings';
 	byId('query').hidden = content.hidden || page === 'budget' || !!snapshot?.progress;
 	panel.resetPages(keepGroups);
@@ -367,7 +382,7 @@ function notify(message) {
 	noticeTimer = setTimeout(() => { byId('notice').textContent = ''; }, 3500);
 }
 function updateBusy() {
-	for (const control of document.querySelectorAll('#settings button, #save, #copy')) control.disabled = busy;
+	for (const control of document.querySelectorAll('#settings button, #backup-dialog button, #save-layout, #save, #copy')) control.disabled = busy;
 }
 async function runAction(fn) {
 	if (busy) return;
@@ -378,10 +393,16 @@ async function runAction(fn) {
 	finally { busy = false; updateBusy(); }
 }
 function updateSources(sources) {
+	const count = status => sources.filter(source => source.status === status).length;
+	byId('source-health').textContent = `正在采集 ${count('active')} · 读取失败 ${count('failed')} · 暂无记录 ${count('empty')} · 未发现目录 ${count('missing')}。文件数仅统计最近一次检查。`;
 	byId('sources').replaceChildren(panel.sources(sources, source => runAction(async () => {
 		if (!window.confirm(`停止采集此目录？\n${source.root}`)) return;
 		const removed = await monitor.removeSource(source.tool, source.instance);
 		notify(removed ? '已移除数据源' : '未能移除数据源');
+		await refresh();
+	}), source => runAction(async () => {
+		const ok = await monitor.rescan(source.tool, source.instance);
+		notify(ok ? '已完成来源复查' : '复查失败，请查看来源状态。');
 		await refresh();
 	})));
 	updateBusy();
@@ -417,8 +438,9 @@ async function refresh() {
 			return;
 		}
 		showStatus(next.status);
-		if (next.status === 'stopped') return;
-		if (!snapshot || JSON.stringify(next.sources) !== JSON.stringify(snapshot.sources)) updateSources(next.sources);
+		showLive(next.live, page === 'overview');
+		if (next.status === 'stopped') { snapshot = next; return; }
+		if (page === 'settings' && (!snapshot || JSON.stringify(next.sources) !== JSON.stringify(snapshot.sources))) updateSources(next.sources);
 		for (const name of ['hud', 'quick']) {
 			const toggle = byId(`toggle-${name}`);
 			const checked = String(next[name]);
@@ -525,6 +547,7 @@ byId('budget-form').onsubmit = event => {
 	try { localStorage.setItem(policyKey, JSON.stringify(next)); }
 	catch { byId('budget-error').textContent = '无法保存预算，请检查本地存储权限和空间。'; return; }
 	policy = next;
+	savePreferences();
 	void monitor.configureBudget(policy, policy.budgets.length ? rules : []);
 	watch = null;
 	budgetDialog.close();
@@ -597,6 +620,7 @@ function saveRates(next) {
 	catch { byId('rate-error').textContent = '本地单价保存失败，请检查存储空间和权限。'; return; }
 	rules = next;
 	book = nextBook;
+	savePreferences();
 	if (policy.budgets.length) void monitor.configureBudget(policy, rules);
 	applyPrices(rows, book);
 	watch = null;
@@ -644,6 +668,7 @@ try {
 	byId('add-rate').hidden = true;
 }
 if (rules.length) renderRates();
+savePreferences();
 if (policy.budgets.length) void monitor.configureBudget(policy, rules);
 
 options(byId('filter-tool'), { '': '全部工具', ...tools, '未知': '未知' }, '');
@@ -666,6 +691,7 @@ if (savedPeriod && savedPeriod !== 'custom' && Array.from(preset.options).some(o
 }
 preset.onchange = () => {
 	localStorage.setItem('monitorPeriod', preset.value === 'custom' ? 'all' : preset.value);
+	savePreferences();
 	setPeriod(preset.value);
 };
 byId('from').onchange = byId('to').onchange = changed;
@@ -679,6 +705,11 @@ byId('day-dialog').onclose = () => byId('day-body').replaceChildren();
 byId('close-session').onclick = () => sessionDialog.close();
 sessionDialog.onclose = () => { if (!sessionDialog.open) byId('session-body').replaceChildren(); };
 byId('close-event').onclick = () => byId('event-dialog').close();
+byId('export-health').onclick = () => runAction(async () => {
+	const data = await monitor.snapshot();
+	if (data.status === 'stopped') return notify('采集已停止，暂时无法导出诊断。');
+	notify(await monitor.save('json', healthReport(data.sources)) ? '已导出脱敏诊断' : '未保存诊断');
+});
 byId('add-source').onclick = () => runAction(async () => {
 	const added = await monitor.addSource(byId('source-tool').value);
 	notify(added ? '已添加目录' : '未添加目录。请选择可读且与现有来源不重叠的目录。');
@@ -698,11 +729,18 @@ for (const [name, toggle] of [['hud', monitor.toggleHud], ['quick', monitor.togg
 	});
 }
 monitor.onFilter(tool => {
+	byId('backup-dialog').close();
+	byId('layout-dialog').close();
 	budgetDialog.close();
 	rateDialog.close();
 	byId('event-dialog').close();
 	byId('day-dialog').close();
 	sessionDialog.close();
+	if (tool === 'settings' || tool === 'overview') {
+		navigate(tool);
+		void refresh();
+		return;
+	}
 	if (tool === 'budget') {
 		// The HUD can be ahead of a hidden panel. Keep its cursor, but refresh before showing amounts.
 		revision = undefined;

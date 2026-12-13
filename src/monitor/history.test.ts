@@ -20,6 +20,41 @@ const child = { ...first, session: "child", parent: "root", id: "e2", time: firs
 const zero = { ...first, id: "e3", time: first.time + 2, total: 0 };
 const a = { from: 0, to: 2, events: [first, child] };
 
+test('rolling readings expire without writes and include late usage without disturbing cursors', () => {
+	const db = openHistory(file());
+	try {
+		const now = first.time, config = { perMinute: 2, spike: 2, book: new Map() };
+		const samples = [-3600000, -300000, -59999, 0, 1].map((ms, i) => ({...first, id:String(i), time:now+ms,
+			total:[100,10,20,0,40][i], amount:i, amountType:i===3?'subscription':'actual', currency:'USD'}));
+		db.appendBatch(stream,{from:0,to:5,events:samples});
+		const {cursor} = db.sync();
+		const live = db.live(now, config);
+		expect(live).toMatchObject({five:20,hour:30,perMinute:4,top:'fixture',known:3,count:3,costs:[{currency:'USD',amount:3}]});
+		expect(live.alerts).toHaveLength(2);
+		expect(JSON.stringify(live)).not.toContain('root');
+		expect(db.live(now+1,config)).toMatchObject({five:60,hour:70});
+		db.appendBatch(stream,{from:5,to:6,events:[{...child,time:now-10}]});
+		expect(db.live(now+1,config)).toMatchObject({known:4,count:5,hour:70});
+		expect([...db.sync(cursor).rows].map(row=>row.id)).toEqual(['e2']);
+		expect(db.live(now+3600001,config)).toMatchObject({five:null,hour:null,perMinute:null,alerts:[],costs:[]});
+		expect(db.live(now-59999,config).five).toBe(30);
+	} finally { db.close(); }
+});
+
+test('rolling charges use dated local rates and suppress growth over incomplete baselines', () => {
+	const db = openHistory(file());
+	try {
+		const now = first.time;
+		const rule = {input:2,output:3,cacheRead:0,cacheWrite:0,currency:'CNY'};
+		const book = new Map([['codex',new Map([['m',new Map([['',[{from:now,rule}]]])]])]]);
+		const config = {perMinute:3,spike:2,book};
+		db.appendBatch({...stream,tool:'codex'},{from:0,to:3,events:[{...child,time:now-300001},
+			{...first,id:'previous',time:now-300002,total:1},{...first,model:'m',input:1000000,cacheRead:0,output:0,total:1000000}]});
+		expect(db.live(now, config)).toMatchObject({costs:[{currency:'CNY',amount:2}],alerts:[]});
+		expect(db.live(now,{...config,book:new Map()}).costs).toEqual([]);
+	} finally { db.close(); }
+});
+
 test("keeps parent evidence, zero and unknown across reopen without payload", () => {
 	const path = file();
 	let db = openHistory(path);

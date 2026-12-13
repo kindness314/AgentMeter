@@ -71,8 +71,10 @@ test('a targeted scan isolates unrelated changes, reconciles missing paths and s
 		appendFileSync(file,entry(3)+'\n');
 		appendFileSync(sibling,entry(4)+'\n');
 		await collect('p/one.jsonl');
+		expect(report).toMatchObject({scope:'watch',filesRead:1,filesSkipped:0,filesFailed:0});
 		expect(history.summary().total).toBe(15);
 		await collect();
+		expect(report).toMatchObject({scope:'full',filesRead:1,filesSkipped:1,filesFailed:0});
 		expect(history.summary().total).toBe(22);
 		renameSync(sibling,join(root,'rotated.jsonl'));
 		appendFileSync(file,entry(5)+'\n');

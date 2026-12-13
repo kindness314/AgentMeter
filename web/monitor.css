@@ -197,6 +197,24 @@ tr:hover td { background: var(--panel); }
 .evaluation dt { color: var(--fg); font-weight: 600; }
 .evaluation dd { color: #b7c6d7; overflow-wrap: anywhere; }
 .empty { margin-top: 28px; border-block: 1px solid var(--border); padding: 36px; justify-content: center; color: var(--muted); }
+#live { padding: 0 0 12px; margin-bottom: 14px; border-bottom: 1px solid var(--border); }
+#live .line { column-gap: 20px; row-gap: 4px; }
+#live strong { font: 600 15px/1.5 var(--mono); }
+#live .muted, #live .warning, #source-health { margin-top: 5px; }
+#layout-dialog { width: min(92vw, 540px); }
+#layout-form, #backup-list { display: grid; gap: 12px; margin: 14px 0; }
+#layout-form label { display: inline-flex; align-items: center; gap: 8px; min-width: 0; }
+#layout-form select { flex: 1; min-width: 0; }
+#layout-form input[type=number] { width: 68px; }
+#layout-form input[type=checkbox] { min-height: auto; width: 16px; height: 16px; accent-color: var(--accent); }
+#layout-error:empty { display: none; }
+#hud-metrics .line, #backup-list .line { padding: 5px 0; border-bottom: 1px solid var(--border-soft); }
+#hud-metrics label, #backup-list .readout { flex: 1; }
+#hud-metrics button { min-height: 28px; font-size: 13px; }
+#backup-dialog { width: min(92vw, 740px); }
+#backup-directory, #backup-result, #backup-pending:not(:empty) { margin-top: 12px; overflow-wrap: anywhere; }
+#backup-result { position: sticky; bottom: 0; background: var(--bg); }
+#sources td:last-child button { display: block; }
 #settings > .heading:first-child { margin-top: 0; }
 #sources { margin-top: 16px; }
 .month-notice { font-size: 13px; margin-top: 10px; }

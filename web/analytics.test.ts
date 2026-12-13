@@ -160,6 +160,27 @@ test('successive appends update hourly metrics and leave earlier results intact'
 	for (const { result, expected } of [before, retry, failed]) expect(result).toEqual(expected);
 });
 
+test('comparison totals isolate returned prices and refresh for filters and earlier arrivals', () => {
+	const priced = (time: number, model: string) => row(time, { model, total: time, amount: time, currency: 'USD', amountType: 'actual',
+		cacheEstimate: { currency: 'USD', count: 1, withoutCache: time, withCache: 1, readSavings: time - 1, writePremium: 0 } });
+	const history = prepareHistory([priced(1, 'red'), priced(2, 'blue'), priced(10, 'red')]);
+	const period = { from: 10, to: 20, compare: 'previous' };
+	const first = analyze(history, period);
+	first.comparison.costs[0].amount = 99;
+	first.comparison.cacheCosts[0].count = 99;
+	history.append([priced(11, 'blue')]);
+	const second = summarizeHistory(history, period);
+	expect(second.comparison).toMatchObject({ total: 3, costs: [{ amount: 3 }], cacheCosts: [{ count: 2 }] });
+	expect(summarizeHistory(history, { ...period, filters: { model: 'red' } }).comparison.total).toBe(1);
+	expect(summarizeHistory(history, { ...period, search: 'blue' }).comparison.total).toBe(2);
+	history.append([priced(4, 'blue')]);
+	expect(summarizeHistory(history, { ...period, search: 'blue' }).comparison.total).toBe(6);
+	history.append([priced(3, 'red')]);
+	expect(analyze(history, period).comparison.total).toBe(10);
+	expect(second.comparison.total).toBe(3);
+	expect(first.events.map(event => event.time)).toEqual([10]);
+});
+
 test('large interleaved additions preserve previous prices and match a full rebuild after metadata changes', () => {
 	const price = { currency: 'USD', amountType: 'actual', amount: 2 };
 	const { append, check } = historyFixture([row(1, price), row(2, { session:'z', total:0 })]);

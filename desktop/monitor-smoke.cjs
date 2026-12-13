@@ -7,6 +7,8 @@ const { startDesktop } = require("./monitor-app.cjs");
 const root = process.argv[2];
 assert.match(root, /^desktop-[a-zA-Z0-9]+$/);
 const workspace = path.resolve(__dirname, "../.tmp", root);
+assert.equal(process.env.OMP_SEE_TEST_SECONDARY,'1');
+for (const key of ['USERPROFILE','HOME','TEMP','TMP','LOCALAPPDATA','APPDATA']) assert.equal(process.env[key],workspace);
 const source = path.join(workspace, "input");
 const data = path.join(workspace, "data");
 app.setPath("userData", path.join(workspace, "profile"));
@@ -49,6 +51,16 @@ async function run() {
 	await shown(/2 \/ 3/);
 	assert.equal(desktop.win.isVisible(), true);
 	console.log("Restored", await evaluate('document.querySelector("#coverage").textContent'));
+	assert.match(await evaluate('document.querySelector("#live").innerText'), /2\.4/);
+	const capture = async name => {
+		await evaluate('new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve(true))))');
+		fs.writeFileSync(path.resolve(__dirname,`../.tmp/monitor-${name}.png`),(await desktop.win.webContents.capturePage()).toPNG());
+	};
+	await capture('live');
+	desktop.menu.items.find(item=>item.label==='数据源与备份').click();
+	await shown(/数据源健康/);
+	desktop.menu.items.find(item=>item.label==='实时用量').click();
+	await shown(/近 5 分钟/);
 	const click = selector => evaluate(`document.querySelector(${JSON.stringify(selector)}).click()`);
 	async function toggle(selector) {
 		// A native show/hide event can precede the renderer completing the previous IPC action.
@@ -78,7 +90,9 @@ async function run() {
 		if (tab === "reports") {
 			assert.equal(await evaluate('document.querySelector("#format").options.length'), 3);
 			const {clipboard} = require('electron');
-			if (!(await clipboard.read()).length) {
+			const submit = require('node:util').promisify(require('node:child_process').execFile);
+			const formats = await submit('powershell.exe',['-NoProfile','-Command',`Add-Type -Namespace Monitor -Name Native -MemberDefinition '[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern int CountClipboardFormats();'; [Monitor.Native]::CountClipboardFormats()`],{windowsHide:true});
+			if (formats.stdout.trim() === '0' && !(await clipboard.read()).length) {
 				await click('#copy');
 				await shown(/报告已复制/);
 				const text = await clipboard.readText();
@@ -88,17 +102,38 @@ async function run() {
 			} else console.log('Preserved existing clipboard');
 			assert.equal(process.env.USERPROFILE, workspace);
 			for (const folder of ['Desktop', 'Documents', 'Downloads']) assert.ok(fs.statSync(path.join(workspace, folder)).isDirectory());
-			const destination = path.join(workspace,'合成报告.json');
+			const destination = path.join(workspace,'Documents','合成报告.json');
 			await evaluate(`const formatSelect = document.getElementById('format'); formatSelect.value='json'; formatSelect.dispatchEvent(new Event('change'))`);
-			const submit = require('node:util').promisify(require('node:child_process').execFile);
 			const save = submit('powershell.exe',['-NoProfile','-ExecutionPolicy','Bypass','-File',path.resolve(__dirname,'../scripts/monitor-save.test.ps1'),
 				String(process.pid),String(desktop.win.getNativeWindowHandle().readBigUInt64LE()),destination],{timeout:12000,windowsHide:true});
 			await Promise.all([save,click('#save')]);
 			await shown(/报告已导出/);
 			assert.equal(JSON.parse(fs.readFileSync(destination,'utf8')).totals.total,12);
+			fs.unlinkSync(destination);
 			console.log('Native save dialog and exported total verified');
 		}
 	}
+	await toggle('#sources button');
+	await shown(/已完成来源复查/);
+	await shown(/强制复查/);
+	const safe = await evaluate(`import('./monitor-controls.js').then(async m => m.healthReport((await window.monitor.snapshot()).sources))`);
+	assert.doesNotMatch(safe,/root|instance|desktop-|session|rows/);
+	assert.equal(JSON.parse(safe)[0].filesRead,1);
+	await capture('health');
+	await toggle('#edit-layout');
+	await shown(/锁定拖动/);
+	assert.equal(await evaluate('document.querySelector("#hud-display").options.length'),1);
+	await click('#hud-metrics input[value=health]');
+	await click('#hud-lock');
+	await click('#hud-metrics button[aria-label="上移实时速率"]');
+	await click('#hud-metrics button[aria-label="上移实时速率"]');
+	await evaluate('document.querySelector("#hud-size").value=14;document.querySelector("#hud-opacity").value=90');
+	await capture('layout');
+	await click('#save-layout');
+	await shown(/已保存浮窗布局/);
+	const custom = await evaluate('window.monitor.layout()');
+	assert.deepEqual(custom.metrics,['rate','total','alerts','budget','tools']);
+	assert.ok(custom.locked && custom.fontSize===14 && custom.opacity===90);
 	async function surface(kind) {
 		for (let i = 0; i < 50; i++) {
 			for (const win of BrowserWindow.getAllWindows()) {
@@ -131,6 +166,8 @@ async function run() {
 	let background = backgrounds[0];
 	await toggle('#toggle-hud');
 	const hud = await surface('standard');
+	assert.equal(await hud.webContents.executeJavaScript(`document.querySelector('#health').hidden && document.querySelector('#handle').dataset.locked==='true' && document.querySelector('#rate').innerText.includes('Token/分')`),true);
+	await evaluate(`window.monitor.configureLayout({...${JSON.stringify(custom)},metrics:['total','health','rate','alerts','budget','tools'],fontSize:13,opacity:100,locked:false})`);
 	assert.equal(screen.getDisplayMatching(hud.getBounds()).id,target.id);
 	function backdrop(color) {
 		const {x,y,width,height} = background.getBounds();
@@ -252,6 +289,26 @@ async function run() {
 	await click('[data-tab="settings"]');
 	await toggle('#toggle-hud');
 	await toggle('#toggle-quick');
+	await toggle('#create-backup');
+	await shown(/已备份 4 条事件/);
+	await toggle('#show-backups');
+	await shown(/手动 ·/);
+	assert.ok(await evaluate(`document.querySelector('[data-restore^="auto-"]')!==null`));
+	const manual = '[data-restore^="manual-"]';
+	await click(manual);
+	await shown(/确认恢复/);
+	await capture('backups');
+	await click(manual);
+	await shown(/等待恢复/);
+	await click('#backup-pending button');
+	await shown(/已取消恢复/);
+	await click(manual);
+	await shown(/确认恢复/);
+	await click(manual);
+	await shown(/等待恢复/);
+	await click('#close-backups');
+	await evaluate(`localStorage.setItem('monitorPeriod','yesterday')`);
+	console.log('Live rate, health checks, HUD layout, automatic / manual backups, verification and restore cancellation passed');
 	console.log('Nine tabs, budget cancellation, daily usage, report formats, docking, restore, percentages and filtered navigation passed');
 	await desktop.stop();
 	assert.equal(desktop.tray.isDestroyed(), true);
@@ -261,6 +318,8 @@ async function run() {
 	await shown(/无可用来源/);
 	await shown(/3 \/ 4/);
 	assert.equal(await evaluate('document.querySelector("#total").textContent'), '19');
+	assert.notEqual(await evaluate('localStorage.getItem("monitorPeriod")'),'yesterday');
+	assert.ok(await evaluate('window.monitor.backups().then(result=>result.items.some(b=>b.kind==="restore" && b.count===4))'));
 	console.log("Reopened", await evaluate('document.querySelector("#coverage").textContent'));
 	fs.writeFileSync(path.resolve(__dirname, "../.tmp/monitor.png"), (await desktop.win.webContents.capturePage()).toPNG());
 	const stopped = evaluate(`new Promise(resolve => window.monitor.onChange(async () => {

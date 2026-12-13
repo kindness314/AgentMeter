@@ -21,6 +21,8 @@ const invalid = [...routes.map(route => JSON.stringify({ type: `/api/${route}` }
 	'{"type":"wake","id":1,"files":["live.jsonl"]}', '{"type":"watchError","id":1}',
 	'{"type":"watch","id":1,"root":"forbidden"}', '{"type":"unwatch","id":1}',
 	'{"type":"events","cursor":-1}', '{"type":"events","cursor":"1"}',
+	'{"type":"dashboard","path":"PRIVATE"}', '{"type":"rescan","tool":"pi"}',
+	'{"type":"backup","path":"PRIVATE"}', '{"type":"restore","id":"../PRIVATE","root":"PRIVATE"}',
 	'{"type":"charges","from":0,"to":1,"cursor":0}', '{"type":"charges","from":1,"to":1}',
 	'{"type":"charges","from":0,"to":1,"extra":true}',
 	...badRanges.map(ranges => JSON.stringify({ type: 'events', ranges })),
@@ -67,7 +69,7 @@ const requests = [
 	{ type: 'events', cursor: 5, ranges: [current, comparison] },
 	{ type: 'events', cursor: 6, ranges: [current, comparison] },
 	{ type: 'events', cursor: 7, ranges: [{ from: 2, to: timestamp }] },
-	{ type: 'events', cursor: 8 }, { type: 'shutdown' },
+	{ type: 'events', cursor: 8 }, {type:'dashboard'}, {type:'rescan',tool:'pi',instance:'default'}, { type: 'shutdown' },
 ];
 const result = spawnSync(resolve('.tmp/monitor-worker.exe'),[file],{cwd:dir,encoding:'utf8',timeout:10000,maxBuffer:2*1024*1024,
 	input:requests.map(request => JSON.stringify(request)).join('\n') + '\n',
@@ -118,6 +120,10 @@ assert.deepEqual(new Set(both.map(row=>row.model)),new Set(events.map(row=>row.m
 readEvents(7, true, []);
 readEvents(8, false, []);
 assert.deepEqual(readEvents(9, false, [512, 512, 2]), events);
+assert.equal(pages[index].type,'summary');
+assert.equal(pages[index].live.hour,null);
+assert.equal(pages[index++].sources.find(s=>s.tool==='pi').filesRead,1);
+assert.deepEqual(pages[index++],{type:'result',ok:true});
 assert.deepEqual(pages.slice(index), [{ type: 'stopped' }]);
 assert.equal(events.find(row=>row.tool==='fixture').total,0);
 assert.equal(events.some(row=>Object.values(row).includes(null)),false);
