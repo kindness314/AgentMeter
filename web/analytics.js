@@ -137,6 +137,40 @@ function field(row, session, name) {
 	return value == null || value === '' ? unknown : String(value);
 }
 
+const eventKeys = ['tool', 'instance', 'session', 'id'];
+function eventOrder(a, b) {
+	for (const key of eventKeys) {
+		if (a[key] !== b[key]) return a[key] < b[key] ? -1 : 1;
+	}
+	return 0;
+}
+
+// Keep database order for timestamp ties and the first non-null session metadata.
+function mergeRows(rows, batch) {
+	batch.sort(eventOrder);
+	if (batch.length <= 128) {
+		let low = 0;
+		for (const row of batch) {
+			let high = rows.length;
+			while (low < high) {
+				const mid = Math.floor((low + high) / 2);
+				if (eventOrder(rows[mid], row) < 0) low = mid + 1;
+				else high = mid;
+			}
+			rows.splice(low, 0, row);
+			low++;
+		}
+		return;
+	}
+	// Merge a large backfill in place, leaving the unchanged prefix alone.
+	let i = rows.length, j = batch.length;
+	rows.length = i + j;
+	while (j) {
+		if (i && eventOrder(rows[i - 1], batch[j - 1]) > 0) rows[i + j - 1] = rows[--i];
+		else rows[i + j - 1] = batch[--j];
+	}
+}
+
 // A changed end date can change status and parent evidence. Retain only the two displayed periods.
 export function prepareHistory(rows) {
 	let current, comparison;
@@ -144,6 +178,12 @@ export function prepareHistory(rows) {
 		return previous?.from === from && previous.to === to ? previous : indexPeriod(rows, from, to);
 	}
 	return {
+		append(batch) {
+			if (!batch.length) return;
+			mergeRows(rows, batch);
+			if (current) current = indexPeriod(batch, current.from, current.to, current);
+			if (comparison) comparison = indexPeriod(batch, comparison.from, comparison.to, comparison);
+		},
 		query(metadata) {
 			const { from, to, comparisonRange } = metadata;
 			current = period(current, from, to);
@@ -155,12 +195,15 @@ export function prepareHistory(rows) {
 	};
 }
 
-function indexPeriod(rows, from, to) {
-	const histories = new Map(), priorStates = new Map();
+function indexPeriod(rows, from, to, previous) {
+	const histories = previous?.histories ?? new Map(), priorStates = previous?.priorStates ?? new Map();
 	const candidates = [];
-	let session;
+	const last = previous?.candidates.at(-1)?.row.time ?? -Infinity;
+	let session, rollup = previous?.rollup;
 	for (const row of rows) {
 		if (row.time >= to) continue;
+		// Late records and ties may change the order or evidence of earlier buckets.
+		if (previous && (row.time <= last || row.time < from)) return;
 		// Rows from SQLite are contiguous by session. Unsorted imports can revisit a prior session.
 		if (!session || row.session !== session.session || row.instance !== session.instance || row.tool !== session.tool) {
 			const key = sessionKey(row);
@@ -171,6 +214,12 @@ function indexPeriod(rows, from, to) {
 				histories.set(key, session);
 			}
 		}
+		if (previous && (session.startTime <= last || session.startTime < from)) {
+			// Earlier rows may inherit this metadata, including under filters and drilldown.
+			if (row.kind === 'session' || (row.project != null && row.project !== session.project) ||
+				(row.parent != null && row.parent !== session.parent) ||
+				((row.origin === 'main' || row.origin === 'child') && row.origin !== session.sessionType)) return;
+		}
 		session.startTime = Math.min(session.startTime, row.time);
 		session.lastTime = Math.max(session.lastTime, row.time);
 		session.project ??= row.project ?? null;
@@ -179,6 +228,12 @@ function indexPeriod(rows, from, to) {
 		if (row.origin === 'child') session.sessionType = 'child';
 		else if (row.origin === 'main' && session.sessionType !== 'child') session.sessionType = 'main';
 		if (states.has(row.kind) && (session.statusTime == null || row.time >= session.statusTime)) {
+			if (rollup?.sessions.has(session) && session.status !== row.kind) {
+				for (const target of [rollup.total, rollup.groups.get(field(row, session, 'tool')), rollup.sessions.get(session)]) {
+					if (session.status === 'active' || session.status === 'failed') target.stats[session.status]--;
+					if (row.kind === 'active' || row.kind === 'failed') target.stats[row.kind]++;
+				}
+			}
 			session.status = row.kind;
 			session.statusTime = row.time;
 		}
@@ -187,12 +242,13 @@ function indexPeriod(rows, from, to) {
 			priorStates.set(session, row);
 		}
 	}
+	if (previous && !candidates.length) return previous;
 	for (const session of histories.values()) {
 		if (session.sessionType === unknown && session.parent) session.sessionType = 'child';
 	}
 	candidates.sort((a, b) => a.row.time - b.row.time);
 	// Index outcomes before filtering: an error-only drilldown must retain recovery evidence.
-	const outcomes = new Map(), pending = new Map();
+	const outcomes = previous?.outcomes ?? new Map(), pending = previous?.pending ?? new Map();
 	for (const {row} of candidates) {
 		if (!row.request || (!pending.size && row.kind !== 'error')) continue;
 		if (row.kind !== 'error' && row.kind !== 'usage' && row.kind !== 'failed') continue;
@@ -206,13 +262,21 @@ function indexPeriod(rows, from, to) {
 			for (const error of attempts) {
 				const sameAttempt = row.kind === 'usage' && row.attempt != null && error.attempt != null && row.attempt <= error.attempt;
 				if (row.time <= error.time || sameAttempt) attempts[remaining++] = error;
-				else outcomes.set(error, row);
+				else {
+					outcomes.set(error, row);
+					if (error.time <= last) rollup = undefined;
+				}
 			}
 			if (remaining) attempts.length = remaining;
 			else pending.delete(key);
 		}
 	}
-	return { from, to, candidates, outcomes, priorStates };
+	if (previous) {
+		for (const entry of candidates) previous.candidates.push(entry);
+		previous.rollup = rollup;
+		return previous;
+	}
+	return { from, to, candidates, outcomes, priorStates, histories, pending };
 }
 
 function matchesSearch(row, session, query) {
@@ -223,17 +287,22 @@ function matchesSearch(row, session, query) {
 	return false;
 }
 
-function select({ from, to, candidates, outcomes, priorStates }, options, summaryOnly) {
+function select(index, options, summaryOnly) {
+	const { from, to, candidates, outcomes, priorStates } = index;
 	const { groupBy, bucket, filters, search } = options;
 	const criteria = Object.entries(filters);
-	const stateAtBucket = summaryOnly ? null : new Map(priorStates);
-	const total = accumulator(from, to), groups = new Map(), trend = new Map(), sessions = new Map();
-	const events = [], errors = [];
+	// Only the unfiltered tool view has stable membership when session status changes.
+	const live = !summaryOnly && groupBy === 'tool' && !criteria.length && !search;
+	const saved = live && index.rollup?.bucket === bucket ? index.rollup : undefined;
+	const stateAtBucket = summaryOnly ? null : saved?.stateAtBucket ?? new Map(priorStates);
+	const total = saved?.total ?? accumulator(from, to), groups = saved?.groups ?? new Map();
+	const trend = saved?.trend ?? new Map(), sessions = saved?.sessions ?? new Map();
+	const events = saved ? saved.events.slice() : [], errors = saved ? saved.errors.slice() : [];
 	const query = search.toLowerCase();
 	const hour = !summaryOnly && bucket === 'hour' ? new Date(0) : null;
 	let point, offset, date;
-	for (const entry of candidates) {
-		const { row, session } = entry;
+	for (let i = saved?.length ?? 0; i < candidates.length; i++) {
+		const { row, session } = candidates[i];
 		const state = !summaryOnly && states.has(row.kind);
 		const matches = (!criteria.length || !criteria.some(([name, value]) => field(row, session, name) !== value))
 			&& (!query || matchesSearch(row, session, query));
@@ -282,9 +351,16 @@ function select({ from, to, candidates, outcomes, priorStates }, options, summar
 		add(sessions.get(session), row, session, outcome);
 	}
 	if (summaryOnly) return total.stats;
-	const series = map => Array.from(map, ([key, value]) => ({ key, ...value.stats }));
-	return { totals: total.stats, events, errors, groups: series(groups), trend: series(trend),
-		sessions: Array.from(sessions, ([session, value]) => ({ ...session, ...value.stats })).sort((a, b) => b.lastTime - a.lastTime) };
+	if (live) index.rollup = { bucket, length:candidates.length, total, groups, trend, sessions, stateAtBucket, events, errors };
+	// A later append must not mutate an already displayed report or its currency amounts.
+	function snapshot({stats}, fields) {
+		const result = { ...fields, ...stats };
+		if (live) result.costs = stats.costs.map(cost => ({...cost}));
+		return result;
+	}
+	const series = map => Array.from(map, ([key, value]) => snapshot(value, {key}));
+	return { totals: live ? snapshot(total) : total.stats, events, errors, groups: series(groups), trend: series(trend),
+		sessions: Array.from(sessions, ([session, value]) => snapshot(value, session)).sort((a, b) => b.lastTime - a.lastTime) };
 }
 
 function evaluate({ totals, events, sessions }, from) {

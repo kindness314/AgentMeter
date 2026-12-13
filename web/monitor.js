@@ -25,32 +25,14 @@ let snapshot;
 let revision;
 let cursor;
 let loadedRange;
-const eventKeys = ['tool','instance','session','id'];
-function eventOrder(a, b) {
-	for (const key of eventKeys) {
-		if (a[key] !== b[key]) return a[key] < b[key] ? -1 : 1;
-	}
-	return 0;
-}
 function applyEvents(events) {
-	if (!events.append) rows = [];
-	const start = rows.length;
-	for (const page of events.pages) rows.push(...decodePage(JSON.parse(page)));
-	if (events.append && rows.length === start + 1) {
-		// A single live insert needs only a binary search, even for an older session.
-		const row = rows.pop();
-		let low = 0, high = rows.length;
-		while (low < high) {
-			const mid = Math.floor((low + high) / 2);
-			if (eventOrder(rows[mid], row) < 0) low = mid + 1;
-			else high = mid;
-		}
-		rows.splice(low, 0, row);
-	} else if (events.append) {
-		// Preserve the database tie-breaker for same-time state evidence.
-		rows.sort(eventOrder);
+	const batch = [];
+	for (const page of events.pages) batch.push(...decodePage(JSON.parse(page)));
+	if (events.append) history.append(batch);
+	else {
+		rows = batch;
+		history = prepareHistory(rows);
 	}
-	history = prepareHistory(rows);
 	lastScope = undefined;
 	filterValues = null;
 }

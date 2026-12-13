@@ -43,6 +43,88 @@ test('repeated queries retain evidence without sharing filtered state or looking
 	expect(first.trend[0].active).toBe(1);
 });
 
+type HistoryRow = { tool: string; instance: string; session: string; id: string; time: number; kind: string; origin: string };
+
+function historyFixture(initial: HistoryRow[]) {
+	const rows = initial.map(event => ({ ...event }));
+	const history = prepareHistory(rows);
+	let baseline = initial;
+	return {
+		append(...batch: typeof rows) {
+			baseline = baseline.concat(batch).sort((a, b) => {
+				for (const key of ['tool', 'instance', 'session', 'id'] as const) {
+					if (a[key] !== b[key]) return a[key] < b[key] ? -1 : 1;
+				}
+				return 0;
+			});
+			history.append(batch.map(event => ({ ...event })));
+			expect(rows).toEqual(baseline);
+		},
+		check(options = {}) {
+			const result = analyze(history, options);
+			const expected = analyze(baseline, options);
+			expect(result).toEqual(expected);
+			return { result, expected };
+		},
+	};
+}
+
+test('successive appends update hourly metrics and leave earlier results intact', () => {
+	const start = at(3, 1, 8), next = at(3, 1, 9);
+	const price = { currency: 'USD', amountType: 'actual' };
+	const { append, check } = historyFixture([row(start, { kind: 'active' }), row(start + 1, { ...price, amount: 1 }),
+		row(start + 2, { kind: 'error', request: 'r', attempt: 1 })]);
+	const options = { bucket: 'hour' };
+	const before = check(options);
+	append(row(start + 3, { ...price, amount: 2, total: 0, request: 'r', attempt: 2 }));
+	const retry = check(options);
+	expect(retry.result.totals).toMatchObject({ active: 1, recovered: 1, known: 1, total: 0 });
+	append(row(start + 4, { kind: 'failed' }), row(next, { kind: 'session', session: 't' }),
+		row(next + 1, { session: 't', amount: 0, amountType: 'actual', currency: 'CNY', total: 5 }));
+	const failed = check(options);
+	expect(failed.result.trend.map(p => [p.failed, p.newSessions])).toEqual([[1, 0], [0, 1]]);
+	append(row(next + 2, { kind: 'active' }), row(next + 3, { input: 0 }));
+	check(options);
+	for (const { result, expected } of [before, retry, failed]) expect(result).toEqual(expected);
+});
+
+test('large interleaved additions preserve previous prices and match a full rebuild after metadata changes', () => {
+	const price = { currency: 'USD', amountType: 'actual', amount: 2 };
+	const { append, check } = historyFixture([row(1, price), row(2, { session:'z', total:0 })]);
+	const before = check();
+	append(...Array.from({length: 150}, (_,i) => row(200-i, { ...price, session: ['s','z','a'][i % 3] })));
+	const priced = check();
+	expect(priced.result.totals.costs[0].amount).toBe(302);
+	expect(before.result).toEqual(before.expected);
+	append(row(201, { project:'alpha', origin:'child', parent:'z', kind:'session' }));
+	expect(check({filters:{sessionType:'child'},search:'alpha'}).result.totals.count).toBe(51);
+	check();
+	expect(priced.result).toEqual(priced.expected);
+});
+
+test('late batches preserve id ties, retry evidence and filtered comparison periods', () => {
+	const from = at(3, 2), to = at(3, 3);
+	const period = { from, to, compare: 'previous', groupBy: 'status' };
+	const { append, check } = historyFixture([row(from, { id: 'b', kind: 'active' }),
+		row(from + 2, { id: 'd', request: 'r', attempt: 2, total: 5 })]);
+	const before = check(period);
+	append(row(to, { kind: 'completed' }), row(from + 1, { id: 'c', kind: 'error', request: 'r', attempt: 1 }),
+		row(from, { id: 'a', kind: 'failed' }), row(from - 1, { project: 'Alpha', total: 7 }));
+	const current = check(period);
+	expect(current.result.comparison?.total).toBe(7);
+	expect(current.result.totals).toMatchObject({ active: 1, recovered: 1 });
+	const errors = { ...period, search: 'alpha', filters: { kind: 'error' } };
+	expect(check(errors).result.errors[0]).toMatchObject({ recovered: true, evidenceTime: from + 2 });
+	append(row(from + 1, { instance: 'b', total: 3 }), row(from + 1, { tool: 'claude', total: 2 }),
+		row(from - 2, { total: 4 }), row(from + 1, { session: 'other', total: 0 }));
+	check(errors);
+	check({ ...period, filters: { status: 'active' }, bucket: 'hour' });
+	check({ ...period, to: from + 2, filters: { kind: 'error' } });
+	check(period);
+	expect(before.result).toEqual(before.expected);
+	expect(current.result).toEqual(current.expected);
+});
+
 test('search finds mixed-case evidence, zero and unknown fields without joining neighboring fields', () => {
 	const events = [row(4,{project:'中文 Mixed',model:'beta',total:0,provider:'İ'}),row(5,{project:'other',model:'gamma',total:12})];
 	const history = prepareHistory(events);
