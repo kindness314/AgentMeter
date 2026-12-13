@@ -43,6 +43,7 @@ let previousGroup;
 let filterValues;
 let format = 'md';
 let timer, searchTimer, noticeTimer;
+let visible = false;
 let pending = false;
 let again = false;
 let busy = false;
@@ -335,14 +336,14 @@ function showStatus(status) {
 }
 async function refresh() {
 	clearTimeout(timer);
-	if (document.hidden) return;
+	if (!visible) return;
 	if (pending) { again = true; return; }
 	pending = true;
 	try {
 		let next, events, requestedRange;
 		try {
 			next = await monitor.snapshot();
-			if (next.status !== 'stopped' && !next.progress && page !== 'settings') {
+			if (visible && next.status !== 'stopped' && !next.progress && page !== 'settings') {
 				const ranges = eventRanges(period());
 				requestedRange = JSON.stringify(ranges);
 				if (ranges !== null && (next.revision !== revision || loadedRange !== requestedRange)) {
@@ -396,7 +397,7 @@ async function refresh() {
 			span.from !== result.metadata.from || span.to !== result.metadata.to) render();
 	} finally {
 		pending = false;
-		if (!document.hidden) timer = setTimeout(refresh, again ? 0 : snapshot?.progress ? 500 : 2000);
+		if (visible) timer = setTimeout(refresh, again ? 0 : snapshot?.progress ? 500 : 2000);
 		again = false;
 	}
 }
@@ -459,5 +460,9 @@ monitor.onFilter(tool => {
 	void refresh();
 });
 monitor.onChange(() => { void refresh(); });
-document.addEventListener('visibilitychange', refresh);
-void refresh();
+monitor.onVisibility(next => {
+	if (visible === next) return;
+	visible = next;
+	if (visible) void refresh();
+	else clearTimeout(timer);
+});

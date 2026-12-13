@@ -137,6 +137,12 @@ async function startDesktop(directory, command = file => [worker, file, '--deskt
 			backgroundColor: "#0a0d11", webPreferences: { preload: path.join(__dirname, "monitor-preload.cjs"),
 				contextIsolation: true, nodeIntegration: false, sandbox: true } });
 		lifetime = bindLifetime(app, win, cleanup);
+		// A quick restore on Windows can leave document.hidden stale after the native window is visible.
+		function sendVisibility() {
+			win.webContents.send('monitor:visibility', win.isVisible() && !win.isMinimized());
+		}
+		for (const event of ['show', 'hide', 'minimize', 'restore']) win.on(event, sendVisibility);
+		win.webContents.on('did-finish-load', sendVisibility);
 		win.removeMenu();
 		win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
 		win.webContents.on("will-navigate", event => event.preventDefault());

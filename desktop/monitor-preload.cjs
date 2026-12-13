@@ -10,5 +10,6 @@ contextBridge.exposeInMainWorld("monitor", {
 	toggleHud: () => ipcRenderer.invoke("monitor:hud"),
 	toggleQuick: () => ipcRenderer.invoke("monitor:quick"),
 	onChange(callback) { ipcRenderer.on("monitor:changed", () => callback()); },
+	onVisibility(callback) { ipcRenderer.on("monitor:visibility", (_, visible) => callback(visible)); },
 	onFilter(callback) { ipcRenderer.on("monitor:filter", (_, tool) => callback(tool)); },
 });
