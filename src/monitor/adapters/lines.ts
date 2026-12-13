@@ -10,6 +10,7 @@ export const roots: Record<string, string[]> = {
 };
 
 export function matches(tool: string, relative: string): boolean {
+	if (tool === 'omp' && /(?:^|\/)changes\.jsonl(?:\.gz)?$/i.test(relative)) return false;
 	if (!Object.hasOwn(roots, tool) || !/\.jsonl(?:\.gz)?$/i.test(relative)) return false;
 	return relative.split('/').every(part => part && !/^[.]|[\\:]|(?:^|[._-])(?:auth|oauth|credentials?|api[_-]?keys?|secrets?|tokens?|settings|config|history|debug|telemetry|cookies?)(?:[._-]|$)/i.test(part));
 }
@@ -127,7 +128,7 @@ function decode(tool: string, relative: string, state: State, row: Row, position
 		state.entry = text(row.entrypoint) ?? state.entry;
 	}
 	if (!state.session) {
-		if (claude) return [];
+		if (claude || (tool === 'omp' && row.type === 'title')) return [];
 		throw Error('unsupported');
 	}
 	if (row.type === 'turn_context' || row.type === 'model_change') {

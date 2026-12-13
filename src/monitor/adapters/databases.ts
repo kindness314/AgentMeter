@@ -34,15 +34,18 @@ export function exclude(tool: string, dir: string): boolean {
 	return false;
 }
 
-interface Input { tool: string; file: string; relative: string; offset: number; modified: number; size: number }
+interface Input {
+	tool: string; file: string; relative: string; offset: number; modified: number; size: number;
+	ompSessions?: ReadonlyMap<string,string>;
+}
 type Row = Record<string, unknown>;
 function fail(reason: "locked" | "malformed" | "unsupported"): never { throw new Error(reason); }
 
 // Even SQLITE_OPEN_READONLY can create or update -shm on a writable volume. Never
 // attach SQLite to a live WAL. Validate its committed prefix per sqlite.org/fileformat.html#walformat
 // and overlay it in RAM, keeping the source and all conversation bytes off temporary storage.
-function liveSnapshot(file: string, baseSize: number, walSize: number): Database {
-	const maxBytes = 256 * 1024 * 1024;
+function liveSnapshot(file: string, baseSize: number, walSize: number, tool: string): Database {
+	const maxBytes = (tool === 'omp' ? 512 : 256) * 1024 * 1024;
 	if (walSize > maxBytes) fail("unsupported");
 	const wal = readFileSync(`${file}-wal`);
 	if (wal.length !== walSize || wal.length < 32) fail("locked");
@@ -107,11 +110,11 @@ export async function read(input: Input): Promise<{ next: number; events: UsageE
 		const old = legacy.exec(relative);
 		const before = old ? null : fingerprint(file);
 		if (old && !lstatSync(file).isFile()) fail("unsupported");
-		const db = !before ? new Database(":memory:") : before.wal ? liveSnapshot(file, before.base, before.wal)
+		const db = !before ? new Database(":memory:") : before.wal ? liveSnapshot(file, before.base, before.wal, tool)
 			: new Database(`${pathToFileURL(file).href}?immutable=1`, constants.SQLITE_OPEN_READONLY | constants.SQLITE_OPEN_URI);
 		try {
 			db.exec("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; PRAGMA temp_store=MEMORY;");
-			const events = old ? oldMessage(db, old, file) : tool === "opencode" ? openCode(db) : tool === "omp" ? omp(db)
+			const events = old ? oldMessage(db, old, file) : tool === "opencode" ? openCode(db) : tool === "omp" ? omp(db, input.ompSessions)
 				: tool === "dsh" ? dsh(db) : antigravity(db, file);
 			if (before && before.stamp !== fingerprint(file).stamp) fail("locked");
 			return { next: input.size || 1, events };
@@ -341,8 +344,18 @@ function dsh(db: Database) {
 }
 
 // can1357/oh-my-pi packages/stats/src/db.ts. Read only derived metrics, never user_messages or prose.
-function omp(db: Database) {
+function omp(db: Database, sessions?: ReadonlyMap<string,string>) {
 	const events = new Map<string, UsageEvent>();
+	const resolved = new Map<string,string>();
+	function sessionId(file: string) {
+		let session = resolved.get(file);
+		if (session) return session;
+		// Only match paths already observed by the scanner. Never open a path supplied by SQLite.
+		const name = win32.basename(file).replace(/\.jsonl$/i, '');
+		session = sessions?.get(win32.normalize(file).toLowerCase()) ?? (uuid.exec(name)?.[0] ?? name).toLowerCase();
+		resolved.set(file, session);
+		return session;
+	}
 	for (const table of ["messages", "tool_calls"]) {
 		const cols = columns(db, table);
 		const tool = table === "tool_calls";
@@ -354,8 +367,7 @@ function omp(db: Database) {
 		const detail = tool ? "tool_call_id AS id, is_error" : "entry_id AS id, input_tokens, output_tokens";
 		for (const row of db.query<Row, []>(`SELECT session_file, timestamp, ${detail}, ${projected.join(",")} FROM ${table}`).iterate()) {
 			if (!row.timestamp || !row.id) continue;
-			const name = win32.basename(key(row.session_file)).replace(/\.jsonl$/i, "");
-			const session = (uuid.exec(name)?.[0] ?? name).toLowerCase();
+			const session = sessionId(key(row.session_file));
 			const id = tool ? `tool:${key(row.id)}` : key(row.id);
 			const agent = row.agent_type;
 			const base = { session, id, time: timestamp(row.timestamp), model: label(row.model), provider: label(row.provider),
@@ -369,7 +381,8 @@ function omp(db: Database) {
 			const failed = row.failed || row.stop_reason === "error" || row.stop_reason === "aborted";
 			const unpriced = row.cost_unpriced || (row.cost_total === 0 && row.provider === "xai-oauth");
 			events.set(identity, { ...base, kind: failed ? "error" : "usage", request: id, protocol: label(row.api),
-				errorClass: failed ? errorClass(row.stop_reason, null) : null, durationMs: count(row.duration),
+				errorClass: failed ? errorClass(row.stop_reason, null) : null,
+				durationMs: typeof row.duration === 'number' && row.duration >= 0 ? count(Math.round(row.duration)) : null,
 				...tokens(row), ...price(unpriced ? null : row.cost_total), metering: "输入、输出、缓存读写分列" });
 		}
 	}

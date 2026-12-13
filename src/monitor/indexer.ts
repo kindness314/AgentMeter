@@ -69,8 +69,8 @@ async function ingest(history: History, source: Report, item: Candidate, force: 
 	const incremental = reader.incremental && /\.jsonl$/i.test(relative);
 	let stamp = `${info.ino}/${info.size}/${info.mtimeMs}/${info.ctimeMs}`;
 	// Revisit old checkpoints once when the decoding rules change.
-	const version = tool === 'codex' || tool === 'claude' || tool === 'dsh' || tool === 'gemini' ? 'v3/' :
-		incremental || (tool === 'omp' && /stats\.db$/i.test(file)) ? 'v2/' : '';
+	const version = tool === 'omp' || tool === 'codex' || tool === 'claude' || tool === 'dsh' || tool === 'gemini' ? 'v3/' :
+		incremental ? 'v2/' : '';
 	stamp = version + stamp;
 	if (/\.(?:sqlite3?|db)$/i.test(file)) {
 		try {
@@ -90,11 +90,13 @@ async function ingest(history: History, source: Report, item: Candidate, force: 
 			key.generation = previous.generation;
 		}
 	}
-	const batch = await reader.read({ tool, file, relative, offset, size: info.size, modified: info.mtimeMs });
+	const ompIndex = tool === 'omp' && /stats\.db$/i.test(file);
+	const batch = await reader.read({ tool, file, relative, offset, size: info.size, modified: info.mtimeMs,
+		ompSessions: ompIndex ? history.ompSessions(instance) : undefined });
 	const next = batch.next;
 	let events = batch.events;
 	// A remaining live transcript does not imply the index contains no older sessions.
-	if ((tool === "omp" && /stats\.db$/i.test(file)) || (tool === "antigravity" && file.endsWith(".json"))) {
+	if (ompIndex || (tool === "antigravity" && file.endsWith(".json"))) {
 		// Index IDs can differ from transcript IDs. Only backfill the missing prefix of a live session.
 		const cutoffs = new Map<string, number>();
 		events = events.filter(event => {
@@ -132,7 +134,7 @@ export async function scan(history: History, catalog: Catalog, directory: string
 		}
 	}
 	if (report.tool === "omp" || report.tool === "antigravity") {
-		const fallback = (file: Candidate) => report.tool === "omp" ? file.file.endsWith("stats.db") : file.file.endsWith(".json");
+		const fallback = (file: Candidate) => report.tool === "omp" ? /stats\.db$/i.test(file.file) : file.file.endsWith(".json");
 		files.sort((a, b) => Number(fallback(a)) - Number(fallback(b)));
 	}
 	let accepted = 0;

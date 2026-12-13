@@ -1,5 +1,6 @@
 import { Database, type SQLQueryBindings, type Statement } from "bun:sqlite";
 import { dimensions, measures, type Batch, type StreamKey, type UsageEvent } from "./events";
+import { win32 } from "node:path";
 
 const fields = ["time", "kind", ...dimensions, ...measures] as const;
 const streamArgs = (s: StreamKey) => [s.tool, s.instance, s.stream, s.generation] as const;
@@ -9,6 +10,7 @@ export type Registration = { tool: string; instance: string; root: string };
 export type HistoryRow = UsageEvent & Pick<StreamKey, "tool" | "instance">;
 
 export interface History {
+	ompSessions(instance: string): ReadonlyMap<string,string>;
 	event(key: StreamKey, session: string, id: string): UsageEvent | null;
 	firstUsage(key: StreamKey, session: string): number | null;
 	checkpoint(key: StreamKey): Checkpoint | null;
@@ -108,6 +110,11 @@ export function openHistory(path: string) {
 			PRAGMA user_version=4;
 		`))();
 		db.exec("CREATE INDEX IF NOT EXISTS events_by_time ON events(time)");
+		// Rebuildable path index for omp transcripts whose filenames are unrelated to the session UUID.
+		db.exec(`CREATE TABLE IF NOT EXISTS omp_log_sessions (instance TEXT, stream TEXT, session TEXT NOT NULL,
+			PRIMARY KEY(instance,stream)) STRICT, WITHOUT ROWID`);
+		const logSessions = prepare<{stream:string,session:string},[string]>("SELECT stream,session FROM omp_log_sessions WHERE instance=?");
+		const rememberLog = prepare("INSERT OR REPLACE INTO omp_log_sessions VALUES (?,?,?)");
 		// Only explicitly superseded usage has a marker. Older copies can reappear after restart.
 		const superseded = prepare<{revision:number}, [string,string,string,string]>(
 			"SELECT revision FROM superseded_usage WHERE tool=? AND instance=? AND session=? AND id=?");
@@ -241,6 +248,10 @@ export function openHistory(path: string) {
 		const save = prepare("INSERT OR REPLACE INTO checkpoints VALUES (?,?,?,?,?,?)");
 		const saveBatch = db.transaction((s: StreamKey, batch: Batch, stamp: string, anchor: string) => {
 			const changed = appendBatch(s, batch, true);
+			if (s.tool === 'omp' && batch.from === 0 && /\.jsonl(?:\.gz)?$/i.test(s.stream)) {
+				const header = batch.events.find(row => row.kind === 'session' && row.id === 'session');
+				if (header) rememberLog.run(s.instance,win32.normalize(s.stream).toLowerCase(),header.session);
+			}
 			save.run(...streamArgs(s), stamp, anchor);
 			db.run("DELETE FROM positions WHERE tool=? AND instance=? AND stream=? AND generation<>?", streamArgs(s));
 			return changed;
@@ -259,6 +270,11 @@ export function openHistory(path: string) {
 				catch (error) { invalidate(); throw error; }
 			},
 			event, position, events: () => rows.all(),
+			ompSessions(instance: string) {
+				const sessions = new Map<string,string>();
+				for (const row of logSessions.iterate(instance)) sessions.set(row.stream,row.session);
+				return sessions;
+			},
 			summary() {
 				summary ??= totals.get()!;
 				return { ...summary };

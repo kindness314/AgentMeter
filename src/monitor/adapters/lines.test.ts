@@ -38,6 +38,20 @@ for (const tool of ['pi','omp']) test(`${tool} restores lineage on byte resume, 
 	expect(JSON.stringify(events)).not.toContain('private');
 	expect((await parse(tool, text, 0, 'archive/session.jsonl.gz')).events).toEqual([...first.events, ...events]);
 });
+test('omp ignores a padded title before the header on initial, archived and resumed reads', async () => {
+	const prefix = lines({type:'title',title:'PRIVATE',pad:' '.repeat(9000)},header);
+	for (const file of ['current.jsonl','old.jsonl.gz']) {
+		const batch = await parse('omp',prefix+lines(message),0,file);
+		expect(batch.events.map(e=>[e.session,e.kind])).toEqual([['child','session'],['child','usage']]);
+		expect(JSON.stringify(batch.events)).not.toContain('PRIVATE');
+	}
+	const resumed = await parse('omp',prefix+lines(message),Buffer.byteLength(prefix));
+	expect(resumed.events.map(e=>e.total)).toEqual([18]);
+	expect(matches('omp','project/changes.jsonl')).toBe(false);
+	expect(matches('omp','project/changes.jsonl.gz')).toBe(false);
+	await expect(parse('omp',lines({type:'title'},message))).rejects.toThrow('unsupported');
+});
+
 test('omp helper usage, tool failures and error metadata stay separate', async () => {
 	const { events } = await parse('omp', lines(header, { type: 'model_usage', id: 'helper', timestamp, usage, duration: 49 },
 		{ type: 'message', timestamp, id: 'b', message: { role: 'toolResult', isError: true } },

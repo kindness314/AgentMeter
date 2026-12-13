@@ -211,6 +211,36 @@ test("omp keeps historical sessions that exist only in stats.db while preferring
 	} finally { await service.stop(); }
 });
 
+test('omp resolves a titled log by its exact path before stats backfill, including after restart', async () => {
+	const {home,path} = setup();
+	const dir = join(home,'.omp','agent','sessions');
+	mkdirSync(dir,{recursive:true});
+	const file = join(dir,'named.jsonl');
+	const timestamp = 1700000000000;
+	writeFileSync(join(dir,'changes.jsonl'),'{"type":"change"}\n');
+	const line = (id:string) => JSON.stringify({type:'message',timestamp,id,message:{role:'assistant',usage:{input:4,output:2}}})+'\n';
+	writeFileSync(file,'{"type":"title","title":"PRIVATE"}\n'+JSON.stringify({type:'session',id:'different',timestamp})+'\n'+line('a'));
+	const db = new Database(join(home,'.omp','stats.db'));
+	db.exec('CREATE TABLE messages(session_file TEXT,entry_id TEXT,timestamp INTEGER,input_tokens INTEGER,output_tokens INTEGER,duration REAL)');
+	const insert = (name:string,id:string) => db.run('INSERT INTO messages VALUES (?,?,?,4,2,12.6)',[name,id,timestamp-100]);
+	let service = startMonitor(path,discover(home));
+	try {
+		insert(file,'a');
+		insert(join(dir,'other','named.jsonl'),'a');
+		await service.refresh();
+		expect(service.snapshot()).toMatchObject({status:'active',known:2,total:12});
+		appendFileSync(file,line('b'));
+		await service.refresh();
+		await service.stop();
+		insert(file.replaceAll('\\','/'),'b');
+		service = startMonitor(path,discover(home));
+		await service.refresh();
+		expect(service.snapshot()).toMatchObject({status:'active',known:3,total:18});
+		expect(await service.rebuild()).toBe(true);
+		expect(service.snapshot().total).toBe(18);
+	} finally { db.close(); await service.stop(); }
+});
+
 test("restored omp transcripts replace matching index usage once and preserve distinct calls", async () => {
 	const {home,path} = setup();
 	const dir = join(home,".omp","agent","sessions");

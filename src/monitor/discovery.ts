@@ -9,7 +9,8 @@ import type { Registration } from "./history";
 export interface Reader {
 	incremental?: boolean;
 	matches(tool: string, relative: string): boolean;
-	read(input: { tool: string; file: string; relative: string; offset: number; size: number; modified: number }):
+	read(input: { tool: string; file: string; relative: string; offset: number; size: number; modified: number;
+		ompSessions?: ReadonlyMap<string,string> }):
 		Promise<{ next: number; events: UsageEvent[] }>;
 	exclude?(tool: string, dir: string): boolean;
 }

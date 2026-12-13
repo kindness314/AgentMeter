@@ -23,7 +23,7 @@ Windows 独立浮窗使用原生液态玻璃，在 GPU 上实时处理桌面画�
 | Antigravity | `.gemini/antigravity*/conversations` 和 CLI 的 `cache` | 支持部分 SQLite 步骤元数据及会话索引，不解密 `.pb` |
 | dsh | `.dsh/sessions` | 支持原始及 Zstandard JSONL、部分 SQLite 分段库，旧格式可能仅有会话信息 |
 
-上述格式按合成样本验证，真实版本兼容性仍待逐工具核对。含活跃 WAL 的数据库使用内存快照，镜像与 WAL 合计上限 256 MiB。对话日志仅在本机解析，历史库保留统计字段、标识、项目路径和采集位置。移除目录或清理源文件不会删除历史。数据库位于 `%APPDATA%\omp-see-monitor\history\history.db`。独立版不提供旧面板的模型、配置和会话控制接口。
+上述格式按合成样本验证，真实版本兼容性仍待逐工具核对。含活跃 WAL 的数据库使用内存快照。omp 统计库的镜像与 WAL 合计上限为 512 MiB，其他来源为 256 MiB。omp 支持带标题行的会话日志，优先按日志完整路径关联统计库，忽略 `changes.jsonl` 变更记录。对话日志仅在本机解析，历史库保留统计字段、标识、项目路径和采集位置。移除目录或清理源文件不会删除历史。数据库位于 `%APPDATA%\omp-see-monitor\history\history.db`。独立版不提供旧面板的模型、配置和会话控制接口。
 
 从源码开发时，在项目目录运行 `bun install`、`bun run build:monitor-worker` 和 `bun run monitor`。采集代码更新后需重新构建。用 PowerShell 执行 `scripts/monitor-release.ps1` 生成 `.tmp/release/` 中的安装包和校验文件。
 

@@ -177,6 +177,21 @@ test("OpenCode skips incomplete and duplicated tool states, reports settled tool
 	expect(JSON.stringify(events)).not.toContain("PRIVATE_SENTINEL");
 });
 
+test('omp rounds fractional durations but keeps token counts integral and WAL files unchanged', async () => {
+	const source = fixture('omp','stats.db');
+	const writer = new Database(source.file);
+	try {
+		writer.exec(`PRAGMA journal_mode=WAL; CREATE TABLE messages(session_file TEXT, entry_id TEXT, timestamp INTEGER,
+			input_tokens INTEGER, output_tokens INTEGER, duration REAL);
+			INSERT INTO messages VALUES ('s.jsonl','a',${time},2,3,33.75),('s.jsonl','b',${time},1,1,0.2)`);
+		const before = source.snapshot();
+		expect((await source.collect()).events.map(e=>[e.durationMs,e.total])).toEqual([[34,5],[0,2]]);
+		expect(source.snapshot()).toEqual(before);
+		writer.exec(`INSERT INTO messages VALUES ('s.jsonl','c',${time},1.5,1,5)`);
+		await expect(source.collect()).rejects.toThrow('malformed');
+	} finally { writer.close(); }
+});
+
 test("omp stats fallback collapses Windows path aliases, preserves measured totals and excludes unpriced cost and error text", async () => {
 	const id = conversation.slice(0, -3);
 	const source = fixture("omp", "stats.db", `
