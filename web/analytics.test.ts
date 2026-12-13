@@ -106,6 +106,30 @@ test('hourly buckets count a session as new only in its first hour and preserve 
 	expect(result.trend.map(x => [x.newSessions, x.active])).toEqual([[1, 1], [0, 0]]);
 });
 
+test('filtered status evidence follows local hours across half-hour DST changes and midnight', () => {
+	const previous = process.env.TZ;
+	const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+	try {
+		process.env.TZ = 'Australia/Lord_Howe';
+		const rollback = Date.parse('2024-04-06T15:00Z'), jump = Date.parse('2024-10-05T15:30Z');
+		const midnight = at(4, 8);
+		const rows = [row(rollback - 2), row(rollback - 1, { kind: 'active' }), row(rollback, { kind: 'completed' }),
+			row(rollback + 1), row(midnight - 2), row(midnight - 1, { kind: 'failed' }), row(midnight, { kind: 'completed' }),
+			row(jump - 1), row(jump), row(jump + 1800000)];
+		const filters = { kind: 'usage' };
+		expect(analyze(rows, { bucket: 'hour', filters }).trend.map(p => [p.key, p.active, p.failed])).toEqual([
+			['2024-04-07 01:00 +11:00', 1, 0], ['2024-04-07 01:00 +10:30', 0, 0], ['2024-04-07 23:00 +10:30', 0, 1],
+			['2024-10-06 01:00 +10:30', 0, 0], ['2024-10-06 02:00 +11:00', 0, 0], ['2024-10-06 03:00 +11:00', 0, 0],
+		]);
+		expect(analyze(rows, { bucket: 'day', filters }).trend.map(p => [p.key, p.failed])).toEqual([
+			['2024-04-07', 1], ['2024-10-06', 0],
+		]);
+	} finally {
+		process.env.TZ = previous ?? zone;
+		if (previous === undefined) delete process.env.TZ;
+	}
+});
+
 test('same-attempt usage cannot consume pending evidence for a later retry', () => {
 	const result = analyze([row(1, { request: 'a', kind: 'error', attempt: 1 }), row(2, { request: 'a', attempt: 1 }),
 		row(3, { request: 'a', attempt: 2 })]);

@@ -145,15 +145,23 @@ handle.onpointerdown = e => {
 };
 handle.onpointermove = e => { if (handle.hasPointerCapture(e.pointerId)) api.move(); };
 handle.onlostpointercapture = () => api.end();
-let request = 0;
+let request = 0, glassVersion = 0;
+function setGlass(value) {
+	if (document.body.dataset.glass !== value) document.body.dataset.glass = value;
+}
+api.onGlass(value => {
+	glassVersion++;
+	setGlass(value);
+});
 async function refresh() {
 	if (document.hidden) return;
 	const token = ++request;
+	const version = glassVersion;
 	try {
 		const result = await api.read();
 		if (token !== request) return;
 		const {glass,...summary} = result;
-		if (document.body.dataset.glass !== (glass ?? '')) document.body.dataset.glass = glass ?? '';
+		if (version === glassVersion) setGlass(glass ?? '');
 		const key = JSON.stringify(summary);
 		if (key === last) return;
 		data = summary;

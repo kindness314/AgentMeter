@@ -50,8 +50,7 @@ export function comparisonPeriod(from, to, compare) {
 	return { from: a.getTime(), to: from };
 }
 
-function dateLabel(time, bucket) {
-	const d = new Date(time);
+function dateLabel(d, bucket) {
 	if (bucket === 'week') d.setDate(d.getDate() - (d.getDay() + 6) % 7);
 	const pad = n => String(n).padStart(2, '0');
 	const month = `${d.getFullYear()}-${pad(d.getMonth() + 1)}`;
@@ -231,11 +230,24 @@ function select({ from, to, candidates, outcomes, priorStates }, options, summar
 	const total = accumulator(from, to), groups = new Map(), trend = new Map(), sessions = new Map();
 	const events = [], errors = [];
 	const query = search.toLowerCase();
-	let point;
+	const hour = !summaryOnly && bucket === 'hour' ? new Date(0) : null;
+	let point, offset, date;
 	for (const entry of candidates) {
 		const { row, session } = entry;
-		if (!summaryOnly && states.has(row.kind)) {
-			const point = trend.get(dateLabel(row.time, bucket));
+		const state = !summaryOnly && states.has(row.kind);
+		const matches = (!criteria.length || !criteria.some(([name, value]) => field(row, session, name) !== value))
+			&& (!query || matchesSearch(row, session, query));
+		if (!matches && !state) continue;
+		// Sorted rows can share the current interval. An offset change can split a local hour early.
+		if (!summaryOnly) {
+			if (hour) hour.setTime(row.time);
+			if (!point || row.time >= point.to || (hour && hour.getTimezoneOffset() !== offset)) {
+				if (hour) offset = hour.getTimezoneOffset();
+				date = dateLabel(hour ?? new Date(row.time), bucket);
+				point = trend.get(date);
+			}
+		}
+		if (state) {
 			if (point?.seen.has(session)) {
 				const previous = stateAtBucket.get(session)?.kind;
 				if (previous === 'active' || previous === 'failed') point.stats[previous]--;
@@ -243,8 +255,7 @@ function select({ from, to, candidates, outcomes, priorStates }, options, summar
 			}
 			stateAtBucket.set(session, row);
 		}
-		if (criteria.length && criteria.some(([name, value]) => field(row, session, name) !== value)) continue;
-		if (query && !matchesSearch(row, session, query)) continue;
+		if (!matches) continue;
 		const evidence = outcomes.get(row);
 		const outcome = evidence?.kind === 'usage' ? 'recovered' : evidence?.kind === 'failed' ? 'failed' : 'unknown';
 		add(total, row, session, outcome);
@@ -256,20 +267,15 @@ function select({ from, to, candidates, outcomes, priorStates }, options, summar
 		const key = field(row, session, groupBy);
 		if (!groups.has(key)) groups.set(key, accumulator(from));
 		add(groups.get(key), row, session, outcome);
-		if (!point || row.time >= point.to || bucket === 'hour') {
-			const date = dateLabel(row.time, bucket);
-			point = trend.get(date);
-			if (!point) {
-				if (bucket === 'hour') {
-					const d = new Date(row.time);
-					const start = row.time - (d.getMinutes() * 60000 + d.getSeconds() * 1000 + d.getMilliseconds());
-					point = accumulator(Math.max(from, start), start + 3600000);
-				} else {
-					const span = range(bucket === 'day' ? 'today' : bucket, row.time);
-					point = accumulator(Math.max(from, span.from), span.to);
-				}
-				trend.set(date, point);
+		if (!point) {
+			if (hour) {
+				const start = row.time - (hour.getMinutes() * 60000 + hour.getSeconds() * 1000 + hour.getMilliseconds());
+				point = accumulator(Math.max(from, start), start + 3600000);
+			} else {
+				const span = range(bucket === 'day' ? 'today' : bucket, row.time);
+				point = accumulator(Math.max(from, span.from), span.to);
 			}
+			trend.set(date, point);
 		}
 		add(point, row, session, outcome, stateAtBucket.get(session)?.kind ?? 'unknown');
 		if (!sessions.has(session)) sessions.set(session, accumulator(from));

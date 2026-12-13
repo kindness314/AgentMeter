@@ -60,7 +60,7 @@ function attachGlass(win, screen, dragging) {
 				const next = luma > (light ? 112 : 148);
 				if (next === light) return;
 				light = next;
-				win.webContents.send('surface:refresh');
+				win.webContents.send('surface:glass', light ? 'bright' : 'dark');
 			}});
 		panel?.show(0);
 	}

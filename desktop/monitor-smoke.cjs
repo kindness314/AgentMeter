@@ -77,8 +77,10 @@ async function run() {
 	}
 	async function surface(kind) {
 		for (let i = 0; i < 50; i++) {
-			const win = BrowserWindow.getAllWindows().find(w => w !== desktop.win && !backgrounds.includes(w) && w.isVisible() && !w.webContents.isLoading());
-			if (win && await win.webContents.executeJavaScript(`document.body.classList.contains('${kind}') && !!document.querySelector('#tool-codex')`)) return win;
+			for (const win of BrowserWindow.getAllWindows()) {
+				if (win === desktop.win || backgrounds.includes(win) || !win.isVisible() || win.webContents.isLoading()) continue;
+				if (await win.webContents.executeJavaScript(`document.body.classList.contains('${kind}') && !!document.querySelector('#tool-codex')`)) return win;
+			}
 			await delay(100);
 		}
 		for (const win of BrowserWindow.getAllWindows()) if (!backgrounds.includes(win) && win !== desktop.win) console.log('Surface state',win.isVisible(),await win.webContents.executeJavaScript('[document.hidden, document.body.className,document.body.innerText]'));
@@ -164,17 +166,58 @@ async function run() {
 	for (let i = 0; i < 30 && await evaluate('document.getElementById("toggle-quick").disabled'); i++) await delay(50);
 	await click('#toggle-quick');
 	for (let i = 0; i < 30 && !(await desktop.snapshot()).quick; i++) await delay(100);
+	for (let i = 0; i < 30 && await evaluate('document.getElementById("toggle-hud").disabled'); i++) await delay(50);
+	assert.equal(hud.isVisible(), false);
+	// Bound both windows by the first possible poll after the HUD becomes visible again.
+	const pollDeadline = performance.now() + 3000;
+	await click('#toggle-hud');
+	assert.equal(await surface('standard'), hud);
+	desktop.win.close();
 	desktop.tray.emit("click");
 	const quick = await surface('quick');
 	await quick.webContents.executeJavaScript('document.querySelector("#unit").click()');
 	assert.match(await quick.webContents.executeJavaScript('document.body.innerText'), /100%/);
 	await quick.webContents.executeJavaScript('document.querySelector("#tool-codex").click();document.querySelector("#back").click()');
 	assert.equal(await quick.webContents.executeJavaScript('document.querySelector("#tool-codex").getAttribute("aria-pressed")'), 'true');
-	await quick.webContents.executeJavaScript('document.querySelector("#tool-codex").click();document.querySelector("#all").click()');
+	await quick.webContents.executeJavaScript('document.querySelector("#tool-codex").click()');
+	async function visibleTotals() {
+		assert.equal(desktop.win.isVisible(), false);
+		assert.ok(hud.isVisible() && quick.isVisible());
+		const [hudTotal, detail] = await Promise.all([
+			hud.webContents.executeJavaScript('!document.hidden && !document.querySelector("main").hidden && document.querySelector("#total").innerText'),
+			quick.webContents.executeJavaScript(`({
+				visible: !document.hidden && !document.querySelector('#back').hidden,
+				focus: document.activeElement.id,
+				tool: document.querySelector('#handle').innerText,
+				share: document.querySelector('#total').innerText,
+				tokens: [...document.querySelectorAll('#rows > div')].find(row => row.firstChild.textContent === '已知 Token')?.querySelector('b').innerText
+			})`),
+		]);
+		assert.equal(detail.visible, true);
+		assert.equal(detail.focus, 'back');
+		assert.equal(detail.tool, 'Codex');
+		assert.equal(detail.share, '100%');
+		return [hudTotal, detail.tokens];
+	}
+	assert.deepEqual(await visibleTotals(), ['12 Token', '12']);
+	fs.appendFileSync(path.join(source, 'rows'), '7\n');
+	let totals = await visibleTotals();
+	while ((totals[0] !== '19 Token' || totals[1] !== '19') && performance.now() < pollDeadline) {
+		await delay(50);
+		totals = await visibleTotals();
+	}
+	assert.deepEqual(totals, ['19 Token', '19']);
+	assert.ok(performance.now() < pollDeadline, 'Both surfaces must update before the first three-second poll');
+	console.log('Live HUD and focused tray detail updated with main window hidden');
+	await quick.webContents.executeJavaScript('document.querySelector("#all").click()');
 	for (let i = 0; i < 30 && await evaluate('document.body.dataset.page') !== 'stats'; i++) await delay(100);
 	assert.equal(await evaluate('document.querySelector("#filter-tool").value'), 'codex');
 	assert.equal(await evaluate('document.querySelector("#preset").value'), 'today');
+	assert.equal(desktop.win.isVisible(), true);
+	assert.equal(quick.isVisible(), false);
 	await click('[data-tab="settings"]');
+	await click('#toggle-hud');
+	for (let i = 0; i < 30 && await evaluate('document.getElementById("toggle-quick").disabled'); i++) await delay(50);
 	await click('#toggle-quick');
 	console.log('Seven tabs, report formats, docking, restore, percentages and filtered navigation passed');
 	await desktop.stop();
@@ -183,8 +226,8 @@ async function run() {
 	fs.rmSync(source, { recursive: true });
 	desktop = await startDesktop(data);
 	await shown(/无可用来源/);
-	await shown(/2 \/ 3/);
-	assert.match(await read(), /12/);
+	await shown(/3 \/ 4/);
+	assert.equal(await evaluate('document.querySelector("#total").textContent'), '19');
 	console.log("Reopened", await evaluate('document.querySelector("#coverage").textContent'));
 	fs.writeFileSync(path.resolve(__dirname, "../.tmp/monitor.png"), (await desktop.win.webContents.capturePage()).toPNG());
 	desktop.child.kill();

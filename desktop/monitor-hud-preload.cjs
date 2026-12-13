@@ -6,5 +6,6 @@ contextBridge.exposeInMainWorld('surface', {
 	mode: () => send('mode'), dock: () => send('dock'), restore: () => send('restore'),
 	start: () => send('start'), move: () => send('move'), end: () => send('end'),
 	onRefresh: fn => { ipcRenderer.on('surface:refresh', () => fn()); },
+	onGlass: fn => { ipcRenderer.on('surface:glass', (_, value) => fn(value)); },
 	onOverview: fn => { ipcRenderer.on('surface:overview', () => fn()); }
 });

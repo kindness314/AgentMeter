@@ -42,22 +42,8 @@ function summarize(snapshot, result, now = Date.now()) {
 	return {status:snapshot.status, ...stats(result.totals), tools:[...rows.values()]};
 }
 
-function createSurfaces({snapshot,overview,open,settings,save}) {
-	const {BrowserWindow,ipcMain,screen} = require('electron');
-	const file = path.join(__dirname,'../web/monitor-hud.html');
-	const url = pathToFileURL(file).href;
-	let hud, quick, drag, cache, pending, lens;
-	let mode = [0,1,2].includes(settings.hudMode) ? settings.hudMode : 1;
-	let position = settings.hudPosition;
-	if (!Number.isFinite(position?.x) || !Number.isFinite(position?.y)) position = {x:0.96,y:0.1,side:null};
-	position = {...position,x:ratio(position.x),y:ratio(position.y)};
-	const display = () => screen.getAllDisplays().find(d => d.id === position.display) ?? screen.getPrimaryDisplay();
-	const bounds = () => place(display().workArea, position.side ? tab : modes[mode], position);
-	function quickBounds() {
-		const cursor = screen.getCursorScreenPoint();
-		const work = screen.getDisplayNearestPoint(cursor).workArea;
-		return place(work,quickSize,drop(work,quickSize,{x:cursor.x-quickSize.width/2,y:cursor.y-quickSize.height-8}));
-	}
+function createTodayReader(snapshot, overview, notify) {
+	let cache, pending, queued = false;
 	async function today() {
 		const current = await snapshot();
 		const {range} = await import('../web/analytics.js');
@@ -69,6 +55,45 @@ function createSurfaces({snapshot,overview,open,settings,save}) {
 		}
 		return summarize(current,cache);
 	}
+	return {
+		read() {
+			return pending ??= today().finally(() => {
+				pending = null;
+				if (queued) {
+					queued = false;
+					notify();
+				}
+			});
+		},
+		changed() {
+			// A refresh sent during an old query would join it and miss the latest commit.
+			if (pending) queued = true;
+			else notify();
+		},
+	};
+}
+
+function createSurfaces({snapshot,overview,open,settings,save}) {
+	const {BrowserWindow,ipcMain,screen} = require('electron');
+	const file = path.join(__dirname,'../web/monitor-hud.html');
+	const url = pathToFileURL(file).href;
+	let hud, quick, drag, lens;
+	let mode = [0,1,2].includes(settings.hudMode) ? settings.hudMode : 1;
+	let position = settings.hudPosition;
+	if (!Number.isFinite(position?.x) || !Number.isFinite(position?.y)) position = {x:0.96,y:0.1,side:null};
+	position = {...position,x:ratio(position.x),y:ratio(position.y)};
+	const display = () => screen.getAllDisplays().find(d => d.id === position.display) ?? screen.getPrimaryDisplay();
+	const bounds = () => place(display().workArea, position.side ? tab : modes[mode], position);
+	function quickBounds() {
+		const cursor = screen.getCursorScreenPoint();
+		const work = screen.getDisplayNearestPoint(cursor).workArea;
+		return place(work,quickSize,drop(work,quickSize,{x:cursor.x-quickSize.width/2,y:cursor.y-quickSize.height-8}));
+	}
+	const today = createTodayReader(snapshot, overview, () => {
+		for (const win of [hud,quick]) {
+			if (win && !win.isDestroyed() && win.isVisible()) win.webContents.send('surface:refresh');
+		}
+	});
 	function make(rect) {
 		const win = new BrowserWindow({...rect,frame:false,transparent:true,alwaysOnTop:true,skipTaskbar:true,
 			resizable:false,maximizable:false,fullscreenable:false,show:false,hasShadow:false,
@@ -127,8 +152,7 @@ function createSurfaces({snapshot,overview,open,settings,save}) {
 	ipcMain.handle('surface:read', async event => {
 		const win = sender(event);
 		if (!win) return;
-		pending ??= today().finally(() => { pending = null; });
-		return {...await pending,quick:win === quick,mode,docked:!!position.side,glass:win === hud ? lens?.state() : null};
+		return {...await today.read(),quick:win === quick,mode,docked:!!position.side,glass:win === hud ? lens?.state() : null};
 	});
 	function command(event,action,value) {
 		const win = sender(event);
@@ -174,7 +198,7 @@ function createSurfaces({snapshot,overview,open,settings,save}) {
 	const changes = ['display-added','display-removed','display-metrics-changed'];
 	for (const name of changes) screen.on(name,reposition);
 	if (settings.hud) showHud();
-	return {toggleHud,toggleQuick,trayClick,destroy() {
+	return {toggleHud,toggleQuick,trayClick,changed:today.changed,destroy() {
 		for (const name of changes) screen.off(name,reposition);
 		ipcMain.removeHandler('surface:read');
 		ipcMain.off('surface:command',command);
@@ -184,4 +208,4 @@ function createSurfaces({snapshot,overview,open,settings,save}) {
 		quick?.destroy();
 	}};
 }
-module.exports = {createSurfaces,place,drop,summarize};
+module.exports = {createSurfaces,createTodayReader,place,drop,summarize};

@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-const { place, drop, summarize } = require('./monitor-hud.cjs');
+const { place, drop, summarize, createTodayReader } = require('./monitor-hud.cjs');
 const { glassRect } = require('./monitor-glass.cjs');
 
 test('glass follows the largest physical overlap and clips only the refracting layer', () => {
@@ -38,6 +38,33 @@ test('historical usage cannot make a missing or empty source appear active', () 
 	const sources = [{tool:'pi',status:'missing'},{tool:'omp',status:'empty'},{tool:'omp',status:'missing'}];
 	expect(summarize({status:'empty',sources},result).tools.map((row:any)=>row.status)).toEqual(['missing','empty']);
 	expect(summarize({status:'active',sources:[...sources,{tool:'pi',status:'active'}]},result).tools[0].status).toBe('active');
+});
+
+test('a commit during an overview read schedules one fresh shared result for both surfaces', async () => {
+	const started = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+	let revision = 1, calls = 0, status = 'active';
+	const updates: Promise<{total:number}>[] = [];
+	const reader = createTodayReader(async () => ({revision,status,sources:[]}), async () => {
+		calls++;
+		const total = revision * 10;
+		started.resolve();
+		await release.promise;
+		return {totals:{total},groups:[]};
+	}, () => updates.push(reader.read()));
+	const initial = reader.read();
+	await started.promise;
+	revision++;
+	reader.changed();
+	revision++;
+	reader.changed();
+	release.resolve();
+	await initial;
+	expect((await Promise.all(updates)).map(s=>s.total)).toEqual([30]);
+	status = 'failed';
+	const [hud,quick] = await Promise.all([reader.read(),reader.read()]);
+	expect(hud).toMatchObject({status:'failed',total:30});
+	expect(quick).toEqual(hud);
+	expect(calls).toBe(2);
 });
 
 test('heartbeat timestamps do not change displayed data until all instances are stale', () => {

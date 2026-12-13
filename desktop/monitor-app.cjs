@@ -83,6 +83,7 @@ async function startDesktop(directory, command = file => [worker, file]) {
 	let tray, win, lifetime, surfaces;
 	const connection = connect(command(path.join(directory, "history.db")), () => {
 		if (win && !win.isDestroyed() && win.isVisible()) win.webContents.send("monitor:changed");
+		surfaces?.changed();
 	});
 	const channels = [];
 	const settingsPath = path.join(directory, "desktop.json");
@@ -110,6 +111,7 @@ async function startDesktop(directory, command = file => [worker, file]) {
 	}
 	async function cleanup() {
 		surfaces?.destroy();
+		surfaces = undefined;
 		tray?.destroy();
 		win?.hide();
 		await connection.stop();
