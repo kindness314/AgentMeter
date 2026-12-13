@@ -11,6 +11,14 @@ interface SourceGroup {
 	entries: Registration[];
 	custom: boolean;
 	directories: Set<string>;
+	quiet: number;
+}
+
+const idleAfter = 2;
+const skipSweeps = 3;
+const transcriptTools = new Set(['omp','codex','claude','pi']);
+function canDefer(group: SourceGroup) {
+	return group.quiet >= idleAfter && group.quiet < idleAfter + skipSweeps;
 }
 
 // A null entry requests a directory scan, overriding any individual filenames in the batch.
@@ -67,13 +75,46 @@ export function startMonitor(path: string, catalog: Catalog, onImport?: () => vo
 			const id = `${source.tool}/${source.instance}`;
 			const group = byId.get(id);
 			if (group) group.entries.push(source);
-			else byId.set(id, {entries:[source],custom:custom.includes(source),directories:new Set()});
+			else byId.set(id, {entries:[source],custom:custom.includes(source),directories:new Set(),quiet:0});
 		}
 		return [...byId.values()];
 	}
 
-	async function collect(force: boolean, changedRoots?: Changes) {
+	// Recheck every registration even on quiet ticks. A newly overlapping root needs the full
+	// ordered scan, otherwise the second source could claim files owned by the first one.
+	async function resolveRoots() {
+		const entries = groups.flatMap(group => group.entries);
+		const paths = await Promise.allSettled(entries.map(entry => realpath(entry.root)));
+		return new Map(entries.map((entry,i) => [entry,paths[i]]));
+	}
+	async function covered(group: SourceGroup, previous: SourceGroup, paths: Awaited<ReturnType<typeof resolveRoots>>) {
+		let present = 0;
+		for (const entry of group.entries) {
+			const path = paths.get(entry)!;
+			if (path.status === 'rejected') {
+				if (path.reason.code !== 'ENOENT') return false;
+				continue;
+			}
+			const root = path.value;
+			// Independent database files and new or replaced directories always need inspection.
+			if (!previous.directories.has(root)) return false;
+			for (const [other, target] of paths) {
+				if (other === entry || target.status !== 'fulfilled') continue;
+				if (contains(root,target.value) || contains(target.value,root)) return false;
+			}
+			try {
+				const info = await stat(root);
+				if (!info.isDirectory() || !watchers.covers(root,info.ino)) return false;
+			} catch { return false; }
+			present++;
+		}
+		return present > 0 && present === previous.directories.size;
+	}
+
+	async function collect(force: boolean, changedRoots?: Changes, periodic?: Changes) {
+		const prior = groups;
 		if (!changedRoots) groups = await discoverGroups();
+		const paths = periodic && prior.some(canDefer) ? await resolveRoots() : undefined;
 		const selected = changedRoots && groups.filter(group => affected(group.directories, changedRoots));
 		const active = changedRoots ? undefined : new Set<string>();
 		const seen = new Set<string>();
@@ -90,6 +131,20 @@ export function startMonitor(path: string, catalog: Catalog, onImport?: () => vo
 				continue;
 			}
 			const item = entries[0];
+			const old = prior[next.length];
+			// A notification, explicit refresh, read failure or registration change resets the interval.
+			const quiet = periodic && !custom && transcriptTools.has(item.tool)
+				&& previous?.status === 'active' && previous.tool === item.tool && previous.instance === item.instance
+				&& old.entries.length === entries.length && entries.every((entry,i) => entry.root === old.entries[i].root)
+				&& !affected(old.directories,periodic);
+			if (quiet && paths && canDefer(old) && await covered(group,old,paths)) {
+				group.directories = old.directories;
+				group.quiet = old.quiet + 1;
+				for (const root of group.directories) active!.add(root);
+				next.push(previous);
+				continue;
+			}
+			group.quiet = 0;
 			const report: Report = { ...item, custom, status: "scanning", error: null,
 				lastSuccess: history.lastSuccess(item), capabilities: capabilities[item.tool] ?? [] };
 			next.push(report);
@@ -108,9 +163,11 @@ export function startMonitor(path: string, catalog: Catalog, onImport?: () => vo
 				watchers.observe(root, ino);
 			} : undefined;
 			const hints = selected?.length === 1 && previous.status === 'active' ? changedRoots : undefined;
-			if (await scan(history, catalog, directory, report, entries, seen, force, stopped, publish, observe, hints)) {
+			if (await scan(history, catalog, directory, report, entries, seen, force, stopped, publish, observe, hints, paths)) {
 				if (item.tool === 'omp') history.reconcileOmp();
 				changed = true;
+			} else if (quiet && report.status === 'active') {
+				group.quiet = Math.min(idleAfter,old.quiet + 1);
 			}
 		}
 		if (active) watchers.prune(active);
@@ -126,14 +183,15 @@ export function startMonitor(path: string, catalog: Catalog, onImport?: () => vo
 		clearTimeout(timer);
 		const remaining = fullDue - performance.now();
 		const early = dirty.size > 0 && remaining > 150;
-		timer = setTimeout(() => void run(false, early && performance.now() < fullDue), early ? 150 : Math.max(0,remaining));
+		timer = setTimeout(() => void run(false, early && performance.now() < fullDue, true), early ? 150 : Math.max(0,remaining));
 	}
-	function run(force: boolean, early: boolean) {
+	function run(force: boolean, early: boolean, automatic = false) {
 		clearTimeout(timer);
-		partial = early;
+		const adaptive = automatic && !early && !!listen;
+		partial = early || adaptive;
 		const changes = dirty;
 		dirty = new Map();
-		pending = collect(force, early ? changes : undefined).finally(() => {
+		pending = collect(force, early ? changes : undefined, adaptive ? changes : undefined).finally(() => {
 			progress = undefined;
 			pending = undefined;
 			if (!early) fullDue = performance.now() + 3000;

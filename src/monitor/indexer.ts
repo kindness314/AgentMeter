@@ -177,7 +177,8 @@ async function ingest(history: History, source: Report, item: Candidate, force: 
 
 export async function scan(history: History, catalog: Catalog, directory: string, report: Report, roots: Registration[],
 	seen: Set<string>, force: boolean, stopped: () => boolean, progress?: (done:number,total:number) => void,
-	observe?: (root: string, ino: number) => void, hints?: ReadonlyMap<string, Set<string> | null>) {
+	observe?: (root: string, ino: number) => void, hints?: ReadonlyMap<string, Set<string> | null>,
+	resolved?: ReadonlyMap<Registration, PromiseSettledResult<string>>) {
 	let changed = false, present = false;
 	const files: Candidate[] = [];
 	const fail = (error: unknown) => {
@@ -187,7 +188,9 @@ export async function scan(history: History, catalog: Catalog, directory: string
 	report.error = null;
 	for (const entry of roots) {
 		try {
-			const root = await realpath(entry.root);
+			const path = resolved?.get(entry);
+			if (path?.status === 'rejected') throw path.reason;
+			const root = path?.value ?? await realpath(entry.root);
 			if (contains(directory, root) || contains(root, directory)) throw new Error("overlap");
 			const paths = hints?.get(root);
 			let logs;

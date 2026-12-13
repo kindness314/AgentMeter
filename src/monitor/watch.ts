@@ -54,6 +54,10 @@ export function watchSources(wake: (root: string, relative?: string) => void, li
 	}
 
 	return {
+		covers(root: string, ino: number) {
+			const current = sources.get(root);
+			return current?.ino === ino && !!current.watcher;
+		},
 		observe(root: string, ino: number) {
 			if (closed) return;
 			const previous = sources.get(root);

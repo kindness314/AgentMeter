@@ -1,4 +1,6 @@
-import { test, expect } from "bun:test";
+import { test, expect, spyOn } from "bun:test";
+import { desktopWatches } from "./watch";
+import { discover } from "./discovery";
 import { mkdirSync, mkdtempSync, writeFileSync, appendFileSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { resolve } from "node:path";
 import { startMonitor } from "./service";
@@ -148,6 +150,65 @@ test('a vanished transcript leaves its neighbors readable across duplicate roots
 		expect(reads).toBe(40);
 		expect(service.snapshot().total).toBe(20);
 	} finally { await service.stop(); rmSync(root,{recursive:true}); }
+});
+
+test('idle desktop logs reconcile a silent append, failed subscriptions and new overlapping roots', async () => {
+	const home = mkdtempSync(resolve('.tmp/idle-'));
+	const root = resolve(home,'.pi/agent/sessions');
+	const file = resolve(root,'live.jsonl');
+	const timestamp = Date.now();
+	const entry = (id:string) => JSON.stringify({type:'message',id,timestamp,
+		message:{role:'assistant',usage:{input:1,output:0}}}) + '\n';
+	mkdirSync(root,{recursive:true});
+	writeFileSync(file,JSON.stringify({type:'session',id:'live',timestamp}) + '\n' + entry('seed'));
+	const catalog = discover(home);
+	const registrations = await catalog.defaults();
+	catalog.defaults = async () => registrations;
+	let id = 0;
+	const host = desktopWatches(message => { if (message.type === 'watch') id = message.id; });
+	const service = startMonitor(resolve(home,'db/history.db'),catalog,undefined,undefined,host.listen);
+	// Advance just the scheduled sweeps. Reads, watch messages and SQLite commits are real.
+	let scheduled = Promise.withResolvers<() => void>();
+	const timeout = globalThis.setTimeout;
+	const timer = spyOn(globalThis,'setTimeout').mockImplementation((callback,ms,...args) => {
+		if (ms && ms > 2900 && ms <= 3000) scheduled.resolve(() => callback(...args));
+		return timeout(callback,ms,...args);
+	});
+	async function sweep() {
+		const run = await scheduled.promise;
+		scheduled = Promise.withResolvers<() => void>();
+		run();
+		await scheduled.promise;
+		return service.snapshot().known;
+	}
+	try {
+		await service.refresh();
+		await sweep();
+		await sweep();
+		appendFileSync(file,entry('missed'));
+		expect(await sweep()).toBe(1);
+		expect(await sweep()).toBe(1);
+		expect(await sweep()).toBe(1);
+		expect(await sweep()).toBe(2);
+		await sweep();
+		await sweep();
+		registrations.push({tool:'pi',instance:'alias',root});
+		appendFileSync(file,entry('shared'));
+		expect(await sweep()).toBe(3);
+		expect(service.snapshot().sources.find(source => source.instance === 'alias')?.status).toBe('empty');
+		registrations.pop();
+		await sweep();
+		await sweep();
+		host.receive({type:'watchError',id});
+		appendFileSync(file,entry('offline'));
+		expect(await sweep()).toBe(4);
+		await service.refresh(true);
+		expect(service.snapshot().total).toBe(4);
+	} finally {
+		timer.mockRestore();
+		await service.stop();
+		rmSync(home,{recursive:true});
+	}
 });
 
 test('live updates announce committed totals once and skip unchanged scans', async () => {
