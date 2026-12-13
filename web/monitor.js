@@ -25,9 +25,13 @@ let snapshot;
 let revision;
 let cursor;
 let loadedRange;
-function applyEvents(events) {
+function decodeEvents(events) {
 	const batch = [];
 	for (const page of events.pages) batch.push(...decodePage(JSON.parse(page)));
+	return batch;
+}
+function applyEvents(events) {
+	const batch = decodeEvents(events);
 	if (events.append) history.append(batch);
 	else {
 		rows = batch;
@@ -181,8 +185,25 @@ function openSession(target) {
 		byId('session-body').replaceChildren(panel.sessionDetails(row, events, expand));
 		sessionDialog.scrollTop = 0;
 	}
-	function expand() {
-		const full = analyze(source.filter(same));
+	async function expand(event) {
+		const button = event.currentTarget;
+		let records;
+		if (source.some(row => row.partial && same(row))) {
+			button.disabled = true;
+			button.textContent = '正在读取完整会话…';
+			try {
+				const reply = await monitor.session(target.tool, target.instance, target.session);
+				if (!sessionDialog.open || !button.isConnected) return;
+				if (!reply || !reply.pages.length) {
+					button.textContent = '读取失败，点击重试';
+					return;
+				}
+				records = decodeEvents(reply);
+			} finally {
+				button.disabled = false;
+			}
+		} else records = source.filter(same);
+		const full = analyze(records);
 		show(full.sessions[0], full.events);
 	}
 	show(matched, result.events.filter(same), all ? null : expand);

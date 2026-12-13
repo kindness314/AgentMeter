@@ -437,6 +437,7 @@ export function openHistory(path: string) {
 				catch (error) { invalidate(); throw error; }
 			},
 			event, position, reconcileOmp, events: () => rows.all(),
+			sessionEvents: (tool:string, instance:string, session:string) => sessionRows.iterate(tool,instance,session),
 			ompSessions(instance: string) {
 				const sessions = new Map<string,string>();
 				for (const row of logSessions.iterate(instance)) sessions.set(row.stream,row.session);

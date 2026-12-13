@@ -6,12 +6,55 @@ import { dimensions, measures } from "./events";
 import type { HistoryRow } from "./history";
 
 const fields = ['tool','instance','session','id','time','kind', ...dimensions, ...measures] as const;
+const rangeFields = [...fields, 'partial'] as const;
+const evidence = dimensions.filter(key => key !== 'request');
+type PanelRow = HistoryRow & { partial?: 1 };
+type Period = { from:number; to:number };
+const lineLimit = 4096;
+
+// Full range reads arrive in primary-key order, not time order. Keep the earliest
+// event per session on each page for startTime, plus the first evidence in ID order
+// for each period. Only usage outside every requested period is eligible for omission.
+function compactPage(rows: PanelRow[], ranges: Period[]) {
+	let kept = 0;
+	for (let start = 0; start < rows.length;) {
+		const {tool,instance,session} = rows[start];
+		let end = start + 1, earliest = start;
+		while (end < rows.length) {
+			const row = rows[end];
+			if (row.tool !== tool || row.instance !== instance || row.session !== session) break;
+			if (row.time < rows[earliest].time) earliest = end;
+			end++;
+		}
+		let anchor: PanelRow | undefined, canExpand: boolean | undefined;
+		for (let i = start; i < end; i++) {
+			const row = rows[i];
+			if (row.kind === 'usage' && !ranges.some(({from,to}) => row.time >= from && row.time < to)) {
+				const prior = anchor;
+				if (i !== earliest && prior && ranges.every(({to}) => prior.time < to || row.time >= to)
+					&& evidence.every(key => prior[key] === row[key])) {
+					// A session key that cannot fit in a follow-up command must stay local.
+					canExpand ??= JSON.stringify({type:'events',session:[tool,instance,session]}).length <= lineLimit;
+					if (canExpand) {
+						prior.partial = 1;
+						continue;
+					}
+				}
+				anchor = row;
+			}
+			rows[kept++] = row;
+		}
+		start = end;
+	}
+	rows.length = kept;
+}
 
 // Constant columns stay scalar. Use [length, value] for runs that save space in JSON.
-function sendPage(rows: HistoryRow[]) {
+function sendPage(rows: PanelRow[], ranges?: Period[]) {
+	if (ranges) compactPage(rows,ranges);
 	const columns: Record<string, unknown> = {};
 	let timeBase: number | undefined;
-	for (const key of fields) {
+	for (const key of ranges ? rangeFields : fields) {
 		let column: unknown[] | undefined;
 		for (let start = 0; start < rows.length;) {
 			const value = rows[start][key];
@@ -59,6 +102,11 @@ function parse(line: string, desktop: boolean) {
 	}
 	if (count === 1 && ["snapshot", "shutdown", "rebuild"].includes(input.type)) return input;
 	if (input.type === "events") {
+		if (input.session !== undefined) {
+			if (count === 2 && Array.isArray(input.session) && input.session.length === 3 &&
+				input.session.every((value:unknown) => typeof value === 'string')) return input;
+			return;
+		}
 		const { cursor, ranges } = input;
 		if (count !== 1 + Number(cursor !== undefined) + Number(ranges !== undefined)) return;
 		if (cursor !== undefined && (!Number.isSafeInteger(cursor) || cursor < 1)) return;
@@ -92,10 +140,10 @@ export async function serve(path: string, catalog: Catalog, useDesktopWatch = fa
 		for await (const chunk of process.stdin) {
 			for (const char of chunk) {
 				if (char !== "\n") {
-					if (line.length <= 4096) line += char;
+					if (line.length <= lineLimit) line += char;
 					continue;
 				}
-				const request = line.length <= 4096 && parse(line, useDesktopWatch);
+				const request = line.length <= lineLimit && parse(line, useDesktopWatch);
 				line = "";
 				if (!request) { console.log('{"type":"invalid"}'); continue; }
 				if (request.type === "shutdown") return;
@@ -110,12 +158,16 @@ export async function serve(path: string, catalog: Catalog, useDesktopWatch = fa
 					console.log(JSON.stringify({type:"overview", ...monitor.overview(request.from, request.to)}));
 				} else if (request.type === "events") {
 					const rows: HistoryRow[] = [];
-					const response = monitor.sync(request.cursor, request.ranges);
+					// A detail read must not advance or replace the main panel's incremental cursor.
+					const key = request.session;
+					const response = key ? {rows:monitor.sessionEvents(key[0],key[1],key[2]), append:false, cursor:undefined}
+						: monitor.sync(request.cursor, request.ranges);
+					const ranges = response.append ? undefined : request.ranges;
 					for (const row of response.rows) {
 						rows.push(row);
-						if (rows.length === 512) sendPage(rows);
+						if (rows.length === 512) sendPage(rows,ranges);
 					}
-					if (rows.length) sendPage(rows);
+					if (rows.length) sendPage(rows,ranges);
 					console.log(JSON.stringify({ type:"end", append:response.append, cursor:response.cursor }));
 				} else {
 					await initial;

@@ -106,6 +106,7 @@ async function inspect(win) {
 		select.dispatchEvent(new Event('change'));
 	})()`);
 	assert.equal(await evaluate('window.monitor.events(undefined, [])'),false);
+	assert.equal(await evaluate('window.monitor.session("pi", "default", 1)'),false);
 	assert.equal(await evaluate('window.monitor.events(1, [{from:0,to:1,extra:true}])'),false);
 	await choose('preset','custom');
 	await choose('from','2000-01-02');
@@ -114,6 +115,13 @@ async function inspect(win) {
 	await choose('from','2000-01-01');
 	for (let i=0;i<40 && !(await read()).includes('没有符合条件的事件');i++) await delay(50);
 	assert.match(await read(),/没有符合条件的事件/);
+	// Both older uses belong to today's session. Its full view must recover the deferred one.
+	for (const id of ['prior-a','prior-b']) fs.appendFileSync(path.join(sessions,'6.jsonl'),
+		JSON.stringify({type:'message',id,timestamp:new Date(now - 2*86400000 + 1000).toISOString(),
+			message:{role:'assistant',usage:{input:0,output:0}}})+'\n');
+	const knownCount = () => evaluate('window.monitor.snapshot().then(s => s.known)');
+	for (let i=0;i<60 && await knownCount()!==19;i++) await delay(100);
+	assert.equal(await knownCount(),19);
 	await choose('preset','today');
 	await total('2,280');
 	await choose('compare','previous');
@@ -154,7 +162,8 @@ async function inspect(win) {
 	const todayIds = await ids();
 	assert.ok(todayIds.includes('inside-today') && !todayIds.includes('session'));
 	await evaluate(`Array.from(document.querySelectorAll('#session-body button')).find(b=>b.textContent==='查看完整会话').click()`);
-	assert.deepEqual(await ids(),['session',...todayIds]);
+	for (let i=0;i<60 && !(await ids()).includes('prior-b');i++) await delay(50);
+	assert.deepEqual(await ids(),['session','prior-a','prior-b',...todayIds]);
 	await click('#close-session');
 	await click('[data-tab="overview"]');
 	await click('#reset');
@@ -176,7 +185,7 @@ async function inspect(win) {
 		const {status, known, total} = await window.monitor.snapshot();
 		return {status, known, total, displayed};
 	})()`);
-	const seeded = {status:'active', known:84, total:10150, displayed:'10,150'};
+	const seeded = {status:'active', known:86, total:10150, displayed:'10,150'};
 	assert.deepEqual(await state(), seeded);
 	// Drain creation notifications, then anchor both rounds to a fresh three-second sweep interval.
 	await delay(350);
@@ -184,7 +193,7 @@ async function inspect(win) {
 	const deadline = performance.now() + 2500;
 	await delay(350);
 	assert.deepEqual(await state(), seeded);
-	for (const [size, known, tokens, displayed] of [[64,148,10790,'10,790'], [65,213,11440,'11,440']]) {
+	for (const [size, known, tokens, displayed] of [[64,150,10790,'10,790'], [65,215,11440,'11,440']]) {
 		for (let i = 0; i < size; i++) append(`round-${size}-${i}`, logs[i]);
 		let current = await state();
 		while (current.displayed !== displayed && performance.now() < deadline) {

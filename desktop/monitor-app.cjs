@@ -163,6 +163,10 @@ async function startDesktop(directory, command = file => [worker, file, '--deskt
 		} });
 		handle("snapshot", snapshot);
 		handle("events", events);
+		handle("session", (...session) => {
+			if (session.length !== 3 || !session.every(value => typeof value === 'string')) return false;
+			return connection.request('events', { session });
+		});
 		handle("hud", surfaces.toggleHud);
 		handle("quick", surfaces.toggleQuick);
 		handle("rebuild", () => connection.request("rebuild"));

@@ -2,7 +2,7 @@
 const { spawn, spawnSync, execFileSync } = require("node:child_process");
 const { createInterface } = require("node:readline");
 const { resolve } = require("node:path");
-const { decodePage } = require('../../web/analytics.js');
+const { analyze, decodePage } = require('../../web/analytics.js');
 const { mkdtempSync, rmSync, mkdirSync, writeFileSync, appendFileSync, renameSync } = require("node:fs");
 const assert = require("node:assert/strict");
 const dir = mkdtempSync(resolve(".tmp/protocol-"));
@@ -22,6 +22,9 @@ const invalid = [...routes.map(route => JSON.stringify({ type: `/api/${route}` }
 	'{"type":"watch","id":1,"root":"forbidden"}', '{"type":"unwatch","id":1}',
 	'{"type":"events","cursor":-1}', '{"type":"events","cursor":"1"}',
 	...badRanges.map(ranges => JSON.stringify({ type: 'events', ranges })),
+	...[null, [], 's', ['pi','default'], ['pi','default',1], ['pi','default','s',1]].map(session => JSON.stringify({type:'events',session})),
+	JSON.stringify({type:'events',session:['pi','default','paged'],cursor:1}),
+	JSON.stringify({type:'events',session:['pi','default','paged'],ranges:[comparison]}),
 	...[null, 0, 1.5, Number.MAX_SAFE_INTEGER + 1].map(cursor => JSON.stringify({ type: 'events', cursor, ranges: [comparison] })),
 	'{"type":"events","range":[]}', '{"type":"events","cursor":1,"extra":true}',
 	JSON.stringify({ type: 'events', ranges: [comparison], extra: true }),
@@ -51,7 +54,11 @@ writeFileSync(resolve(sessions,'paged.jsonl'),rows.map(row=>JSON.stringify(row)+
 const current = { from: timestamp, to: timestamp + 1 };
 const requests = [
 	{ type: 'overview', from:timestamp, to:timestamp+1024 }, { type: 'events' }, { type: 'events', cursor: 1 },
-	{ type: 'events', ranges: [current] }, { type: 'events', cursor: 3, ranges: [current] },
+	{ type: 'events', ranges: [current] },
+	{ type: 'events', session: ['pi','default','paged'] },
+	{ type: 'events', session: ['pi','other','paged'] },
+	{ type: 'events', session: ['omp','default','paged'] },
+	{ type: 'events', cursor: 3, ranges: [current] },
 	{ type: 'events', cursor: 4, ranges: [comparison] },
 	{ type: 'events', cursor: 5, ranges: [current, comparison] },
 	{ type: 'events', cursor: 6, ranges: [current, comparison] },
@@ -75,15 +82,28 @@ function readEvents(cursor, append, sizes) {
 	const batch = pages.slice(index, index + sizes.length);
 	index += batch.length;
 	assert.deepEqual(batch.map(page => page[0]), sizes);
-	assert.deepEqual(pages[index++], { type: 'end', append, cursor });
+	assert.deepEqual(pages[index++], cursor === undefined ? {type:'end',append} : {type:'end',append,cursor});
 	return batch.flatMap(decodePage);
 }
 const events = readEvents(1, false, [512, 512, 2]);
 readEvents(2, true, []);
-assert.deepEqual(readEvents(3, false, [512, 512, 1]), events.filter(row => row.session === 'paged'));
+function readRange(cursor) {
+	const batch = [];
+	while (Array.isArray(pages[index])) batch.push(...decodePage(pages[index++]));
+	assert.deepEqual(pages[index++], {type:'end',append:false,cursor});
+	return batch;
+}
+const bounded = readRange(3);
+assert.ok(bounded.some(row => row.partial) && bounded.length < 1025);
+assert.deepEqual(analyze(bounded,current),analyze(events,current));
+assert.deepEqual(readEvents(undefined,false,[512,512,1]),events.filter(row => row.session === 'paged'));
+readEvents(undefined,false,[]);
+readEvents(undefined,false,[]);
 readEvents(4, true, []);
 assert.deepEqual(readEvents(5, false, [1]), events.filter(row => row.tool === 'fixture'));
-assert.deepEqual(readEvents(6, false, [512, 512, 2]), events);
+const both = readRange(6);
+for (const range of [current,comparison]) assert.deepEqual(analyze(both,range),analyze(events,range));
+assert.deepEqual(new Set(both.map(row=>row.model)),new Set(events.map(row=>row.model)));
 readEvents(7, true, []);
 readEvents(8, false, []);
 assert.deepEqual(readEvents(9, false, [512, 512, 2]), events);
