@@ -148,6 +148,67 @@ test('OMP matches late transcripts against the right session and prefers an exac
 	} finally { db.close(); }
 });
 
+test('existing v4 totals survive restart, corrections, metadata-only changes and rollback', () => {
+	const path = file();
+	let db = openHistory(path);
+	db.appendBatch(stream,a);
+	db.close();
+	const old = new Database(path);
+	try {
+		old.exec('DROP TRIGGER usage_insert; DROP TRIGGER usage_delete; DROP TRIGGER usage_update; DROP TABLE usage_summary');
+	} finally { old.close(true); }
+	const from = first.time, to = from + 10;
+	const original = {count:2,known:1,total:12};
+	db = openHistory(path);
+	try {
+		expect(db.summary()).toEqual(original);
+		const day = db.overview(from,to);
+		expect(day.totals.total).toBe(12);
+		day.totals.total = 42;
+		expect(db.overview(from,to).totals.total).toBe(12);
+	} finally { db.close(); }
+	db = openHistory(path);
+	try {
+		expect(db.overview(from,to).totals.total).toBe(12);
+		expect(db.overview(to,to+10).totals.total).toBeNull();
+		db.record({...stream,stream:'enrich'}, {from:0,to:1,events:[{...first,origin:'main'}, {...child,total:0}]}, 'a','');
+		expect(db.summary()).toEqual({count:2,known:2,total:12});
+		expect(db.overview(from,to).totals).toMatchObject({known:2, sessions:1});
+		expect(() => db.appendBatch(stream,{from:2,to:4,events:[zero,{...first,total:9}]})).toThrow('conflict');
+		expect(db.summary()).toEqual({count:2,known:2,total:12});
+	} finally { db.close(); }
+	// An older writer may modify the v4 event table without knowing about summaries.
+	const other = new Database(path);
+	try {
+		other.exec("DELETE FROM events WHERE session='root'; UPDATE events SET kind='error' WHERE session='child'");
+	} finally { other.close(true); }
+	db = openHistory(path);
+	try {
+		expect(db.summary()).toEqual({count:1,known:0,total:null});
+		expect(db.overview(from,to).totals).toMatchObject({count:0,known:0,total:null,errorCount:1});
+	} finally { db.close(); }
+});
+
+test('a concurrent correction refreshes daily sessions and cannot be overwritten by an older overview at shutdown', () => {
+	const path = file();
+	let db = openHistory(path);
+	const other = new Database(path);
+	const today = () => db.overview(first.time,first.time+10).totals;
+	try {
+		db.appendBatch(stream,a);
+		expect(today().total).toBe(12);
+		other.exec("BEGIN; UPDATE events SET total=25, origin='main' WHERE session='root'");
+		expect(today().total).toBe(12);
+		other.exec('COMMIT');
+		expect(today()).toMatchObject({total:25,sessions:1});
+		other.exec("UPDATE events SET origin='child' WHERE session='root'");
+		db.close();
+		db = openHistory(path);
+		expect(today()).toMatchObject({total:25,sessions:0,children:2});
+		expect(db.summary()).toEqual({count:2,known:1,total:25});
+	} finally { other.close(true); db.close(); }
+});
+
 test("a migrated source fills missing dimensions without downgrading or double-counting", () => {
 	const db = openHistory(file());
 	const key = { ...stream, tool: "opencode" };

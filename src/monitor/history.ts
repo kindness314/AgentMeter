@@ -25,6 +25,35 @@ export interface History {
 	markSuccess(source: Registration, time: number): void;
 }
 
+// Derived v4 data. Triggers also cover corrections, savepoint rollbacks and older writers.
+// Keep zero separate from unknown and discard the saved day on any event change.
+function prepareSummary(db: Database) {
+	const known = (row:string) => `(${row}.kind='usage' AND ${row}.total IS NOT NULL)`;
+	const tokens = (row:string) => `(CASE WHEN ${known(row)} THEN ${row}.total ELSE 0 END)`;
+	db.exec(`CREATE TABLE IF NOT EXISTS usage_summary (
+		id INTEGER PRIMARY KEY CHECK(id=1), count INTEGER NOT NULL, known INTEGER NOT NULL,
+		tokens INTEGER NOT NULL, revision INTEGER NOT NULL, day_from INTEGER, day_to INTEGER, day TEXT
+	) STRICT`);
+	if (db.query('SELECT 1 FROM usage_summary').get()) return;
+	db.transaction(() => db.exec(`
+		INSERT OR IGNORE INTO usage_summary(id,count,known,tokens,revision)
+		SELECT 1,count(*),count(total) FILTER (WHERE kind='usage'),
+			coalesce(sum(total) FILTER (WHERE kind='usage'),0),0 FROM events;
+		CREATE TRIGGER IF NOT EXISTS usage_insert AFTER INSERT ON events BEGIN
+			UPDATE usage_summary SET count=count+1, known=known+${known('NEW')},
+				tokens=tokens+${tokens('NEW')}, revision=revision+1, day=NULL WHERE id=1;
+		END;
+		CREATE TRIGGER IF NOT EXISTS usage_delete AFTER DELETE ON events BEGIN
+			UPDATE usage_summary SET count=count-1, known=known-${known('OLD')},
+				tokens=tokens-${tokens('OLD')}, revision=revision+1, day=NULL WHERE id=1;
+		END;
+		CREATE TRIGGER IF NOT EXISTS usage_update AFTER UPDATE ON events BEGIN
+			UPDATE usage_summary SET known=known-${known('OLD')}+${known('NEW')},
+				tokens=tokens-${tokens('OLD')}+${tokens('NEW')}, revision=revision+1, day=NULL WHERE id=1;
+		END;
+	`))();
+}
+
 // The HUD needs per-tool totals and prior state for today's sessions, never the full event stream.
 function prepareOverview(prepare: <T, P extends SQLQueryBindings[]>(sql: string) => Statement<T, P>) {
 	const counts = ['count','known','errorCount','sessions','children','unknownSessions','active','failed'] as const;
@@ -173,6 +202,7 @@ export function openHistory(path: string) {
 		// Thousands of independently committed transcripts share the journal. Keep each commit durable.
 		db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;");
 		db.exec("CREATE INDEX IF NOT EXISTS events_by_time ON events(time)");
+		prepareSummary(db);
 		// Rebuildable path index for omp transcripts whose filenames are unrelated to the session UUID.
 		db.exec(`CREATE TABLE IF NOT EXISTS omp_log_sessions (instance TEXT, stream TEXT, session TEXT NOT NULL,
 			PRIMARY KEY(instance,stream)) STRICT, WITHOUT ROWID`);
@@ -232,9 +262,7 @@ export function openHistory(path: string) {
 		});
 		const insert = prepare(`INSERT INTO events VALUES (?,?,?,?,${fields.map(() => "?").join(",")}) ON CONFLICT DO NOTHING`);
 		type Summary = { count: number; known: number; total: number | null };
-		const totals = prepare<Summary, []>(`SELECT count(*) AS count,
-			count(total) FILTER (WHERE kind='usage') AS known, sum(total) FILTER (WHERE kind='usage') AS total FROM events`);
-		let summary: Summary | undefined;
+		const totals = prepare<Summary, []>(`SELECT count,known,CASE WHEN known>0 THEN tokens END AS total FROM usage_summary`);
 		const enrich = prepare(`UPDATE events SET ${fields.map(k => `${k}=coalesce(${k},?)`).join(",")}
 			WHERE tool=? AND instance=? AND session=? AND id=?`);
 		const discardProvisional = prepare(`DELETE FROM events WHERE tool='dsh' AND instance=? AND session=? AND id=?
@@ -269,12 +297,37 @@ export function openHistory(path: string) {
 			} else additions.push(wholeSession ? [tool,instance,session] : [tool,instance,session,id]);
 		}
 		const overview = prepareOverview(prepare);
+		// Persist only the last requested tool totals at shutdown. No extra commit per HUD refresh.
+		const savedDay = prepare<{revision:number;day:string|null;data_version:number},[number,number]>(
+			`SELECT revision, CASE WHEN day_from=? AND day_to=? THEN day END AS day, data_version
+			 FROM usage_summary, pragma_data_version`);
+		const saveDay = prepare('UPDATE usage_summary SET day_from=?, day_to=?, day=? WHERE id=1 AND revision=?');
+		let pendingDay: (TimeRange & {revision:number; day:string}) | undefined;
+		let dataVersion: number | undefined;
+		function readOverview(from:number,to:number): ReturnType<typeof overview.read> {
+			const {revision,day,data_version} = savedDay.get(from,to)!;
+			// Other connections bypass the dirty-session list maintained by overview.insert().
+			if (dataVersion !== data_version) {
+				overview.clear();
+				dataVersion = data_version;
+			}
+			if (day) {
+				pendingDay = undefined;
+				return JSON.parse(day);
+			}
+			if (pendingDay?.revision === revision && pendingDay.from === from && pendingDay.to === to) {
+				return JSON.parse(pendingDay.day);
+			}
+			const result = overview.read(from,to);
+			pendingDay = {revision,from,to,day:JSON.stringify(result)};
+			return result;
+		}
 		// A correction or rollback invalidates all views of this connection's writes.
 		function invalidate() {
 			overview.clear();
 			additions = undefined;
 			selection = undefined;
-			summary = undefined;
+			pendingDay = undefined;
 		}
 		const appendBatch = db.transaction((s: StreamKey, batch: Batch, allowEnrichment = false) => {
 			// Both cursor advances and stamp-only replacements pass here. A rollback leaves a cache miss.
@@ -329,13 +382,6 @@ export function openHistory(path: string) {
 					if (index && row.kind === "usage") remember.run(s.instance,row.session,row.time,row.id);
 					queueAddition(s,row);
 					overview.insert(s,row);
-					if (summary) {
-						summary.count++;
-						if (row.kind === 'usage' && row.total != null) {
-							summary.known++;
-							summary.total = (summary.total ?? 0) + row.total;
-						}
-					}
 					changed = true;
 					continue;
 				}
@@ -443,10 +489,7 @@ export function openHistory(path: string) {
 				for (const row of logSessions.iterate(instance)) sessions.set(row.stream,row.session);
 				return sessions;
 			},
-			summary() {
-				summary ??= totals.get()!;
-				return { ...summary };
-			},
+			summary: () => totals.get()!,
 			record(s: StreamKey, batch: Batch, stamp: string, anchor: string) {
 				try { return saveBatch(s, batch, stamp, anchor); }
 				catch (error) { invalidate(); throw error; }
@@ -464,7 +507,7 @@ export function openHistory(path: string) {
 				selection = undefined;
 				return {cursor,append:false,rows:ranges ? readKeys(selectSessions(ranges)) : rows.iterate()};
 			},
-			overview: overview.read,
+			overview: readOverview,
 			firstUsage: (s: StreamKey, session: string) => earliest.get(s.tool, s.instance, session)!.time,
 			checkpoint({tool,instance,stream}: StreamKey) {
 				const cached = checkpoints.get(stream);
@@ -480,7 +523,11 @@ export function openHistory(path: string) {
 			unregister: (s: Registration) => db.run("DELETE FROM roots WHERE tool=? AND instance=?", [s.tool, s.instance]),
 			lastSuccess: (s: Registration) => success.get(s.tool, s.instance)?.time ?? null,
 			markSuccess: (s: Registration, time: number) => db.run("INSERT OR REPLACE INTO successes VALUES (?,?,?)", [s.tool, s.instance, time]),
-			close,
+			close() {
+				try {
+					if (pendingDay) saveDay.run(pendingDay.from,pendingDay.to,pendingDay.day,pendingDay.revision);
+				} finally { close(); }
+			},
 		};
 	} catch (error) {
 		close();
