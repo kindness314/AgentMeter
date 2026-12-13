@@ -155,10 +155,10 @@ async function ingest(history: History, source: Report, item: Candidate, force: 
 	const previous = item.checkpoint ?? history.checkpoint(key);
 	const incremental = reader.incremental && /\.jsonl$/i.test(relative);
 	// Revisit old checkpoints once when the decoding rules change.
-	const version = (tool === 'antigravity' && /\.db$/i.test(file)) ||
+	const version = tool === 'claude' || (tool === 'antigravity' && /\.db$/i.test(file)) ||
 		(tool === 'dsh' && /(?:^|\/)session(?:\.v1)?\.jsonl(?:\.zstd)?$/.test(relative)) ? 'v4/' :
 		tool === 'omp' ? ompVersion :
-		tool === 'codex' || tool === 'claude' || tool === 'dsh' || tool === 'gemini' ? 'v3/' :
+		tool === 'codex' || tool === 'dsh' || tool === 'gemini' ? 'v3/' :
 		incremental ? 'v2/' : '';
 	let stamp = version + fileStamp(info);
 	if (/\.(?:sqlite3?|db)$/i.test(file)) stamp = await databaseStamp(file,stamp);

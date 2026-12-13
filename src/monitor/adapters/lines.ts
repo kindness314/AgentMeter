@@ -51,7 +51,7 @@ interface State {
 	start?: number;
 	forkedAt?: string;
 	previous?: Row;
-	recent?: string[];
+	recent?: [string, boolean][];
 }
 // Cold resume replays metadata only. Keep hot append cursors bounded and free of message content.
 const cursors = new Map<string, State>();
@@ -183,12 +183,16 @@ function decode(tool: string, relative: string, state: State, row: Row, position
 	if (role === 'toolResult') return [{ ...event, kind: m.isError ? 'tool_error' : 'tool', errorClass: m.isError ? '工具' : undefined }];
 	if (role !== 'assistant' && row.type !== 'model_usage') return [];
 	const u = object(m.usage);
-	const cost = object(u.cost).total;
+	// Older Claude transcripts may store a per-response estimate outside message.usage.
 	const error = row.isApiErrorMessage || m.stopReason === 'error' || m.stopReason === 'aborted' || m.errorMessage;
+	const recorded = claude && !error && row.type === 'assistant' && typeof row.costUSD === 'number'
+		&& Number.isFinite(row.costUSD) && row.costUSD >= 0 ? row.costUSD : undefined;
+	const nested = object(u.cost).total;
+	const cost = recorded ?? (typeof nested === 'number' && Number.isFinite(nested) && nested > 0 ? nested : undefined);
 	if (claude) event.id = text(m.id) ?? request ?? id;
-	event.kind = error ? 'error' : Object.keys(u).length ? 'usage' : 'unknown';
+	event.kind = error ? 'error' : (recorded != null || Object.keys(u).length) ? 'usage' : 'unknown';
 	if (error) event.errorClass = classify(m.errorMessage ?? row.error ?? m.stopReason);
-	if (typeof cost === 'number' && Number.isFinite(cost) && cost > 0) Object.assign(event, { amount: cost, amountType: 'estimated', currency: 'USD' });
+	if (cost != null) Object.assign(event, { amount: cost, amountType: 'estimated', currency: 'USD' });
 	Object.assign(event, tokens(u), { model: text(m.model) ?? state.model, provider: text(m.provider) ?? state.provider,
 		protocol: text(m.api), durationMs: count(m.duration ?? m.durationMs) });
 	const stop = m.stopReason ?? m.stop_reason;
@@ -209,7 +213,8 @@ export async function read(input: { tool: string; file: string; relative: string
 	const key = `${tool}:${file}`;
 	const cached = cursors.get(key);
 	const state: State = !compressed && offset && cached?.next === offset ? { ...cached } : { next: 0 };
-	const seen = new Set(state.recent);
+	// False means the first measured Claude segment still lacks a price.
+	const seen = new Map(state.recent);
 	let records = 0;
 	function consume(line: Buffer, length: number, pendingTail = false) {
 		const position = state.next;
@@ -225,9 +230,15 @@ export async function read(input: { tool: string; file: string; relative: string
 		for (const event of decode(tool, relative, state, row, position)) {
 			if (!Number.isSafeInteger(event.time)) throw Error('malformed');
 			const identity = `${event.session}\0${event.id}`;
-			if (seen.has(identity)) continue;
-			// A text fragment can precede the first measured usage for this response.
-			if (tool !== 'claude' || (event.kind !== 'unknown' && !(event.kind === 'usage' && event.total == null))) seen.add(identity);
+			const complete = seen.get(identity);
+			if (complete === true) continue;
+			if (complete === false) {
+				if (event.kind !== 'usage' || event.amount == null) continue;
+				seen.set(identity,true);
+			} else if (tool === 'claude' && (event.kind === 'unknown' || event.kind === 'usage')) {
+				// Text and price-only fragments can precede the first measured usage.
+				if (event.total != null) seen.set(identity,event.amount != null);
+			} else seen.set(identity,true);
 			if (position >= offset) events.push(event);
 		}
 	}
@@ -285,7 +296,7 @@ export async function read(input: { tool: string; file: string; relative: string
 		if (tool === 'claude') {
 			state.recent = [];
 			let skip = seen.size - 64;
-			for (const identity of seen) if (skip-- <= 0) state.recent.push(identity);
+			for (const identity of seen.keys()) if (skip-- <= 0) state.recent.push([identity,seen.get(identity)!]);
 		}
 		cursors.set(key, state);
 	}

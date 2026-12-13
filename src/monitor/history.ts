@@ -266,6 +266,8 @@ export function openHistory(path: string) {
 		const totals = prepare<Summary, []>(`SELECT count,known,CASE WHEN known>0 THEN tokens END AS total FROM usage_summary`);
 		const enrich = prepare(`UPDATE events SET ${fields.map(k => `${k}=coalesce(${k},?)`).join(",")}
 			WHERE tool=? AND instance=? AND session=? AND id=?`);
+		const fillClaudeCost = prepare(`UPDATE events SET amount=?, amountType=?, currency=?
+			WHERE tool='claude' AND instance=? AND session=? AND id=?`);
 		const discardProvisional = prepare(`DELETE FROM events WHERE tool='dsh' AND instance=? AND session=? AND id=?
 			AND kind='usage' AND request=? AND attempt=?`);
 		const settle = prepare(`UPDATE events SET ${fields.map(k => `${k}=coalesce(?,${k})`).join(",")}
@@ -400,11 +402,16 @@ export function openHistory(path: string) {
 					&& row.id.endsWith(':end')) continue;
 				if (allowEnrichment && s.tool === 'claude' && old && (old.kind === 'unknown' || old.kind === 'usage') &&
 					(row.kind === 'unknown' || row.kind === 'usage') && (!old.request || !row.request || old.request === row.request)) {
-					if (row.kind === 'usage' && (old.kind === 'unknown' || (old.total == null && row.total != null))) {
+					if (row.kind !== 'usage') continue;
+					if (old.kind === 'unknown' || (old.total == null && row.total != null)) {
+						// Keep the first reported price, including zero, when tokens arrive later.
+						if (old.amount != null) values[fields.indexOf('amount')] = old.amount;
 						settle.run(...values, s.tool, s.instance, row.session, row.id);
-						invalidate();
-						changed = true;
-					}
+					} else if (old.amount == null && row.amount != null) {
+						fillClaudeCost.run(row.amount,row.amountType ?? null,row.currency ?? null,s.instance,row.session,row.id);
+					} else continue;
+					invalidate();
+					changed = true;
 					continue;
 				}
 				if (!old || fields.some((k, i) => old[k] !== values[i] && (!allowEnrichment || (old[k] != null && values[i] != null)))) {

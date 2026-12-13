@@ -152,6 +152,55 @@ test("Claude usage arriving after a text-only fragment survives restart and arch
 	} finally { await service.stop(); }
 });
 
+test('Claude fills late costs and late usage independently, without repricing or moving a measured response', async () => {
+	const {home,path,file,source} = setup();
+	const measured = JSON.parse(entry(1)), second = JSON.parse(entry(2));
+	const priceOnly = (response: typeof measured, costUSD: number) => JSON.stringify({...response,costUSD,
+		timestamp:'2026-01-01T00:00:00Z',message:{id:response.message.id}})+'\n';
+	writeFileSync(file,entry(1)+'\n'+priceOnly(second,0));
+	let service = startMonitor(path,discover(home));
+	try {
+		await service.refresh();
+		const initial = service.sync();
+		expect([...initial.rows].map(e=>[e.total,e.amount])).toEqual([[4,null],[null,0]]);
+		appendFileSync(file,priceOnly(measured,0.25)+JSON.stringify({...second,costUSD:9})+'\n');
+		await service.refresh();
+		const corrected = service.sync(initial.cursor);
+		expect(corrected.append).toBe(false);
+		const expected = [[4,0.25,1700000000001],[5,0,1700000000002]];
+		expect([...corrected.rows].map(e=>[e.total,e.amount,e.time])).toEqual(expected);
+		expect(service.snapshot()).toMatchObject({known:2,count:2,total:9});
+		await service.stop();
+		service = startMonitor(path,discover(home));
+		writeFileSync(join(source,'copy.jsonl'),JSON.stringify({...measured,costUSD:1})+'\n'+entry(2)+'\n');
+		await service.refresh();
+		const revision = service.snapshot().revision;
+		expect(await service.rebuild()).toBe(true);
+		expect(service.snapshot()).toMatchObject({revision,known:2,count:2,total:9});
+		expect(service.events().map(e=>[e.total,e.amount,e.time])).toEqual(expected);
+	} finally { await service.stop(); }
+});
+
+test('a previous Claude checkpoint is revisited once to recover a recorded estimate without adding tokens', async () => {
+	const {home,path,file} = setup();
+	writeFileSync(file,JSON.stringify({...JSON.parse(entry(1)),costUSD:0.125})+'\n');
+	const original = startMonitor(path,discover(home));
+	try { await original.refresh(); } finally { await original.stop(); }
+	const db = new Database(path);
+	try {
+		db.exec(`UPDATE events SET amount=NULL,amountType=NULL,currency=NULL;
+			UPDATE checkpoints SET stamp='v3/' || substr(stamp,4) WHERE tool='claude'`);
+	} finally { db.close(true); }
+	const service = startMonitor(path,discover(home));
+	try {
+		await service.refresh();
+		expect(service.events()[0]).toMatchObject({total:4,amount:0.125,amountType:'estimated',currency:'USD'});
+		const revision = service.snapshot().revision;
+		await service.refresh();
+		expect(service.snapshot()).toMatchObject({revision,count:1,known:1,total:4});
+	} finally { await service.stop(); }
+});
+
 test("complete JSON without newline counts once, delayed duplicate cannot block newer rows", async () => {
 	const {home,path,file} = setup();
 	writeFileSync(file, entry(1));

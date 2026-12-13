@@ -83,6 +83,23 @@ test('Claude subagent segments share one request and split cache accounting', as
 	expect(events.filter(e => e.kind === 'usage')).toHaveLength(1);
 	expect(events.find(e => e.kind === 'usage')).toMatchObject({ parent: 's', origin: 'child', request: 'req', total: 15 });
 });
+test('Claude reads finite nonnegative per-response USD estimates without importing session totals or other tools’ prices', async () => {
+	const values = [0, 0.0125, null, -1, '0.01', undefined];
+	const rows = values.map((costUSD, i) => ({ type:'assistant', sessionId:'s', timestamp, costUSD, total_cost_usd:99,
+		message:{id:`m${i}`,usage:{input_tokens:2,output_tokens:3}} }));
+	const overflow = {...rows[1],costUSD:'overflow',message:{...rows[1].message,id:'overflow-id'}};
+	const data = lines(...rows,rows[1],{...rows[1], type:'result',total_cost_usd:100},overflow,
+		{...rows[1], isApiErrorMessage:true, message:{id:'failure'}}).replace('"overflow"','1e999');
+	for (const relative of ['log.jsonl','log.jsonl.gz']) {
+		const {events} = await parse('claude',data,0,relative);
+		expect(events.map(e=>e.amount)).toEqual([0,0.0125,undefined,undefined,undefined,undefined,undefined,undefined]);
+		expect(events[0]).toMatchObject({kind:'usage',currency:'USD',amountType:'estimated',total:5});
+		expect(events.at(-1)?.kind).toBe('error');
+	}
+	const nested = {...message,costUSD:9};
+	expect((await parse('pi',lines(header,nested))).events[1].amount).toBe(0.1);
+});
+
 test('Claude project and entry metadata never cross session boundaries', async () => {
 	const message = { type:'assistant', timestamp, message: {id:'m',usage:{input_tokens:1,output_tokens:2}} };
 	const {events} = await parse('claude',lines({...message,sessionId:'a',cwd:'a',entrypoint:'cli'}, {...message,sessionId:'b'}));
