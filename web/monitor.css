@@ -146,6 +146,9 @@ th:first-child { background: var(--panel-2); }
 tr:hover td { background: var(--panel); }
 .right, td:has(.numeric) { text-align: right; }
 .numeric { font-family: var(--mono); }
+.cache-costs td:nth-last-child(2) { font-weight: 600; }
+.cache-costs [data-loss] { color: var(--amber); }
+.cache-costs td, .cache-costs th { padding-inline: 9px; }
 .clip { display: inline-block; max-width: min(22vw, 260px); vertical-align: middle; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pager { justify-content: flex-end; }
 .evaluation > div, .pairs > div { display: grid; align-items: baseline; gap: 10px; grid-template-columns: 112px minmax(0, 1fr); padding-block: 12px; border-bottom: 1px solid var(--border-soft); }

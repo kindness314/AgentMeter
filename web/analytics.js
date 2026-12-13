@@ -1,4 +1,4 @@
-import { cacheInput } from './pricing.js';
+import { cacheCostSummary, cacheInput } from './pricing.js';
 
 const unknown = '未知';
 const endOfTime = 8640000000000000;
@@ -116,6 +116,19 @@ function add(target, row, session, outcome, promptTokens, pricing, status = sess
 		target.output += row.output;
 		target.milliseconds += row.durationMs;
 		s.speed = target.output * 1000 / target.milliseconds;
+	}
+	if (row.cacheEstimate) {
+		const estimate = row.cacheEstimate;
+		const entries = target.cacheCosts ??= new Map();
+		const sum = entries.get(estimate.currency);
+		if (!sum) entries.set(estimate.currency, { ...estimate });
+		else {
+			sum.count++;
+			sum.withoutCache += estimate.withoutCache;
+			sum.withCache += estimate.withCache;
+			sum.readSavings += estimate.readSavings;
+			sum.writePremium += estimate.writePremium;
+		}
 	}
 	if (pricing === 'unpriced') {
 		s.unpriced++;
@@ -499,10 +512,11 @@ function select(index, options, mode) {
 		}
 	}
 	// A later append must not mutate an already displayed report or its currency amounts.
-	function snapshot({stats}, fields) {
+	function snapshot({stats, cacheCosts}, fields) {
 		const result = live || fields ? { ...fields, ...stats } : stats;
 		if (live) result.costs = stats.costs.map(cost => ({...cost}));
 		result.cacheReadRate = stats.cacheSampleInput ? stats.cacheSampleRead / stats.cacheSampleInput : null;
+		result.cacheCosts = cacheCosts ? Array.from(cacheCosts.values(), cacheCostSummary) : [];
 		result.pricingRate = stats.count ? (stats.count - stats.unpriced) / stats.count : null;
 		if (stats.count && !stats.unpriced) result.unpricedTokens = 0;
 		return result;
@@ -599,6 +613,11 @@ const columns = {
 	unpricedKnown: '总量已知的未计价记录', unpricedTokens: '已知未计价 Token', pricingRate: '计价覆盖率（比例）',
 };
 
+const cacheColumns = {
+	count: '缓存费用样本数', withoutCache: '无缓存估算', withCache: '有缓存估算', readSavings: '读取节省',
+	writePremium: '写入差额', netSavings: '缓存净节省', savingsRate: '缓存净节省率（比例）',
+};
+
 export function report(result, format) {
 	const { metadata, totals, groups, trend, comparison, unpricedModels } = result;
 	const scope = { ...metadata, search: metadata.search ? '已应用（隐藏关键词）' : '无', missing: '未知（JSON 为 null），数值仅合计已知项，区间不含结束时间' };
@@ -610,11 +629,18 @@ export function report(result, format) {
 	if (scope.comparisonRange) info.push([scope.compare === 'year' ? '同比' : '环比', span(scope.comparisonRange)]);
 	const header = ['统计项', '名称', ...Object.values(columns)];
 	const keys = Object.keys(columns);
+	const cacheKeys = totals.cacheCosts.length || comparison?.cacheCosts.length ? Object.keys(cacheColumns) : [];
+	if (cacheKeys.length) {
+		header.push(...Object.values(cacheColumns));
+		info.push(['缓存费用', '按本地单价对同一批记录估算，含输出费用。净节省等于读取节省减去写入差额，负数表示多花费。']);
+	}
 	const data = [];
 	const types = { actual: '实际', estimated: '估算', subscription: '订阅等价', local: '本地估算' };
 	function append(label, stats) {
 		const prices = stats.costs.map(c => `${types[c.amountType]} ${c.currency} ${c.amount}`).join(' / ');
-		data.push([label, stats.key ?? '全部', ...keys.map(k => k === 'costs' ? prices || unknown : stats[k] ?? unknown)]);
+		const line = [label, stats.key ?? '全部', ...keys.map(k => k === 'costs' ? prices || unknown : stats[k] ?? unknown)];
+		for (const key of cacheKeys) line.push(stats.cacheCosts.map(c => `${c.currency} ${c[key] ?? unknown}`).join(' / ') || unknown);
+		data.push(line);
 	}
 	append('合计', totals);
 	if (comparison) append('对比', comparison);
@@ -626,7 +652,7 @@ export function report(result, format) {
 		for (const line of data) line.push('', '');
 		for (const { tool, provider, model, count, known, total } of unpricedModels) {
 			const stats = { count, known, total, unpriced: count, unpricedKnown: known, unpricedTokens: total, pricingRate: 0 };
-			data.push(['未计价明细', model, ...keys.map(key => stats[key] ?? unknown), tool, provider]);
+			data.push(['未计价明细', model, ...keys.map(key => stats[key] ?? unknown), ...cacheKeys.map(() => ''), tool, provider]);
 		}
 		const cell = value => {
 			const text = String(value).replaceAll('"', '""');

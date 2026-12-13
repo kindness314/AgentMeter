@@ -1,5 +1,5 @@
 import { pricingStatus } from './analytics.js';
-import { inclusiveInput, supportsRates } from './pricing.js';
+import { cacheCostSummary, inclusiveInput, supportsRates } from './pricing.js';
 
 export const tools = {
 	omp: 'omp', codex: 'Codex', claude: 'Claude Code', opencode: 'OpenCode', gemini: 'Gemini CLI',
@@ -192,6 +192,34 @@ function unpricedDetails(rows, drill, edit) {
 	};
 	return details;
 }
+function cacheEconomics(stats, previous, compare) {
+	if (!stats.cacheCosts.length && !previous?.cacheCosts.length) return '';
+	const headers = ['币种', '样本 / 用量', '无缓存', '有缓存', '读取节省', '写入差额', '净节省', '节省率'];
+	if (previous) headers.unshift('区间');
+	const rows = [];
+	function append(period, label) {
+		if (!period.cacheCosts.length) {
+			rows.push([label, '—', numeric(`0 / ${num(period.count)}`), ...headers.slice(3).map(() => numeric('—'))]);
+			return;
+		}
+		for (const cost of period.cacheCosts) {
+			const net = numeric(money.format(cost.netSavings));
+			if (cost.netSavings < 0) net.dataset.loss = 'true';
+			const cells = [cost.currency, numeric(`${num(cost.count)} / ${num(period.count)}`),
+				...[cost.withoutCache, cost.withCache, cost.readSavings, cost.writePremium].map(value => numeric(money.format(value))),
+				net, numeric(rate(cost.savingsRate))];
+			if (previous) cells.unshift(label);
+			rows.push(cells);
+		}
+	}
+	append(stats, '当前');
+	if (previous) append(previous, compare === 'year' ? '上年同期' : '上一周期');
+	return el('section', 'cache-costs', heading('缓存费用对照'), table('缓存费用对照', headers, rows),
+		note('两种费用均按本地单价估算，含相同的输出费用。净节省为读取节省减去写入差额，负数表示使用缓存更贵。'));
+}
+function cacheNet(stats) {
+	return numeric(stats.cacheCosts.map(cost => `${cost.currency} ${money.format(cost.netSavings)}`).join(' · ') || '—');
+}
 export function breakdown(result, change, drill, edit) {
 	const { totals: stats, unpricedModels, metadata } = result;
 	const section = el('section', '', heading('用量与费用'),
@@ -201,6 +229,7 @@ export function breakdown(result, change, drill, edit) {
 		pricingLine(stats, metadata.filters.pricing === 'unpriced', change),
 		note('本地估算按当前设置的单价补算，来源金额优先。不同币种分别统计，未计价记录不计入金额。'));
 	if (unpricedModels.length) section.append(unpricedDetails(unpricedModels, drill, edit));
+	section.append(cacheEconomics(stats, result.comparison, metadata.compare));
 	return section;
 }
 export function comparison(result) {
@@ -264,8 +293,15 @@ export function trend(result, change) {
 	else section.append(note(result.totals.known ? '已知用量为零。' : '当前范围没有已知用量。'));
 	const details = el('details', '', el('summary', '', '查看各时段明细'));
 	details.ontoggle = () => {
-		if (details.open && details.childElementCount === 1) details.append(list('时段明细', ['时段', ...measures.map(([, label]) => label), cacheTitle, ...costHeaders], rows,
-			row => [row.key, ...measures.map(([key]) => numeric(num(row[key]))), cacheCell(row), ...costCells(row)]));
+		if (!details.open || details.childElementCount !== 1) return;
+		const showNet = result.totals.cacheCosts.length > 0;
+		const headers = ['时段', ...measures.map(([, label]) => label), cacheTitle];
+		if (showNet) headers.push('缓存净节省');
+		details.append(list('时段明细', [...headers, ...costHeaders], rows, row => {
+			const cells = [row.key, ...measures.map(([key]) => numeric(num(row[key]))), cacheCell(row)];
+			if (showNet) cells.push(cacheNet(row));
+			return [...cells, ...costCells(row)];
+		}));
 	};
 	section.append(details);
 	return section;
@@ -273,14 +309,19 @@ export function trend(result, change) {
 export function groups(result, full, change, drill) {
 	const key = result.metadata.groupBy;
 	const headers = [dimensions[key], 'Token 总量', '请求', '主会话', '子任务', '用量覆盖', '请求错误率'];
-	if (full) headers.push(...measures.slice(2).map(([, label]) => label), cacheTitle, ...costHeaders);
+	const showNet = full && result.totals.cacheCosts.length > 0;
+	if (full) headers.push(...measures.slice(2).map(([, label]) => label), cacheTitle);
+	if (showNet) headers.push('缓存净节省');
+	if (full) headers.push(...costHeaders);
 	return el('section', '', heading('分组明细', control('groupBy', '分组依据', dimensions, key, change)),
 		list('分组明细', headers, result.groups, row => {
 			const link = button(display(key, row.key), () => drill({ [key]: row.key }), 'link clip');
 			link.title = `查看会话 · ${link.textContent}`;
 			link.dataset.group = row.key;
 			const cells = [link, numeric(num(row.total)), numeric(num(row.requests)), numeric(num(row.sessions)), numeric(num(row.children)), numeric(coverage(row)), numeric(rate(row.errorRate))];
-			if (full) cells.push(...measures.slice(2).map(([field]) => numeric(num(row[field]))), cacheCell(row), ...costCells(row));
+			if (full) cells.push(...measures.slice(2).map(([field]) => numeric(num(row[field]))), cacheCell(row));
+			if (showNet) cells.push(cacheNet(row));
+			if (full) cells.push(...costCells(row));
 			return cells;
 		}));
 }
@@ -330,7 +371,7 @@ export function sessionDetails(row, rows, expand) {
 		['首次记录', time(row.startTime)], ['最后活动', time(row.lastTime)], ['Token 总量', num(row.total)], ['请求', num(row.requests)],
 		[cacheTitle, rate(row.cacheReadRate)], ['占比样本', `${num(row.cacheSamples)} / ${num(row.count)} 条`],
 		['计价覆盖率', rate(row.pricingRate)], ['未计价记录', num(row.unpriced)],
-	]), heading(expand ? '匹配的事件' : '全部会话事件', expand ? button('查看完整会话', expand) : ''), events(rows));
+	]), cacheEconomics(row), heading(expand ? '匹配的事件' : '全部会话事件', expand ? button('查看完整会话', expand) : ''), events(rows));
 }
 function openEvent(row) {
 	const dialog = document.getElementById('event-dialog');
@@ -341,7 +382,7 @@ function openEvent(row) {
 			.map(([key, label]) => [label, display(key, key === 'pricing' ? pricingStatus(row) : row[key])]),
 		...measures.filter(([key]) => !['requests', 'speed'].includes(key)).map(([key, label]) => [label, num(row[key])]),
 		['耗时（毫秒）', num(row.durationMs)], ['金额', row.amount == null ? '—' : money.format(row.amount)],
-	]));
+	]), row.cacheEstimate ? cacheEconomics({ count: 1, cacheCosts: [cacheCostSummary(row.cacheEstimate)] }) : '');
 	dialog.showModal();
 	dialog.scrollTop = 0;
 }

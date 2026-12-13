@@ -29,20 +29,44 @@ export function priceBook(rules) {
 	return book;
 }
 
+// Keep calculations in millionths of the currency until the final sum. Both scenarios
+// use the same output price, even for requests with a separately reported charge.
+export function cacheCostSummary({ currency, count, withoutCache, withCache, readSavings, writePremium }) {
+	// Equal decimal discounts and premiums can differ by one rounding step.
+	const difference = readSavings - writePremium;
+	const net = Math.abs(difference) <= Number.EPSILON * (Math.abs(readSavings) + Math.abs(writePremium)) ? 0 : difference;
+	return { currency, count, withoutCache: withoutCache / 1e6, withCache: withCache / 1e6,
+		readSavings: readSavings / 1e6, writePremium: writePremium / 1e6, netSavings: net / 1e6,
+		savingsRate: withoutCache > 0 ? net / withoutCache : null };
+}
+
 // Only the renderer creates local amounts. Replace rows so open reports retain their original values.
 export function applyPrices(rows, book) {
 	for (let i = 0; i < rows.length; i++) {
 		let row = rows[i];
 		if (row.amountType === 'local') {
-			const { amount, amountType, currency, ...source } = row;
+			const { amount, amountType, currency, cacheEstimate, ...source } = row;
+			rows[i] = row = source;
+		} else if (row.cacheEstimate) {
+			const { cacheEstimate, ...source } = row;
 			rows[i] = row = source;
 		}
-		if (row.kind !== 'usage' || row.amount != null || row.amountType || row.currency || row.output == null) continue;
+		if (row.kind !== 'usage' || row.output == null) continue;
 		const rule = book.get(row.tool)?.get(row.model)?.get(row.provider ?? '');
-		if (!rule || cacheInput(row) == null) continue;
-		const fresh = inclusiveInput(row.tool) ? row.input - row.cacheRead : row.input;
-		const amount = (fresh * rule.input + row.output * rule.output + row.cacheRead * rule.cacheRead
-			+ (row.cacheWrite ?? 0) * rule.cacheWrite) / 1_000_000;
-		if (Number.isFinite(amount)) rows[i] = { ...row, amount, amountType: 'local', currency: rule.currency };
+		if (!rule) continue;
+		const input = cacheInput(row);
+		if (input == null) continue;
+		const writes = inclusiveInput(row.tool) ? 0 : row.cacheWrite;
+		const output = row.output * rule.output;
+		const withoutCache = input * rule.input + output;
+		const withCache = (input - row.cacheRead - writes) * rule.input + output
+			+ row.cacheRead * rule.cacheRead + writes * rule.cacheWrite;
+		if (!Number.isFinite(withCache) || !Number.isFinite(withoutCache)) continue;
+		const cacheEstimate = { currency: rule.currency, count: 1, withoutCache, withCache,
+			readSavings: row.cacheRead ? row.cacheRead * (rule.input - rule.cacheRead) : 0,
+			writePremium: writes ? writes * (rule.cacheWrite - rule.input) : 0 };
+		rows[i] = row.amount == null && !row.amountType && !row.currency
+			? { ...row, cacheEstimate, amount: withCache / 1e6, amountType: 'local', currency: rule.currency }
+			: { ...row, cacheEstimate };
 	}
 }
