@@ -90,6 +90,28 @@ async function anchor(file: string, end: number) {
 	} finally { await handle.close(); }
 }
 
+async function walStamp(file: string) {
+	const handle = await open(file, "r");
+	try {
+		const { ino, size, mtimeMs } = await handle.stat();
+		// Read the 32-byte header and final 4 KiB together when the two samples touch.
+		const buffer = Buffer.allocUnsafe(Math.min(size, 32 + 4096));
+		const prefix = size > buffer.length ? 32 : 0;
+		if (prefix) {
+			const { bytesRead } = await handle.read(buffer, 0, prefix, 0);
+			if (bytesRead !== prefix) throw new Error("malformed");
+		}
+		if (size) {
+			const length = buffer.length - prefix;
+			const { bytesRead } = await handle.read(buffer, prefix, length, size - length);
+			if (bytesRead !== length) throw new Error("malformed");
+		}
+		const tail = createHash("sha256").update(size > 4096 ? buffer.subarray(-4096) : buffer).digest("hex");
+		const header = size <= 32 ? tail : createHash("sha256").update(buffer.subarray(0, 32)).digest("hex");
+		return `/${ino}/${size}/${mtimeMs}/${header}/${tail}`;
+	} finally { await handle.close(); }
+}
+
 function sessionCutoffs(history: History, key: StreamKey) {
 	const cutoffs = new Map<string,number>();
 	return (session: string) => {
@@ -119,9 +141,7 @@ async function ingest(history: History, source: Report, item: Candidate, force: 
 	stamp = version + stamp;
 	if (/\.(?:sqlite3?|db)$/i.test(file)) {
 		try {
-			const wal = await stat(file + "-wal");
-			const header = await anchor(file + "-wal", Math.min(32, wal.size));
-			stamp += `/${wal.ino}/${wal.size}/${wal.mtimeMs}/${header}/${await anchor(file + "-wal", wal.size)}`;
+			stamp += await walStamp(file + "-wal");
 		} catch (error) {
 			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
 		}

@@ -54,6 +54,62 @@ test("conflict rolls back the batch, aliases deduplicate and instances remain in
 	db.close();
 });
 
+test("checkpoint reads stay independent and follow committed metadata and direct cursor advances", () => {
+	const db = openHistory(file());
+	try {
+		expect(db.checkpoint(stream)).toBeNull();
+		db.record(stream, a, "one", "start");
+		const initial = { generation: 1, offset: 2, stamp: "one", anchor: "start" };
+		expect(db.checkpoint(stream)).toEqual(initial);
+		db.checkpoint(stream)!.offset = 99;
+		expect(db.checkpoint(stream)).toEqual(initial);
+
+		const conflict = { from: 2, to: 3, events: [{ ...first, total: 99 }] };
+		expect(() => db.record(stream, conflict, "bad", "invalid")).toThrow("conflict");
+		expect(db.checkpoint(stream)).toEqual(initial);
+		db.record(stream, { from: 2, to: 3, events: [] }, "two", "middle");
+		const updated = { generation: 1, offset: 3, stamp: "two", anchor: "middle" };
+		expect(db.checkpoint(stream)).toEqual(updated);
+		db.appendBatch(stream, { from: 3, to: 4, events: [zero] });
+		expect(db.checkpoint(stream)).toEqual({ ...updated, offset: 4 });
+		db.record(stream, { from: 3, to: 4, events: [zero] }, "restamped", "end");
+		expect(db.checkpoint(stream)).toEqual({ generation: 1, offset: 4, stamp: "restamped", anchor: "end" });
+	} finally { db.close(); }
+});
+
+test("batch checkpoint reads distinguish instances and expose a new generation only after commit", () => {
+	const db = openHistory(file());
+	try {
+		const other = { ...stream, instance: "i2" };
+		db.record(stream, a, "old", "a");
+		db.record(other, a, "other", "b");
+		const old = { generation: 1, offset: 2, stamp: "old", anchor: "a" };
+		const unchanged = { ...old, stamp: "other", anchor: "b" };
+		expect(db.checkpoint(stream)).toEqual(old);
+		expect(db.checkpoint(other)).toEqual(unchanged);
+
+		const files: Parameters<typeof db.recordMany>[0] = [
+			[{ ...stream, generation: 2 }, { from: 0, to: 1, events: [zero] }, "new", "c"],
+			[other, { from: 2, to: 4, events: [zero, { ...first, total: 99 }] }, "bad", "d"],
+		];
+		expect(() => db.recordMany(files, error => {
+			expect(db.checkpoint(stream)?.generation).toBe(2);
+			throw error;
+		})).toThrow("conflict");
+		expect(db.checkpoint(stream)).toEqual(old);
+		expect(db.checkpoint(other)).toEqual(unchanged);
+
+		const errors: unknown[] = [];
+		db.recordMany(files, error => errors.push(error));
+		expect(String(errors[0])).toContain("conflict");
+		expect(db.checkpoint(stream)).toEqual({ generation: 2, offset: 1, stamp: "new", anchor: "c" });
+		expect(db.checkpoint(other)).toEqual(unchanged);
+
+		db.recordMany([[other, { from: 2, to: 3, events: [zero] }, "next", "e"]], error => { throw error; });
+		expect(db.checkpoint(other)).toEqual({ generation: 1, offset: 3, stamp: "next", anchor: "e" });
+	} finally { db.close(); }
+});
+
 test("snapshot totals exclude failed rows, survive a rollback and never mutate previously returned values", () => {
 	const db = openHistory(file());
 	try {

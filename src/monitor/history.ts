@@ -122,12 +122,15 @@ export function openHistory(path: string) {
 	const db = new Database(path);
 	// Bun's query cache is bounded. Uncached statements retain the Windows file handle until finalized.
 	const statements: { finalize(): void }[] = [];
+	// The worker owns the history connection. Cache only persisted cursors, never file metadata reads.
+	const checkpoints = new Map<string, { tool: string; instance: string; value: Checkpoint }>();
 	function prepare<T = unknown, P extends SQLQueryBindings[] = SQLQueryBindings[]>(sql: string) {
 		const statement = db.prepare<T, P>(sql);
 		statements.push(statement);
 		return statement;
 	}
 	function close() {
+		checkpoints.clear();
 		for (const statement of statements) statement.finalize();
 		db.close(true);
 	}
@@ -271,6 +274,8 @@ export function openHistory(path: string) {
 			summary = undefined;
 		}
 		const appendBatch = db.transaction((s: StreamKey, batch: Batch, allowEnrichment = false) => {
+			// Both cursor advances and stamp-only replacements pass here. A rollback leaves a cache miss.
+			checkpoints.delete(s.stream);
 			const current = position(s);
 			let changed = false;
 			if (!Number.isSafeInteger(batch.to) || batch.to <= batch.from || batch.from < 0) throw new Error("Invalid cursor");
@@ -437,7 +442,8 @@ export function openHistory(path: string) {
 			},
 			recordMany(files: Parameters<History['record']>[], fail: (error: unknown) => void) {
 				try { return saveFiles(files, fail); }
-				catch (error) { invalidate(); throw error; }
+				// The failure callback can read an earlier savepoint before the outer transaction aborts.
+				catch (error) { checkpoints.clear(); invalidate(); throw error; }
 			},
 			sync(previous?: number, ranges?: TimeRange[]) {
 				const delta = previous === sequence && sameRanges(ranges,selection?.ranges) ? additions : undefined;
@@ -449,7 +455,15 @@ export function openHistory(path: string) {
 			},
 			overview: overview.read,
 			firstUsage: (s: StreamKey, session: string) => earliest.get(s.tool, s.instance, session)!.time,
-			checkpoint: (s: StreamKey) => checkpoint.get(s.tool, s.instance, s.stream),
+			checkpoint({tool,instance,stream}: StreamKey) {
+				const cached = checkpoints.get(stream);
+				if (cached && cached.tool === tool && cached.instance === instance) return { ...cached.value };
+				const value = checkpoint.get(tool,instance,stream);
+				// Retain a bounded working set without evicting every entry on larger sequential sweeps.
+				if (!value || checkpoints.size >= 8192) return value;
+				checkpoints.set(stream,{tool,instance,value});
+				return { ...value };
+			},
 			registrations: () => roots.all(),
 			register: (s: Registration) => db.run("INSERT INTO roots VALUES (?,?,?)", [s.tool, s.instance, s.root]),
 			unregister: (s: Registration) => db.run("DELETE FROM roots WHERE tool=? AND instance=?", [s.tool, s.instance]),
