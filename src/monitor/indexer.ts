@@ -69,7 +69,8 @@ async function ingest(history: History, source: Report, item: Candidate, force: 
 	const incremental = reader.incremental && /\.jsonl$/i.test(relative);
 	let stamp = `${info.ino}/${info.size}/${info.mtimeMs}/${info.ctimeMs}`;
 	// Revisit old checkpoints once when the decoding rules change.
-	const version = tool === 'dsh' && /(?:^|\/)session(?:\.v1)?\.jsonl(?:\.zstd)?$/.test(relative) ? 'v4/' :
+	const version = (tool === 'antigravity' && /\.db$/i.test(file)) ||
+		(tool === 'dsh' && /(?:^|\/)session(?:\.v1)?\.jsonl(?:\.zstd)?$/.test(relative)) ? 'v4/' :
 		tool === 'omp' || tool === 'codex' || tool === 'claude' || tool === 'dsh' || tool === 'gemini' ? 'v3/' :
 		incremental ? 'v2/' : '';
 	stamp = version + stamp;
@@ -145,7 +146,13 @@ export async function scan(history: History, catalog: Catalog, directory: string
 		if (seen.has(identity)) continue;
 		seen.add(identity);
 		try {
-			changed = await ingest(history, report, item, force) || changed;
+			try {
+				changed = await ingest(history, report, item, force) || changed;
+			} catch (error) {
+				if (report.tool !== 'antigravity' || !/\.db$/i.test(item.file) || (error as Error).message !== 'locked' || stopped()) throw error;
+				// Recompute the checkpoint and file size from the new snapshot as well.
+				changed = await ingest(history, report, item, force) || changed;
+			}
 			accepted++;
 		} catch (error) { fail(error); }
 	}

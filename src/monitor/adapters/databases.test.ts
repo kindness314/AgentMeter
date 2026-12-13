@@ -253,6 +253,25 @@ test("Antigravity retains dated generations on both sides of an undated call", a
 	]);
 });
 
+test("Antigravity dates only verified generations from non-completed steps", async () => {
+	const source = fixture("antigravity", conversation, `${agSchema} CREATE TABLE gen_metadata(idx INTEGER, data BLOB);`);
+	const writer = new Database(source.file);
+	try {
+		for (const i of [1,2,3,4,5,6,7]) {
+			const usage = [16,12,24,7,90,1,64+i];
+			const link = i === 2 ? [] : [162,1,2,24,i === 3 ? 99 : i];
+			const metadata = Buffer.from([10,stamp.length,...stamp,74,usage.length,...usage,...link]);
+			writer.run("INSERT INTO steps VALUES (?,15,?,?,NULL)",[i,i === 2 ? 6 : 5,metadata]);
+			if (i === 7) continue;
+			if (i === 4) usage[6] = 90;
+			if (i === 5) usage[1] = 13;
+			const chat = [34,usage.length,...usage];
+			writer.run("INSERT INTO gen_metadata VALUES (?,?)",[i,Buffer.from([10,chat.length,...chat,18,1,i === 6 ? 7 : i])]);
+		}
+	} finally { writer.close(); }
+	expect((await source.collect()).events.map(e=>[e.id,e.time,e.total])).toEqual([["A",time,19],["B",time,19]]);
+});
+
 test("Antigravity generation metadata joins step time by response ID without replaying steps, estimates or duplicated responses", async () => {
 	const source = fixture("antigravity", conversation, `${agSchema} CREATE TABLE gen_metadata(idx INTEGER, data BLOB);`);
 	const chat = [34,counters.length,...counters,154,1,3,97,98,99];

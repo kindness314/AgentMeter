@@ -20,7 +20,7 @@ Windows 独立浮窗使用原生液态玻璃，在 GPU 上实时处理桌面画�
 | OpenCode | `.local/share/opencode` | 识别 SQLite 和旧版消息 JSON |
 | Gemini CLI | `.gemini/tmp` 下的 `chats` | 使用源文件报告的总量 |
 | Cursor | `.cursor/projects` 下的 `agent-transcripts` | 仅提取文件名、项目和修改时间线索，无用量或费用 |
-| Antigravity | `.gemini/antigravity*/conversations` 和 CLI 的 `cache` | 支持部分 SQLite 步骤元数据及会话索引。只统计能确定请求时间的用量，缺时间的记录不影响同库其他请求。不解密 `.pb` |
+| Antigravity | `.gemini/antigravity*/conversations` 和 CLI 的 `cache` | 支持部分 SQLite 步骤元数据及会话索引。生成记录缺时间时，可从关联的模型步骤核对响应标识和用量明细后取时间。仍无法确定时间的记录跳过，其他请求照常统计。不解密 `.pb` |
 | dsh | `.dsh/sessions` | 支持原始及 Zstandard JSONL、部分 SQLite 分段库。v0、v1 按 `seedLength` 跳过继承记录，缺省为 0。同次请求尝试的流式用量与最终结算只计一次 |
 
 上述格式按合成样本验证，真实版本兼容性仍待逐工具核对。含活跃 WAL 的数据库使用内存快照。omp 统计库的镜像与 WAL 合计上限为 512 MiB，其他来源为 256 MiB。omp 支持带标题行的会话日志，优先按日志完整路径关联统计库，忽略 `changes.jsonl` 变更记录。对话日志仅在本机解析，历史库保留统计字段、标识、项目路径和采集位置。移除目录或清理源文件不会删除历史。数据库位于 `%APPDATA%\omp-see-monitor\history\history.db`。独立版不提供旧面板的模型、配置和会话控制接口。

@@ -52,6 +52,30 @@ test("read-only rows, partial tail, stop in flight and restart without source", 
 	}
 });
 
+test("Antigravity rereads a changed database once, preserving history on persistent contention", async () => {
+	const root = mkdtempSync(resolve(".tmp/service-"));
+	const file = `${root}/input.db`;
+	writeFileSync(file,"1");
+	let reads = 0;
+	const service = startMonitor(`${root}/db/history.db`, {
+		defaults: async () => [{tool:"antigravity",instance:"default",root:file}],
+		readers: [{matches:()=>true, async read(input) {
+			reads++;
+			if (reads === 1) appendFileSync(file,"2");
+			if (reads !== 2) throw Error("locked");
+			return {next:input.size, events:[{kind:"usage",id:"a",session:"s",time:1700000000000,total:input.size}]};
+		}}],
+	});
+	try {
+		await service.refresh();
+		expect(service.snapshot()).toMatchObject({status:"active",known:1,total:2});
+		appendFileSync(file,"3");
+		await service.refresh();
+		expect(service.snapshot()).toMatchObject({status:"failed",known:1,total:2});
+		expect(reads).toBe(4);
+	} finally { await service.stop(); rmSync(root,{recursive:true}); }
+});
+
 test("rejects overlapping data roots and reports source failures", async () => {
 	const root = mkdtempSync(resolve(".tmp/service-"));
 	const service = startMonitor(`${root}/db/history.db`, fixtureSource(root));

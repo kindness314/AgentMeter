@@ -113,10 +113,12 @@ export async function read(input: Input): Promise<{ next: number; events: UsageE
 		const db = !before ? new Database(":memory:") : before.wal ? liveSnapshot(file, before.base, before.wal, tool)
 			: new Database(`${pathToFileURL(file).href}?immutable=1`, constants.SQLITE_OPEN_READONLY | constants.SQLITE_OPEN_URI);
 		try {
+			// A private WAL image is immutable once copied. Later commits belong to the next scan.
+			if (before?.wal && before.stamp !== fingerprint(file).stamp) fail("locked");
 			db.exec("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; PRAGMA temp_store=MEMORY;");
 			const events = old ? oldMessage(db, old, file) : tool === "opencode" ? openCode(db) : tool === "omp" ? omp(db, input.ompSessions)
 				: tool === "dsh" ? dsh(db) : antigravity(db, file);
-			if (before && before.stamp !== fingerprint(file).stamp) fail("locked");
+			if (before && !before.wal && before.stamp !== fingerprint(file).stamp) fail("locked");
 			return { next: input.size || 1, events };
 		} finally { db.close(); }
 	} catch (cause) {
@@ -467,8 +469,12 @@ function antigravity(db: Database, file: string) {
 	}
 	// A generation and its model step describe the same charge. Prefer generations for the whole store.
 	const generations = hasGenerations && db.query("SELECT 1 FROM gen_metadata LIMIT 1").get();
+	// Archived steps can corroborate generation times but must never produce a charge themselves.
+	const archived = new Map<number, {time:number; response:string; generation:number|null; counters:number[]}>();
+	const fields = [2,3,4,5,9,10];
 	if (hasSteps) {
-		const steps = db.query<Row, []>("SELECT idx, step_type, metadata FROM steps WHERE step_type IN (15,23) AND status=3 AND metadata IS NOT NULL ORDER BY idx");
+		const eligible = generations ? "(status=3 OR (step_type=15 AND status IN (5,6)))" : "status=3";
+		const steps = db.query<Row, []>(`SELECT idx, step_type, status, metadata FROM steps WHERE step_type IN (15,23) AND ${eligible} AND metadata IS NOT NULL ORDER BY idx`);
 		for (const row of steps.iterate()) {
 			const meta = wire(row.metadata), time = protoTime(meta.get(1));
 			const idx = count(row.idx) ?? fail("malformed");
@@ -476,10 +482,14 @@ function antigravity(db: Database, file: string) {
 			if (!generations || row.step_type === 23) {
 				if (usage) add(usage, time, `step:${idx}`, null);
 			} else if (time) {
-				byStep.set(idx, time);
 				const response = text(usage?.get(11));
-				if (response) byResponse.set(response, time);
 				const gen = meta.has(20) ? count(wire(meta.get(20)).get(3)) : null;
+				if (row.status !== 3) {
+					if (response && usage) archived.set(idx, {time,response,generation:gen,counters:fields.map(k=>count(usage.get(k)) ?? 0)});
+					continue;
+				}
+				byStep.set(idx, time);
+				if (response) byResponse.set(response, time);
 				if (gen !== null) byIndex.set(gen, time);
 			}
 		}
@@ -493,8 +503,14 @@ function antigravity(db: Database, file: string) {
 			const usage = wire(chat.get(4)), idx = count(row.idx) ?? fail("malformed");
 			const steps = generation.get(2);
 			const first = steps instanceof Uint8Array && steps.length ? varint(steps, 0).value : steps;
-			const time = (chat.has(9) ? protoTime(wire(chat.get(9)).get(4)) : null) ?? byResponse.get(text(usage.get(11)) ?? "")
+			const response = text(usage.get(11));
+			let time = (chat.has(9) ? protoTime(wire(chat.get(9)).get(4)) : null) ?? byResponse.get(response ?? "")
 				?? byIndex.get(idx) ?? (typeof first === "number" ? byStep.get(first) : null);
+			if (!time && response && typeof first === "number") {
+				const step = archived.get(first);
+				if (step?.response === response && (step.generation === null || step.generation === idx) &&
+					fields.every((k,i)=>step.counters[i] === (count(usage.get(k)) ?? 0))) time = step.time;
+			}
 			add(usage, time, `generation:${idx}`, text(chat.get(19)) ?? text(chat.get(21)));
 		}
 	}
