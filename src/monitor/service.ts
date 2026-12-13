@@ -5,6 +5,22 @@ import { dirname, isAbsolute, resolve } from "node:path";
 import { openHistory, type Registration } from "./history";
 import { contains, scan, type Report } from "./indexer";
 import type { Catalog } from "./discovery";
+import { watchSources } from "./watch";
+
+interface SourceGroup {
+	entries: Registration[];
+	custom: boolean;
+	directories: Set<string>;
+}
+
+// An overlapping root must participate in the same scan so the first source still owns each file.
+function affected(directories: Set<string>, changes: Set<string>) {
+	for (const dir of directories) {
+		if (changes.has(dir)) return true;
+		for (const root of changes) if (contains(dir,root) || contains(root,dir)) return true;
+	}
+	return false;
+}
 
 const capabilities: Record<string, string[]> = {
 	omp: ["会话", "用量", "模型", "费用", "错误"], pi: ["会话", "用量", "模型", "费用", "错误"],
@@ -27,26 +43,44 @@ export function startMonitor(path: string, catalog: Catalog, onImport?: () => vo
 	let revision = 0;
 	let timer: ReturnType<typeof setTimeout>;
 	const stopped = () => closing !== undefined;
+	let groups: SourceGroup[] = [];
+	let dirty = new Set<string>();
+	let fullDue = 0, partial = false;
+	const watchers = watchSources(root => {
+		if (stopped() || dirty.has(root)) return;
+		dirty.add(root);
+		if (!pending && dirty.size === 1) schedule();
+	});
 
-	async function collect(force: boolean) {
-		const groups = new Map<string, Registration[]>();
+	async function discoverGroups() {
+		const byId = new Map<string, SourceGroup>();
 		const defaults = await catalog.defaults();
 		const custom = history.registrations();
 		for (const source of [...defaults, ...custom]) {
 			const id = `${source.tool}/${source.instance}`;
-			const entries = groups.get(id);
-			if (entries) entries.push(source);
-			else groups.set(id, [source]);
+			const group = byId.get(id);
+			if (group) group.entries.push(source);
+			else byId.set(id, {entries:[source],custom:custom.includes(source),directories:new Set()});
 		}
+		return [...byId.values()];
+	}
+
+	async function collect(force: boolean, changedRoots?: Set<string>) {
+		if (!changedRoots) groups = await discoverGroups();
+		const active = changedRoots ? undefined : new Set<string>();
 		const seen = new Set<string>();
 		const next: Report[] = [];
 		let changed = false;
 		const initial = !reports.length;
 		const cold = initial && summary.count === 0;
-		for (const entries of groups.values()) {
+		for (const {entries,custom,directories} of groups) {
 			if (stopped()) break;
+			if (changedRoots && !affected(directories, changedRoots)) {
+				next.push(reports[next.length]);
+				continue;
+			}
 			const item = entries[0];
-			const report: Report = { ...item, custom: custom.includes(item), status: "scanning", error: null,
+			const report: Report = { ...item, custom, status: "scanning", error: null,
 				lastSuccess: history.lastSuccess(item), capabilities: capabilities[item.tool] ?? [] };
 			next.push(report);
 			const publish = cold ? (done:number,total:number) => {
@@ -58,11 +92,17 @@ export function startMonitor(path: string, catalog: Catalog, onImport?: () => vo
 					onImport = undefined;
 				}
 			} : undefined;
-			if (await scan(history, catalog, directory, report, entries, seen, force, stopped, publish)) {
+			const observe = active ? (root: string, ino: number) => {
+				directories.add(root);
+				active.add(root);
+				watchers.observe(root, ino);
+			} : undefined;
+			if (await scan(history, catalog, directory, report, entries, seen, force, stopped, publish, observe)) {
 				if (item.tool === 'omp') history.reconcileOmp();
 				changed = true;
 			}
 		}
+		if (active) watchers.prune(active);
 		if (changed) {
 			summary = history.summary();
 			revision++;
@@ -70,16 +110,30 @@ export function startMonitor(path: string, catalog: Catalog, onImport?: () => vo
 		reports = next;
 		if (changed && !initial && !stopped()) onChange?.();
 	}
-	function refresh(force = false): Promise<void> {
-		if (closing) return closing;
-		if (pending) return force ? pending.then(() => refresh(true)) : pending;
+	// Batch notifications from the first write. Never postpone reconciliation of unwatched roots.
+	function schedule() {
 		clearTimeout(timer);
-		pending = collect(force).finally(() => {
+		const remaining = fullDue - performance.now();
+		const early = dirty.size > 0 && remaining > 150;
+		timer = setTimeout(() => void run(false, early && performance.now() < fullDue), early ? 150 : Math.max(0,remaining));
+	}
+	function run(force: boolean, early: boolean) {
+		clearTimeout(timer);
+		partial = early;
+		const changes = dirty;
+		dirty = new Set();
+		pending = collect(force, early ? changes : undefined).finally(() => {
 			progress = undefined;
 			pending = undefined;
-			if (!closing) timer = setTimeout(() => void refresh(), 3000);
+			if (!early) fullDue = performance.now() + 3000;
+			if (!closing) schedule();
 		});
 		return pending;
+	}
+	function refresh(force = false): Promise<void> {
+		if (closing) return closing;
+		if (pending) return force || partial ? pending.then(() => refresh(force)) : pending;
+		return run(force,false);
 	}
 	async function add(tool: string, path: string) {
 		if (closing || !Object.hasOwn(capabilities, tool) || !isAbsolute(path)) return false;
@@ -118,6 +172,7 @@ export function startMonitor(path: string, catalog: Catalog, onImport?: () => vo
 		},
 		stop() {
 			clearTimeout(timer);
+			watchers.close();
 			return closing ??= Promise.resolve(pending).finally(() => history.close());
 		},
 	};

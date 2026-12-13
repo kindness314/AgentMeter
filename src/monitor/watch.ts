@@ -1,0 +1,51 @@
+import fs from "node:fs";
+
+type Subscription = { ino: number; watcher: fs.FSWatcher | null; retryAt: number };
+
+export function watchSources(wake: (root: string) => void) {
+	const sources = new Map<string, Subscription>();
+	let closed = false;
+
+	function release(root: string, source: Subscription) {
+		sources.delete(root);
+		const watcher = source.watcher;
+		source.watcher = null;
+		watcher?.close();
+	}
+
+	return {
+		observe(root: string, ino: number) {
+			if (closed) return;
+			const previous = sources.get(root);
+			if (previous) {
+				if (previous.ino === ino && (previous.watcher || Date.now() < previous.retryAt)) return;
+				release(root, previous);
+			}
+
+			// Scans still reconcile this root while a failed watch cools down.
+			const source: Subscription = { ino, watcher: null, retryAt: 0 };
+			sources.set(root, source);
+			function failed() {
+				if (sources.get(root) !== source) return;
+				release(root, source);
+				sources.set(root, { ino, watcher: null, retryAt: Date.now() + 30_000 });
+			}
+			try {
+				source.watcher = fs.watch(root, { recursive: true });
+				source.watcher.on("change", () => {
+					if (source.watcher) wake(root);
+				});
+				source.watcher.on("error", failed);
+			} catch {
+				failed();
+			}
+		},
+		prune(active: ReadonlySet<string>) {
+			for (const [root, source] of sources) if (!active.has(root)) release(root, source);
+		},
+		close() {
+			closed = true;
+			for (const [root, source] of sources) release(root, source);
+		},
+	};
+}

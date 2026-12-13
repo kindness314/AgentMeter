@@ -1,8 +1,9 @@
 // Match the Node pipe implementation used by the Electron main process.
-const { spawnSync, execFileSync } = require("node:child_process");
+const { spawn, spawnSync, execFileSync } = require("node:child_process");
+const { createInterface } = require("node:readline");
 const { resolve } = require("node:path");
 const { decodePage } = require('../../web/analytics.js');
-const { mkdtempSync, rmSync, mkdirSync, writeFileSync } = require("node:fs");
+const { mkdtempSync, rmSync, mkdirSync, writeFileSync, appendFileSync, renameSync } = require("node:fs");
 const assert = require("node:assert/strict");
 const dir = mkdtempSync(resolve(".tmp/protocol-"));
 process.on("exit", () => rmSync(dir, { recursive: true }));
@@ -92,3 +93,85 @@ assert.equal(usage.find(row=>row.id==='p0').input,0);
 assert.ok(usage.every(row=>row.time===timestamp && row.output===1 && row.total===row.input+1));
 assert.ok(events.filter(row=>row.kind==='session').every(row=>!('input' in row)));
 assert.equal(usage.reduce((sum,row)=>sum+row.total,0),524800);
+
+async function checkWorkerWakeup() {
+	const home = resolve(dir, 'wake');
+	const root = resolve(home, '.pi/agent/sessions');
+	const log = resolve(root, 'live.jsonl');
+	const temporary = resolve(root, 'incoming.tmp');
+	const entry = input => JSON.stringify({ type: 'message', timestamp, id: `wake-${input}`,
+		message: { role: 'assistant', usage: { input, output: 1 } } }) + '\n';
+	mkdirSync(root, { recursive: true });
+	mkdirSync(resolve(home, 'history'));
+	const header = id => JSON.stringify({type:'session', id, timestamp}) + '\n';
+	writeFileSync(log, header('live') + entry(1));
+	// Stage before startup so only the rename can wake the final scan.
+	writeFileSync(temporary, header('incoming') + entry(5));
+	const child = spawn(resolve('.tmp/monitor-worker.exe'), [resolve(home, 'history/history.db')], {
+		cwd: home, env: { PATH: home, HOME: home, USERPROFILE: home, TEMP: home, TMP: home, SystemRoot: process.env.SystemRoot },
+	});
+	let stderr = '';
+	child.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk; });
+	const closed = new Promise(resolve => child.once('close', resolve));
+	let failure;
+	function fail(error) {
+		failure ??= error;
+		child.kill();
+	}
+	child.once('error', fail);
+	child.stdin.once('error', fail);
+	const guard = setTimeout(() => fail(new Error('Worker wakeup test timed out')), 10000);
+	const lines = createInterface({ input: child.stdout, crlfDelay: Infinity })[Symbol.asyncIterator]();
+	async function receive(type) {
+		const { value, done } = await lines.next();
+		assert.ifError(failure);
+		assert.ok(!done, `Worker closed before ${type}: ${stderr}`);
+		const message = JSON.parse(value);
+		assert.equal(message.type, type);
+		return message;
+	}
+	async function snapshot(known, total) {
+		child.stdin.write('{"type":"snapshot"}\n');
+		const summary = await receive('summary');
+		assert.equal(summary.status, 'active');
+		assert.equal(summary.known, known);
+		assert.equal(summary.total, total);
+	}
+	try {
+		await receive('ready');
+		// Share one deadline across all writes so a periodic scan cannot pass a later step.
+		const started = performance.now();
+		async function changed(known, total) {
+			await receive('changed');
+			assert.ok(performance.now() - started < 2500, `Late change for ${known} usage events`);
+			await snapshot(known, total);
+		}
+		await snapshot(1, 2);
+		appendFileSync(log, entry(2) + entry(3));
+		await changed(3, 9);
+		const nested = resolve(root, 'project/archive');
+		mkdirSync(nested, { recursive: true });
+		const nestedLog = resolve(nested, 'nested.jsonl');
+		writeFileSync(nestedLog, header('nested') + entry(4));
+		await changed(4, 14);
+		appendFileSync(nestedLog, entry(6));
+		await changed(5, 21);
+		renameSync(temporary, resolve(root, 'incoming.jsonl'));
+		await changed(6, 27);
+		child.stdin.end('{"type":"shutdown"}\n');
+		await receive('stopped');
+		const status = await closed;
+		assert.ifError(failure);
+		assert.equal(status, 0, stderr);
+		assert.equal(stderr, '');
+	} finally {
+		clearTimeout(guard);
+		if (child.exitCode === null && !child.killed) child.kill();
+		await closed;
+	}
+}
+
+checkWorkerWakeup().catch(error => {
+	console.error(error);
+	process.exitCode = 1;
+});

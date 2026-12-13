@@ -171,6 +171,55 @@ test('live updates announce committed totals once and skip unchanged scans', asy
 	} finally { await service.stop(); rmSync(root,{recursive:true}); }
 });
 
+test('watch batches writes by source and retains changes arriving during a read', async () => {
+	const root = mkdtempSync(resolve('.tmp/service-'));
+	const dir = resolve(root,'logs'), other = resolve(root,'idle');
+	mkdirSync(dir);
+	mkdirSync(other);
+	const file = resolve(dir,'rows');
+	writeFileSync(file,'1\n');
+	writeFileSync(resolve(other,'idle'),'2\n');
+	const source = fixtureSource(dir);
+	const reading = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
+	const updated = Promise.withResolvers<void>();
+	const reader = source.readers[0];
+	const read = reader.read;
+	let idleVisits = 0;
+	reader.matches = (_,name) => {
+		if (name === 'idle') idleVisits++;
+		return name === 'rows';
+	};
+	reader.read = async input => {
+		const batch = await read(input);
+		if (batch.events.length === 3) { reading.resolve(); await resume.promise; }
+		return batch;
+	};
+	const totals: (number|null)[] = [];
+	const service = startMonitor(resolve(root,'db/history.db'), {
+		readers: [reader], defaults: async () => [dir,other].map((root,i)=>({tool:'codex',instance:String(i),root})),
+	},undefined,() => {
+		const {total} = service.snapshot();
+		totals.push(total);
+		if (total === 10) updated.resolve();
+	});
+	try {
+		await service.refresh();
+		appendFileSync(file,'2\n');
+		appendFileSync(file,'3\n');
+		await reading.promise;
+		appendFileSync(file,'4\n');
+		resume.resolve();
+		await updated.promise;
+		expect(totals).toEqual([6,10]);
+		expect(idleVisits).toBe(1);
+		expect(service.snapshot().sources.map(r=>r.status)).toEqual(['active','empty']);
+	} finally {
+		resume.resolve();
+		await service.stop();
+		rmSync(root,{recursive:true,maxRetries:3});
+	}
+});
+
 test("rejects overlapping data roots and reports source failures", async () => {
 	const root = mkdtempSync(resolve(".tmp/service-"));
 	const service = startMonitor(`${root}/db/history.db`, fixtureSource(root));

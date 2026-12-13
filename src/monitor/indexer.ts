@@ -26,7 +26,8 @@ const knownErrors: Record<string, string> = {
 	"Event conflict": "同一事件标识存在不同内容", overlap: "来源与历史库目录重叠",
 };
 
-async function list(root: string, readers: Reader[], tool: string, files: Candidate[], stopped: () => boolean) {
+async function list(root: string, readers: Reader[], tool: string, files: Candidate[], stopped: () => boolean,
+	observe?: (root: string, ino: number) => void) {
 	const info = await stat(root);
 	function push(file: string, relative: string) {
 		const reader = readers.find(r => r.matches(tool, relative));
@@ -36,6 +37,7 @@ async function list(root: string, readers: Reader[], tool: string, files: Candid
 		if (!forbidden.test(basename(root))) push(root, basename(root));
 		return;
 	}
+	if (info.isDirectory() && !stopped()) observe?.(root, info.ino);
 	const pending = [""];
 	while (pending.length && !stopped()) {
 		const dir = pending.pop()!;
@@ -128,7 +130,8 @@ async function ingest(history: History, source: Report, item: Candidate, force: 
 }
 
 export async function scan(history: History, catalog: Catalog, directory: string, report: Report, roots: Registration[],
-	seen: Set<string>, force: boolean, stopped: () => boolean, progress?: (done:number,total:number) => void) {
+	seen: Set<string>, force: boolean, stopped: () => boolean, progress?: (done:number,total:number) => void,
+	observe?: (root: string, ino: number) => void) {
 	let changed = false, present = false;
 	const files: Candidate[] = [];
 	const fail = (error: unknown) => {
@@ -140,7 +143,7 @@ export async function scan(history: History, catalog: Catalog, directory: string
 		try {
 			const root = await realpath(entry.root);
 			if (contains(directory, root) || contains(root, directory)) throw new Error("overlap");
-			await list(root, catalog.readers, report.tool, files, stopped);
+			await list(root, catalog.readers, report.tool, files, stopped, observe);
 			present = true;
 		} catch (error) {
 			if ((error as NodeJS.ErrnoException).code !== "ENOENT") fail(error);
