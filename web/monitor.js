@@ -33,7 +33,6 @@ function eventOrder(a, b) {
 	return 0;
 }
 function applyEvents(events) {
-	if (events.append && !events.pages.length) return;
 	if (!events.append) rows = [];
 	const start = rows.length;
 	for (const page of events.pages) rows.push(...decodePage(JSON.parse(page)));
@@ -52,8 +51,11 @@ function applyEvents(events) {
 		rows.sort(eventOrder);
 	}
 	history = prepareHistory(rows);
+	lastScope = undefined;
+	filterValues = null;
 }
 let result;
+let view;
 let lastScope;
 let previousGroup;
 let filterValues;
@@ -247,6 +249,7 @@ function render() {
 	query.search = search.value.trim();
 	if (page === 'settings' || !snapshot) return;
 	if (snapshot.progress) {
+		view = 'progress';
 		const {tool,done,total} = snapshot.progress;
 		content.setAttribute('aria-busy','false');
 		const label = `正在扫描 ${tools[tool] ?? tool}`;
@@ -264,17 +267,20 @@ function render() {
 	}
 	const span = period();
 	if (!span) {
+		view = 'invalid';
 		content.replaceChildren(el('p', 'warning', '请填写完整日期，结束日期不能早于开始日期。'));
 		content.setAttribute('aria-busy', 'false');
 		return;
 	}
 	if (revision !== snapshot.revision || loadedRange !== JSON.stringify(eventRanges(span))) {
+		view = 'loading';
 		content.setAttribute('aria-busy', 'true');
 		content.replaceChildren(el('p', 'muted', '正在加载所选区间…'));
 		void refresh();
 		return;
 	}
-	const scope = JSON.stringify([revision, span, query]);
+	// Only changes to the loaded rows invalidate analysis for the same query.
+	const scope = JSON.stringify([span, query]);
 	if (!result || scope !== lastScope) {
 		result = analyze(history, { ...span, ...query });
 		lastScope = scope;
@@ -305,6 +311,7 @@ function render() {
 	}
 	const focus = content.contains(document.activeElement) && document.activeElement.id;
 	content.replaceChildren(...parts);
+	view = snapshot.count ? 'results' : 'empty-library';
 	if (focus) byId(focus)?.focus({ preventScroll: true });
 	content.setAttribute('aria-busy', 'false');
 	updateBusy();
@@ -367,26 +374,44 @@ async function refresh() {
 		showStatus(next.status);
 		if (next.status === 'stopped') return;
 		if (!snapshot || JSON.stringify(next.sources) !== JSON.stringify(snapshot.sources)) updateSources(next.sources);
-		for (const name of ['hud', 'quick']) byId(`toggle-${name}`).setAttribute('aria-checked', String(next[name]));
+		for (const name of ['hud', 'quick']) {
+			const toggle = byId(`toggle-${name}`);
+			const checked = String(next[name]);
+			if (toggle.getAttribute('aria-checked') !== checked) toggle.setAttribute('aria-checked', checked);
+		}
 		snapshot = next;
-		byId('query').hidden = page === 'settings' || !!next.progress;
-		if (next.progress) { render(); return; }
+		const controls = byId('query');
+		const hidden = page === 'settings' || !!next.progress;
+		if (controls.hidden !== hidden) controls.hidden = hidden;
+		if (next.progress) {
+			if (page !== 'settings') render();
+			return;
+		}
+		const span = period();
 		if (events) {
 			// A different date can be selected while the worker is streaming pages.
-			if (requestedRange !== JSON.stringify(eventRanges(period()))) {
+			if (requestedRange !== JSON.stringify(eventRanges(span))) {
 				again = true;
-				render();
 				return;
 			}
-			applyEvents(events);
+			// Changes outside the loaded periods advance the cursor without changing rows.
+			if (!events.append || events.pages.length) {
+				applyEvents(events);
+				if (!filters.hidden) syncQuery();
+			}
 			loadedRange = requestedRange;
 			cursor = events.cursor;
 			revision = next.revision;
-			filterValues = null;
-			if (!filters.hidden) syncQuery();
 		}
-		// Relative periods roll over at local midnight even without new events.
-		if (events || !result || period()?.from !== result.metadata.from) render();
+		if (page === 'settings') return;
+		if (!span) {
+			if (view !== 'invalid') render();
+			return;
+		}
+		// A loading screen or the first record elsewhere can change the view even with no new rows.
+		// Relative periods also roll over at local midnight without new events.
+		if (!lastScope || view !== (next.count ? 'results' : 'empty-library') ||
+			span.from !== result.metadata.from || span.to !== result.metadata.to) render();
 	} finally {
 		pending = false;
 		if (!document.hidden) timer = setTimeout(refresh, again ? 0 : snapshot?.progress ? 500 : 2000);

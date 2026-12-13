@@ -58,8 +58,9 @@ async function inspect(win) {
 	fs.writeFileSync(path.resolve(__dirname, "../.tmp/monitor-small.png"), (await win.webContents.capturePage()).toPNG());
 	console.log("Native samples, usage coverage, total, privacy, event drilldown and compact layout verified");
 	await click('#reset');
-	const file = path.join(root,'.pi','agent','sessions','6.jsonl');
-	const append = id => fs.appendFileSync(file,JSON.stringify({type:'message',id,timestamp:new Date().toISOString(),message:{role:'assistant',usage:{input:4,output:6}}})+'\n');
+	const sessions = path.join(root,'.pi','agent','sessions');
+	const append = (id, session = 6, time = Date.now()) => fs.appendFileSync(path.join(sessions,`${session}.jsonl`),
+		JSON.stringify({type:'message',id,timestamp:new Date(time).toISOString(),message:{role:'assistant',usage:{input:4,output:6}}})+'\n');
 	async function total(expected) {
 		const value = () => evaluate('document.querySelector("#total")?.textContent');
 		for (let i=0; i<80 && await value() !== expected; i++) await delay(100);
@@ -127,6 +128,24 @@ async function inspect(win) {
 	await restored;
 	await total('2,280');
 	assert.equal(await evaluate('document.querySelector("#preset").value'),'today');
+	const outsideToday = evaluate(`new Promise((resolve, reject) => {
+		const total = document.querySelector('#total');
+		const group = document.querySelector('[data-group="pi"]');
+		const timeout = setTimeout(() => reject(new Error('No update for the older session')), 8000);
+		let done = false;
+		window.monitor.onChange(async () => {
+			if (done || (await window.monitor.snapshot()).total !== 9490) return;
+			done = true;
+			// The page subscribed first. Queue a second snapshot behind its events request.
+			await window.monitor.snapshot();
+			clearTimeout(timeout);
+			resolve(total?.isConnected && group?.isConnected);
+		});
+	})`);
+	assert.equal(await evaluate('document.querySelector("#total").textContent'),'2,280');
+	append('outside-today', 0, now - 6 * 86400000);
+	assert.equal(await outsideToday, true, 'An unrelated session replaced the current statistics');
+	assert.equal(await evaluate('document.querySelector("#total").textContent'),'2,280');
 	append('inside-today');
 	await total('2,290');
 	await click('[data-group="pi"]');
@@ -139,7 +158,7 @@ async function inspect(win) {
 	await click('#close-session');
 	await click('[data-tab="overview"]');
 	await click('#reset');
-	await total('9,490');
+	await total('9,500');
 	assert.equal(await evaluate('document.querySelector("#preset").value'),'all');
 	console.log('Period restore, comparison, quick changes, live update and reset verified');
 	app.quit();

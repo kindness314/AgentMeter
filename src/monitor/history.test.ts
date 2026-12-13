@@ -110,6 +110,39 @@ test("daily surface matches full analytics across midnight, instance aliases, un
 	} finally { db.close(); }
 });
 
+test('live overview retains earlier evidence and isolates aliases, late arrivals, corrections and rollback', () => {
+	const db = openHistory(':memory:');
+	const key = {...stream,tool:'claude'};
+	const start = first.time, end = start + 100;
+	const today = () => db.overview(start,end);
+	const check = () => {
+		const expected = summarize({status:'active',sources:[]},analyze(db.events(),{from:start,to:end}));
+		expect(summarize({status:'active',sources:[]},today())).toEqual(expected);
+	};
+	try {
+		expect(today().totals.total).toBeNull();
+		const usage = {...first,total:null,input:0,output:null};
+		db.record(key,{from:0,to:1,events:[usage]},'1','');
+		const initial = today();
+		expect(initial.totals).toMatchObject({count:1,known:0,input:0,output:null,total:null,unknownSessions:1});
+		db.appendBatch(key,{from:1,to:2,events:[{...first,id:'before',kind:'active',origin:'main',time:start-1}]});
+		expect(today().totals).toMatchObject({active:1,sessions:1,unknownSessions:0});
+		db.appendBatch(key,{from:2,to:3,events:[{...first,id:'z',kind:'failed'},{...first,id:'a',kind:'completed'},
+			{...first,id:'future',kind:'completed',time:end,origin:'child'}]});
+		expect(today().totals).toMatchObject({failed:1,active:0,children:0});
+		db.appendBatch({...key,instance:'i2'},{from:0,to:1,events:[{...first,total:0,origin:'child'}]});
+		db.appendBatch(stream,{from:0,to:1,events:[{...first,session:'other',kind:'error',time:start+1}]});
+		check();
+		db.record(key,{from:3,to:4,events:[{...usage,total:22,output:22}]},'4','');
+		expect(today().totals).toMatchObject({known:2,total:22,output:22,children:1,errorCount:1});
+		expect(() => db.appendBatch(key,{from:4,to:5,events:[zero,first]})).toThrow('conflict');
+		check();
+		expect(db.overview(end,end+1).totals).toMatchObject({count:0,children:1,failed:0});
+		check();
+		expect(initial.totals).toMatchObject({count:1,known:0,total:null,unknownSessions:1});
+	} finally { db.close(); }
+});
+
 test("history sync sends new rows once, reloads on cursor loss and replaces corrected values", () => {
 	const db = openHistory(file());
 	const key = {...stream,tool:"claude"};

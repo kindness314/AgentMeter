@@ -30,40 +30,91 @@ function prepareOverview(prepare: <T, P extends SQLQueryBindings[]>(sql: string)
 	const counts = ['count','known','errorCount','sessions','children','unknownSessions','active','failed'] as const;
 	const usage = ['total','input','output'] as const;
 	type Metrics = Record<typeof counts[number], number> & Record<typeof usage[number], number | null>;
-	const groupsInRange = prepare<Metrics & {key:string}, [number,number]>(`
+	type Key = [string,string,string];
+	type Daily = Pick<Metrics,'count'|'known'|'errorCount'|typeof usage[number]> & {
+		tool:string; instance:string; session:string; first:number; role:number; state:string|null;
+	};
+	const query = (scope: string) => `
 		WITH daily AS (
 			SELECT tool, instance, session, min(time) AS first,
-				count(*) FILTER (WHERE kind='usage') AS n,
+				count(*) FILTER (WHERE kind='usage') AS count,
 				count(total) FILTER (WHERE kind='usage') AS known,
-				count(*) FILTER (WHERE kind='error') AS errors,
-				sum(total) FILTER (WHERE kind='usage') AS tokens,
+				count(*) FILTER (WHERE kind='error') AS errorCount,
+				sum(total) FILTER (WHERE kind='usage') AS total,
 				sum(input) FILTER (WHERE kind='usage') AS input,
 				sum(output) FILTER (WHERE kind='usage') AS output
-			FROM events WHERE time>=?1 AND time<?2 GROUP BY tool,instance,session
-		), evidence AS MATERIALIZED (
-			SELECT d.*,
+			FROM events WHERE time>=?1 AND time<?2 ${scope} GROUP BY tool,instance,session
+		)
+		SELECT d.*,
 				(SELECT max(CASE WHEN origin='child' THEN 3 WHEN origin='main' THEN 2
 					WHEN parent IS NOT NULL THEN 1 ELSE 0 END) FROM events e
 					WHERE e.tool=d.tool AND e.instance=d.instance AND e.session=d.session AND e.time<?2) AS role,
 				(SELECT kind FROM events e WHERE e.tool=d.tool AND e.instance=d.instance AND e.session=d.session
 					AND e.time<?2 AND kind IN ('active','waiting','completed','exited','failed','unknown')
 					ORDER BY time DESC,id DESC LIMIT 1) AS state
-			FROM daily d
-		)
-		SELECT tool AS key, sum(n) AS count, sum(known) AS known, sum(errors) AS errorCount,
-			sum(tokens) AS total, sum(input) AS input, sum(output) AS output,
-			sum(role=2) AS sessions, sum(role IN (1,3)) AS children, sum(role=0) AS unknownSessions,
-			count(*) FILTER (WHERE state='active') AS active, count(*) FILTER (WHERE state='failed') AS failed
-		FROM evidence GROUP BY tool ORDER BY min(first),tool`);
-	return (from:number,to:number) => {
-		const groups = groupsInRange.all(from,to);
-		const totals: Metrics = {count:0,known:0,errorCount:0,sessions:0,children:0,unknownSessions:0,active:0,failed:0,
-			total:null,input:null,output:null};
+		FROM daily d`;
+	const all = prepare<Daily,[number,number]>(query(''));
+	const one = prepare<Daily,[number,number,...Key]>(query('AND tool=?3 AND instance=?4 AND session=?5'));
+	let cache: (TimeRange & {sessions:Map<string,Daily>; dirty:Map<string,Key>}) | undefined;
+	const limit = 4096;
+	function* sessions(from:number,to:number) {
+		if (!cache || cache.from !== from || cache.to !== to) {
+			cache = undefined;
+			const rows = new Map<string,Daily>();
+			for (const row of all.iterate(from,to)) {
+				if (rows.size <= limit) rows.set(JSON.stringify([row.tool,row.instance,row.session]),row);
+				yield row;
+			}
+			if (rows.size <= limit) cache = {from,to,sessions:rows,dirty:new Map()};
+			return;
+		}
+		for (const [id,key] of cache.dirty) {
+			const row = one.get(from,to,...key);
+			if (row) cache.sessions.set(id,row);
+		}
+		cache.dirty.clear();
+		yield* cache.sessions.values();
+		if (cache.sessions.size > limit) cache = undefined;
+	}
+	const empty = (): Metrics => ({count:0,known:0,errorCount:0,sessions:0,children:0,unknownSessions:0,active:0,failed:0,
+		total:null,input:null,output:null});
+	function read(from:number,to:number) {
+		const tools = new Map<string,{first:number; stats:Metrics & {key:string}}>();
+		for (const row of sessions(from,to)) {
+			let group = tools.get(row.tool);
+			if (!group) {
+				group = {first:row.first,stats:{key:row.tool,...empty()}};
+				tools.set(row.tool,group);
+			}
+			group.first = Math.min(group.first,row.first);
+			const stats = group.stats;
+			stats.count += row.count;
+			stats.known += row.known;
+			stats.errorCount += row.errorCount;
+			stats[row.role === 2 ? 'sessions' : row.role === 0 ? 'unknownSessions' : 'children']++;
+			if (row.state === 'active' || row.state === 'failed') stats[row.state]++;
+			for (const key of usage) if (row[key] != null) stats[key] = (stats[key] ?? 0) + row[key];
+		}
+		const groups = [...tools.values()].sort((a,b) => a.first-b.first || (a.stats.key < b.stats.key ? -1 : 1)).map(g => g.stats);
+		const totals = empty();
 		for (const group of groups) {
 			for (const key of counts) totals[key] += group[key];
 			for (const key of usage) if (group[key] != null) totals[key] = (totals[key] ?? 0) + group[key];
 		}
 		return {groups,totals};
+	}
+	return {
+		read,
+		insert({tool,instance}: StreamKey, {session,time}: UsageEvent) {
+			if (!cache || time >= cache.to) return;
+			const key: Key = [tool,instance,session];
+			const id = JSON.stringify(key);
+			// Late pre-period evidence can change a visible session's role and status.
+			if (time < cache.from && !cache.sessions.has(id)) return;
+			cache.dirty.set(id,key);
+			if (cache.dirty.size > 256) cache = undefined;
+		},
+		clear() { cache = undefined; },
 	};
 }
 
@@ -211,8 +262,10 @@ export function openHistory(path: string) {
 				selection = undefined;
 			} else additions.push(wholeSession ? [tool,instance,session] : [tool,instance,session,id]);
 		}
-		// Both caches reflect this connection's writes. A correction or rollback invalidates them together.
+		const overview = prepareOverview(prepare);
+		// A correction or rollback invalidates all views of this connection's writes.
 		function invalidate() {
+			overview.clear();
 			additions = undefined;
 			selection = undefined;
 			summary = undefined;
@@ -260,6 +313,7 @@ export function openHistory(path: string) {
 				if (batch.from === current && insert.run(s.tool, s.instance, row.session, row.id, ...values).changes) {
 					if (index && row.kind === "usage") remember.run(s.instance,row.session,row.time,row.id);
 					queueAddition(s,row);
+					overview.insert(s,row);
 					if (summary) {
 						summary.count++;
 						if (row.kind === 'usage' && row.total != null) {
@@ -393,7 +447,7 @@ export function openHistory(path: string) {
 				selection = undefined;
 				return {cursor,append:false,rows:ranges ? readKeys(selectSessions(ranges)) : rows.iterate()};
 			},
-			overview: prepareOverview(prepare),
+			overview: overview.read,
 			firstUsage: (s: StreamKey, session: string) => earliest.get(s.tool, s.instance, session)!.time,
 			checkpoint: (s: StreamKey) => checkpoint.get(s.tool, s.instance, s.stream),
 			registrations: () => roots.all(),
