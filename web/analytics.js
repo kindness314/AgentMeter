@@ -259,6 +259,10 @@ export function prepareHistory(rows) {
 	function period(previous, from, to) {
 		return previous?.from === from && previous.to === to ? previous : indexPeriod(rows, from, to);
 	}
+	function periods({ from, to, comparisonRange }) {
+		current = period(current, from, to);
+		comparison = comparisonRange && period(comparison, comparisonRange.from, comparisonRange.to);
+	}
 	return {
 		append(batch) {
 			if (!batch.length) return;
@@ -266,10 +270,13 @@ export function prepareHistory(rows) {
 			if (current) current = indexPeriod(batch, current.from, current.to, current);
 			if (comparison) comparison = indexPeriod(batch, comparison.from, comparison.to, comparison);
 		},
+		visitUsage(metadata, visitCurrent, visitPrevious) {
+			periods(metadata);
+			select(current, metadata, 'usage', visitCurrent);
+			if (comparison) select(comparison, metadata, 'usage', visitPrevious);
+		},
 		query(metadata, mode = 'detail') {
-			const { from, to, comparisonRange } = metadata;
-			current = period(current, from, to);
-			comparison = comparisonRange && period(comparison, comparisonRange.from, comparisonRange.to);
+			periods(metadata);
 			const result = select(current, metadata, mode);
 			result.comparison = comparison && select(comparison, metadata, 'totals');
 			return result;
@@ -479,9 +486,9 @@ function activityCollector() {
 	};
 }
 
-function select(index, options, mode) {
+function select(index, options, mode, visit) {
 	const activity = mode === 'activity' ? activityCollector() : null;
-	const totalsOnly = mode === 'totals' || !!activity, detail = mode === 'detail';
+	const totalsOnly = mode === 'totals' || !!activity || !!visit, detail = mode === 'detail';
 	const { from, to, candidates, outcomes, priorStates } = index;
 	const { groupBy, bucket, filters, search } = options;
 	const criteria = Object.entries(filters);
@@ -490,7 +497,7 @@ function select(index, options, mode) {
 	// A detailed result can supply aggregates, but drilldown needs the full matching rows.
 	const saved = live && index.rollup?.bucket === bucket && (!detail || index.rollup.sessions) ? index.rollup : undefined;
 	const stateAtBucket = totalsOnly ? null : saved?.stateAtBucket ?? new Map(priorStates);
-	const total = activity ? null : saved?.total ?? accumulator(from, to);
+	const total = activity || visit ? null : saved?.total ?? accumulator(from, to);
 	const groups = totalsOnly ? null : saved?.groups ?? new Map();
 	const trend = totalsOnly ? null : saved?.trend ?? new Map();
 	let unpriced = saved?.unpriced;
@@ -520,6 +527,10 @@ function select(index, options, mode) {
 		if (!matches && !state) continue;
 		if (activity) {
 			if (row.kind === 'usage') activity.add(row);
+			continue;
+		}
+		if (visit) {
+			if (row.kind === 'usage') visit(row, field(row, session, 'project'));
 			continue;
 		}
 		// Sorted rows can share the current interval. An offset change can split a local hour early.
@@ -581,6 +592,7 @@ function select(index, options, mode) {
 		if (stats.count && !stats.unpriced) result.unpricedTokens = 0;
 		return result;
 	}
+	if (visit) return;
 	if (activity) return activity.result();
 	if (totalsOnly) return snapshot(total);
 	if (live) index.rollup = { bucket, length:candidates.length, total, groups, trend, unpriced, sessions, stateAtBucket, events, errors };

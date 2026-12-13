@@ -86,6 +86,8 @@ async function run() {
 				assert.ok(text.includes('codex'));
 				console.log('Report clipboard verified');
 			} else console.log('Preserved existing clipboard');
+			assert.equal(process.env.USERPROFILE, workspace);
+			for (const folder of ['Desktop', 'Documents', 'Downloads']) assert.ok(fs.statSync(path.join(workspace, folder)).isDirectory());
 			const destination = path.join(workspace,'合成报告.json');
 			await evaluate(`const formatSelect = document.getElementById('format'); formatSelect.value='json'; formatSelect.dispatchEvent(new Event('change'))`);
 			const submit = require('node:util').promisify(require('node:child_process').execFile);
@@ -261,8 +263,13 @@ async function run() {
 	assert.equal(await evaluate('document.querySelector("#total").textContent'), '19');
 	console.log("Reopened", await evaluate('document.querySelector("#coverage").textContent'));
 	fs.writeFileSync(path.resolve(__dirname, "../.tmp/monitor.png"), (await desktop.win.webContents.capturePage()).toPNG());
+	const stopped = evaluate(`new Promise(resolve => window.monitor.onChange(async () => {
+		if ((await window.monitor.snapshot()).status === 'stopped') resolve(true);
+	}))`);
+	assert.equal(await evaluate('window.monitor.snapshot().then(s => s.status)'), 'empty');
 	desktop.child.kill();
 	await shown(/采集已停止/);
+	assert.equal(await stopped, true);
 	await desktop.stop();
 	await assert.rejects(startDesktop(data, () => [path.join(workspace, "missing.exe")]), /Worker unavailable/);
 	const final = await startDesktop(data);

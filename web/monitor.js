@@ -334,6 +334,7 @@ function render() {
 		}
 		if (overviewAlerts) parts.push(panel.budgetNotice(watch, () => navigate('budget')));
 		if (query.compare) parts.push(panel.comparison(result));
+		if (page === 'stats' && result.comparison) parts.push(panel.changeView(history, result));
 		if (page === 'stats' && query.groupBy === 'project' && totals.count) parts.push(panel.projectView(result, drill));
 		if (page !== 'overview') parts.push(panel.breakdown(result, value => {
 			setFilter('pricing', value);

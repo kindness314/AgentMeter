@@ -28,15 +28,18 @@ function connect(command, notify) {
 	});
 	const startup = new Promise((resolve, reject) => { ready = { resolve, reject }; });
 	const closed = new Promise(resolve => child.once("close", resolve));
-	function fail() {
+	function fail(stopping = false) {
+		if (failed) return;
 		failed = true;
 		watches.close();
 		ready.reject(new Error("Worker unavailable"));
 		for (const item of queue.splice(0)) item.resolve(item.fallback);
+		// A dead worker cannot send its own change notification. Wake visible readers immediately.
+		if (!stopping) notify();
 	}
-	child.on("error", fail);
-	child.stdin.on("error", fail);
-	child.on("close", fail);
+	child.on('error', () => fail());
+	child.stdin.on('error', () => fail());
+	child.on('close', () => fail());
 	const timer = setTimeout(fail, 10000);
 	const lines = createInterface({ input: child.stdout });
 	lines.on("line", line => {
@@ -75,7 +78,7 @@ function connect(command, notify) {
 	}
 	async function stop() {
 		clearTimeout(timer);
-		fail();
+		fail(true);
 		if (child.stdin.writable) child.stdin.end('{"type":"shutdown"}\n');
 		const limit = setTimeout(() => child.kill(), 3000);
 		await closed;
@@ -197,7 +200,9 @@ async function startDesktop(directory, command = file => [worker, file, '--deskt
 		});
 		handle("save", async (format, text) => {
 			if (!["md", "csv", "json"].includes(format) || typeof text !== "string") return false;
-			const result = await dialog.showSaveDialog(win, { defaultPath: `本地用量报告.${format}`,
+			const name = `本地用量报告.${format}`;
+			const result = await dialog.showSaveDialog(win, { defaultPath: testDisplay ? path.join(directory, name) : name,
+				properties: testDisplay ? ['dontAddToRecent'] : [],
 				filters: [{ name: format.toUpperCase(), extensions: [format] }] });
 			if (result.canceled || path.extname(result.filePath).toLowerCase() !== `.${format}`) return false;
 			await writeFile(result.filePath, text, { encoding: "utf8", flag: "wx" });

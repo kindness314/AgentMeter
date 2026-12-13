@@ -18,9 +18,12 @@ async function checkExit(child, script) {
 
 async function run() {
 	const root = fs.mkdtempSync(path.resolve(__dirname, "../.tmp/desktop-"));
+	// Windows shell dialogs resolve these relative to the redirected USERPROFILE.
+	const folders = ['Desktop', 'Documents', 'Downloads'];
 	let connections = 0;
 	const server = createServer(socket => { connections++; socket.destroy(); });
 	try {
+		for (const folder of folders) fs.mkdirSync(path.join(root, folder));
 		server.listen(7317, "127.0.0.1");
 		try { await once(server, "listening"); } catch (error) {
 			if (error.code !== "EADDRINUSE") throw error;
@@ -52,12 +55,15 @@ async function run() {
 		assert.equal(connections, 0);
 	} finally {
 		server.close();
-		// The native save dialog may launch an IME that owns LocalLow files beyond app exit.
-		for (const item of fs.readdirSync(root)) {
-			if (item.toLowerCase() !== 'appdata') fs.rmSync(path.join(root,item), {recursive:true,maxRetries:3});
+		// An IME can outlive the dialog and continue resolving folders under the same profile.
+		const items = fs.readdirSync(root);
+		const retained = items.some(item => item.toLowerCase() === 'appdata');
+		for (const item of items) {
+			if (item.toLowerCase() === 'appdata' || (retained && folders.includes(item))) continue;
+			fs.rmSync(path.join(root,item), {recursive:true,maxRetries:3});
 		}
 		if (!fs.readdirSync(root).length) fs.rmdirSync(root);
-		else console.log('Retained external input-method data in',root);
+		else console.log('Retained external input-method data and shell folders in',root);
 	}
 }
 run().catch(error => { console.error(error); process.exitCode = 1; });

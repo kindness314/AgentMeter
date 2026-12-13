@@ -1,0 +1,150 @@
+import { inputSize, pricingStatus } from './analytics.js';
+
+const rounded = value => Number(value.toPrecision(14));
+const billable = row => row.amountType !== 'subscription' && pricingStatus(row) === 'priced';
+const bin = () => ({ count: 0, samples: 0, value: null });
+
+function groupKey(dimension, row, project) {
+	if (dimension === 'project') return project;
+	if (dimension === 'model') return JSON.stringify([row.tool, row.provider || null, row.model || null]);
+	return row.tool;
+}
+
+// Attribute known totals only. No matches in either period is different from a measured zero.
+export function changes(history, metadata, dimension, currency) {
+	const groups = new Map();
+	const collect = period => (row, project) => {
+		const key = groupKey(dimension, row, project);
+		let item = groups.get(key);
+		if (!item) {
+			item = { key, current: bin(), previous: bin() };
+			if (dimension === 'model') Object.assign(item, { tool: row.tool, provider: row.provider, model: row.model });
+			groups.set(key, item);
+		}
+		const side = item[period];
+		side.count++;
+		const value = currency ? (row.currency === currency && billable(row) ? row.amount : null) : row.total;
+		if (value == null) return;
+		side.samples++;
+		side.value = (side.value ?? 0) + value;
+	};
+	history.visitUsage(metadata, collect('current'), collect('previous'));
+	let increase = 0, decrease = 0, measured = false;
+	const items = [...groups.values()];
+	for (const item of items) {
+		const { current, previous } = item;
+		item.delta = null;
+		if (!current.samples && !previous.samples) continue;
+		measured = true;
+		if (currency) {
+			if (current.samples) current.value = rounded(current.value);
+			if (previous.samples) previous.value = rounded(previous.value);
+		}
+		const delta = (current.value ?? 0) - (previous.value ?? 0);
+		item.delta = currency ? rounded(delta) : delta;
+		if (item.delta > 0) increase += item.delta;
+		else decrease -= item.delta;
+	}
+	items.sort((a, b) => (b.delta ?? -Infinity) - (a.delta ?? -Infinity));
+	if (currency) {
+		increase = rounded(increase);
+		decrease = rounded(decrease);
+	}
+	const net = increase - decrease;
+	return { items, order: 'increase', increase: measured ? increase : null, decrease: measured ? decrease : null,
+		net: !measured ? null : currency ? rounded(net) : net };
+}
+
+export function changeEvidence(history, metadata, dimension, key) {
+	const current = [], previous = [];
+	const collect = rows => (row, project) => {
+		if (groupKey(dimension, row, project) === key) rows.push(row);
+	};
+	history.visitUsage(metadata, collect(current), collect(previous));
+	return { current, previous };
+}
+
+function windowStats(rows, offset) {
+	let input = 0, read = 0, amount = 0;
+	const currency = rows[offset].currency;
+	for (let i = offset; i < offset + 3; i++) {
+		const row = rows[i];
+		const size = inputSize(row);
+		if (size == null) input = null;
+		else if (input != null) input += size;
+		if (!size || row.cacheRead == null) read = null;
+		else if (read != null) read += row.cacheRead;
+		if (!billable(row) || row.currency !== currency) amount = null;
+		else if (amount != null) amount += row.amount;
+	}
+	return { input: input == null ? null : input / 3, cache: read == null ? null : read / input,
+		currency, amount: amount == null ? null : rounded(amount / 3) };
+}
+
+function compareWindows(item, first, last) {
+	// A timestamp tie across a boundary makes the choice of three samples arbitrary.
+	if (first[2].time === first[3].time || last[0].time === last[1].time) return;
+	const a = windowStats(first, 0), b = windowStats(last, 1);
+	if (a.input > 0 && b.input >= 2 * a.input && b.input - a.input >= 4096) item.input = [a.input, b.input];
+	if (a.cache != null && b.cache != null && rounded(a.cache - b.cache) >= 0.2) item.cache = [a.cache, b.cache];
+	if (a.currency === b.currency && a.amount > 0 && b.amount >= 2 * a.amount) {
+		item.currency = a.currency;
+		item.cost = [a.amount, b.amount];
+	}
+}
+
+function attemptCount(attempts, row) {
+	let record = attempts.get(row.request);
+	if (!record) {
+		attempts.set(row.request, { count: 1, first: row.attempt });
+		return 1;
+	}
+	if (row.attempt != null) {
+		if (record.first === row.attempt || record.seen?.has(row.attempt)) return record.count;
+		(record.seen ??= new Set()).add(row.attempt);
+	}
+	return ++record.count;
+}
+
+// Input is the same time-ordered, filtered stream used for evaluation. Retain only the two ends.
+export function diagnostics(events) {
+	const sessions = new Map();
+	let state;
+	for (const row of events) {
+		if (row.kind !== 'usage' && row.kind !== 'error' && row.kind !== 'tool_error') continue;
+		const { tool, instance, session } = row;
+		if (!state || state.item.tool !== tool || state.item.instance !== instance || state.item.session !== session) {
+			const key = JSON.stringify([tool, instance, session]);
+			state = sessions.get(key);
+			if (!state) {
+				const item = { tool, instance, session, requests: 0, errors: 0, attempts: 0, toolErrors: 0, count: 0 };
+				state = { item, first: [], last: [] };
+				sessions.set(key, state);
+			}
+		}
+		const { item, first, last } = state;
+		item.time = row.time;
+		if (row.kind === 'tool_error') { item.toolErrors++; continue; }
+		item.requests++;
+		if (row.request) item.attempts = Math.max(item.attempts, attemptCount(state.attempts ??= new Map(), row));
+		if (row.kind === 'error') { item.errors++; continue; }
+		item.count++;
+		if (first.length < 4) first.push(row);
+		if (last.length === 4) last.shift();
+		last.push(row);
+	}
+	const flagged = [];
+	for (const { item, first, last } of sessions.values()) {
+		if (item.count >= 6) compareWindows(item, first, last);
+		item.frequentErrors = item.errors >= 3 && item.errors / item.requests >= 0.2;
+		item.signals = Number(item.frequentErrors) + Number(item.attempts >= 3) + Number(item.toolErrors >= 3)
+			+ Number(!!item.input) + Number(!!item.cache) + Number(!!item.cost);
+		if (item.signals) flagged.push(item);
+	}
+	return flagged.sort((a, b) => b.signals - a.signals || b.time - a.time);
+}
+
+export function diagnosticRows(events, item) {
+	return events.filter(row => row.tool === item.tool && row.instance === item.instance && row.session === item.session
+		&& (row.kind === 'usage' || row.kind === 'error' || row.kind === 'tool_error'));
+}

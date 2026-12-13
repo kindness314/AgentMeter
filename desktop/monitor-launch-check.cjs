@@ -138,6 +138,12 @@ async function inspect(win) {
 	await choose('compare','previous');
 	await total('2,280');
 	assert.match(await read(),/上一周期[\s\S]*1,950/);
+	await click('[data-tab="stats"]');
+	await choose('change-unit','');
+	assert.equal(await evaluate(`document.querySelector('#change-unit').closest('section').querySelector('dd').innerText`), '+330');
+	await click('table[aria-label="消耗变化归因"] tbody button');
+	assert.ok(await evaluate('document.querySelector("#day-dialog").open && !!document.querySelector("#day-body [data-event]")'));
+	await click('#close-day');
 	await choose('preset','yesterday');
 	await choose('preset','7d');
 	await choose('preset','today');

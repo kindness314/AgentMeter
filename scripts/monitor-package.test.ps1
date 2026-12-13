@@ -58,6 +58,7 @@ function Test-Launch([int] $expected) {
     }
 }
 try {
+    foreach ($folder in @('Desktop', 'Documents', 'Downloads')) { [void][IO.Directory]::CreateDirectory((Join-Path $root $folder)) }
     [void][IO.Directory]::CreateDirectory($inputDir)
     [void][IO.Directory]::CreateDirectory($data)
     [IO.Compression.ZipFile]::ExtractToDirectory($zip, "$root\package")

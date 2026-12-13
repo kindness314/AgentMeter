@@ -1,6 +1,7 @@
 import { efficiency, efficiencyRows, inputSize, pricingStatus } from './analytics.js';
 import { cacheCostSummary, inclusiveInput, supportsRates } from './pricing.js';
 import { budgetStatus, budgetWarning, projectCosts } from './budget.js';
+import { changes, changeEvidence, diagnostics, diagnosticRows } from './insights.js';
 
 export const tools = {
 	omp: 'omp', codex: 'Codex', claude: 'Claude Code', opencode: 'OpenCode', gemini: 'Gemini CLI',
@@ -682,9 +683,121 @@ function ranking(kind, entries, currencies, events) {
 	return section;
 }
 
+const changeOptions = { dimension: 'project', unit: null, order: 'increase' };
+function evidenceTable(title, rows, columns, cells) {
+	pages.delete(title);
+	return list(title, ['时间', ...columns, 'Token 总量', '金额', '费用类型'], rows, row => [eventLink(row), ...cells(row),
+		numeric(num(row.total)), numeric(row.amount == null ? '—' : `${row.currency ?? ''} ${amountText(row.amount)}`),
+		display('amountType', row.amountType)], 12);
+}
+
+function showChange(history, metadata, dimension, item, label) {
+	const evidence = changeEvidence(history, metadata, dimension, item.key);
+	const period = (name, span, rows) => el('section', '', heading(`${name} · ${num(rows.length)} 条`),
+		note(`${time(span.from)} 至 ${time(span.to - 1)}`),
+		evidenceTable(`${name}用量`, rows, ['工具', '会话', '模型', '供应商'], row =>
+			[display('tool', row.tool), clipped(row.session), clipped(row.model), clipped(row.provider)]));
+	const current = period('本期', metadata, evidence.current);
+	const previous = period('对比期', metadata.comparisonRange, evidence.previous);
+	showRecords('变化明细', el('div', 'line period-links', clipped(label),
+		button(`本期 ${num(evidence.current.length)} 条`, () => current.scrollIntoView({ block: 'start' })),
+		button(`对比期 ${num(evidence.previous.length)} 条`, () => previous.scrollIntoView({ block: 'start' }))),
+		note('列出两期匹配用量，包括未计价和其他币种。点时间查看原始事件。'), current, previous);
+}
+
+export function changeView(history, { metadata, totals, comparison }) {
+	const title = '消耗变化归因';
+	const units = { '': '已知 Token' };
+	for (const period of [totals, comparison]) for (const cost of period.costs) {
+		if (cost.amountType !== 'subscription') units[cost.currency] = cost.currency;
+	}
+	// Keep the selected unit when a filter removes every charge for that currency.
+	changeOptions.unit ??= Object.keys(units)[1] ?? '';
+	if (changeOptions.unit) units[changeOptions.unit] = changeOptions.unit;
+	const body = el('div');
+	let data;
+	function draw() {
+		const { dimension, unit, order } = changeOptions;
+		if (!data) data = changes(history, metadata, dimension, unit);
+		const { items, increase, decrease, net } = data;
+		const format = unit ? amountText : num;
+		const delta = value => value > 0 ? `+${format(value)}` : format(value);
+		const figure = value => el('span', value > 0 ? 'warning' : '', delta(value));
+		if (order !== data.order) {
+			const orderBy = order === 'increase' ? -1 : 1;
+			items.sort((a, b) => a.delta == null || b.delta == null ? Number(a.delta == null) - Number(b.delta == null) : orderBy * (a.delta - b.delta));
+			data.order = order;
+		}
+		const summary = pairs([[`已知净变化 · ${unit || 'Token'}`, figure(net)], ['增加合计', format(increase)], ['减少合计', format(decrease)]], 'metrics compact');
+		body.replaceChildren(summary, list(title, [dimensions[dimension], '对比期', '本期', '已知变化', '样本情况'], items, item => {
+			const { current, previous } = item;
+			const model = dimension === 'model';
+			const label = model ? item.model || '未知模型' : display(dimension, item.key);
+			const source = model ? `${display('tool', item.tool)} · ${item.provider || '未知供应商'}` : '';
+			const open = () => showChange(history, metadata, dimension, item, source ? `${label} · ${source}` : label);
+			const link = model ? rankLink(label, source, open) : button(label, open, 'link clip');
+			if (!model) link.title = label;
+			const status = !current.samples && !previous.samples ? '两期无样本' : !previous.samples ? '仅本期有样本'
+				: !current.samples ? '仅对比期有样本' : current.samples < current.count || previous.samples < previous.count ? '部分匹配' : '两期完整';
+			return [link, withSample(format(previous.value), previous.samples, previous.count),
+				withSample(format(current.value), current.samples, current.count), numeric(figure(item.delta)), status];
+		}, 8));
+	}
+	function update(key, value) {
+		changeOptions[key] = value;
+		if (key !== 'order') data = null;
+		pages.delete(title);
+		draw();
+	}
+	const head = heading(title, control('change-dimension', '按', { project: '项目', tool: '工具', model: '模型' }, changeOptions.dimension, v => update('dimension', v)),
+		control('change-unit', '指标', units, changeOptions.unit, v => update('unit', v)),
+		control('change-order', '排序', { increase: '增加最多', decrease: '减少最多' }, changeOptions.order, v => update('order', v)));
+	draw();
+	return el('section', 'ranking', head, body,
+		note('小字为匹配样本 / 用量条数。只计算已知项，费用含估算，不含订阅等价。单侧缺样本只计另一侧的贡献，不能据此认定实际消费从零开始或降至零。'));
+}
+
+function reasons(item) {
+	const lines = [];
+	const pair = (values, format) => values.map(format).join(' → ');
+	if (item.attempts >= 3) lines.push(`同一请求最多 ${num(item.attempts)} 次尝试`);
+	if (item.frequentErrors) lines.push(`请求错误 ${num(item.errors)} / ${num(item.requests)}（${rate(item.errors / item.requests)}）`);
+	if (item.toolErrors >= 3) lines.push(`工具错误 ${num(item.toolErrors)} 次`);
+	if (item.input) lines.push(`平均输入 ${pair(item.input, num)} Token`);
+	if (item.cache) lines.push(`缓存读取占比 ${pair(item.cache, rate)}`);
+	if (item.cost) lines.push(`单次平均费用 ${item.currency} ${pair(item.cost, amountText)}`);
+	return el('div', 'reasons', ...lines.map(text => el('div', '', text)));
+}
+function showDiagnosis(events, item) {
+	const rows = diagnosticRows(events, item);
+	let usage = 0;
+	const windows = new Map();
+	if (item.input || item.cache || item.cost) for (const row of rows) {
+		if (row.kind !== 'usage') continue;
+		usage++;
+		if (usage <= 3 || usage > item.count - 3) windows.set(row, usage <= 3 ? '开头' : '结尾');
+	}
+	showRecords('会话诊断依据', note(`${display('tool', item.tool)} · ${item.instance} · ${item.session}`), reasons(item),
+		note('只列当前筛选内的请求与工具错误。费用含估算，点击时间查看原始事件。'),
+		evidenceTable('诊断事件', rows, ['事件', '样本', '请求', '尝试序号', '完整输入', '缓存读'], row =>
+			[display('kind', row.kind), windows.get(row) ?? '—', clipped(row.request), numeric(num(row.attempt)), numeric(num(inputSize(row))), numeric(num(row.cacheRead))]));
+}
+function diagnosticView(events) {
+	const items = diagnostics(events);
+	const section = el('section', 'ranking', heading('会话诊断', el('span', 'muted', `${num(items.length)} 个会话触发排查规则`)));
+	if (items.length) section.append(note('任一规则满足即列出。箭头比较开头 3 条和结尾 3 条用量，点击会话核对样本。'),
+		list('会话诊断', ['会话 · 工具 / 实例', '排查依据', '最近记录'], items, item => [
+		rankLink(item.session, `${display('tool', item.tool)} · ${item.instance}`, () => showDiagnosis(events, item)), reasons(item), time(item.time)], 5));
+	section.append(el('details', '', el('summary', '', '查看排查规则与样本要求'),
+		note('同一请求至少 3 次尝试，已知尝试序号去重。请求错误至少 3 次且占比达到 20%，或工具错误至少 3 次。'),
+		note('至少 6 条用量时比较开头和结尾各 3 条。平均完整输入翻倍且增加至少 4,096 Token、缓存读取占比下降至少 20 个百分点、同币种单次平均费用翻倍，分别提示。'),
+		note('字段缺失、时间并列影响分组或倍数基数为零时跳过对应判断。按触发规则数量排序，结果供排查，不能证明发生故障。')));
+	return section;
+}
+
 export function evaluation(result, open) {
 	const { models, contexts, currencies } = efficiency(result.events);
-	return el('section', '', models.length ? ranking('model', models, currencies, result.events) : '',
+	return el('section', '', diagnosticView(result.events), models.length ? ranking('model', models, currencies, result.events) : '',
 		contexts.length ? ranking('context', contexts, currencies, result.events) : '', heading('会话指标'),
 		pairs(result.evaluation.map(item => [item.title, item.detail]), 'evaluation'),
 		heading('指标依据', button('查看相关会话', open)), events(result.events, '指标事件'));
