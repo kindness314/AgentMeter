@@ -1,6 +1,36 @@
 import fs from "node:fs";
 
-type Subscription = { ino: number; watcher: fs.FSWatcher | null; retryAt: number };
+export type WatchDirectory = (root:string, change:(name:unknown) => void, failed:() => void) => {close():void};
+type Subscription = { ino: number; watcher: ReturnType<WatchDirectory> | null; retryAt: number };
+
+const localWatch: WatchDirectory = (root, change, failed) => {
+	const watcher = fs.watch(root, {recursive:true});
+	watcher.on('change', (event,name) => change(event === 'change' ? name : null));
+	watcher.on('error', failed);
+	return watcher;
+};
+
+// The desktop sends relative names only. An old subscription cannot wake a replacement directory.
+export function desktopWatches(send: (message: {type:'watch';id:number;root:string} | {type:'unwatch';id:number}) => void) {
+	let serial = 0;
+	const active = new Map<number,{change:(name:unknown) => void; failed:() => void}>();
+	const listen: WatchDirectory = (root,change,failed) => {
+		const id = ++serial;
+		active.set(id,{change,failed});
+		send({type:'watch',id,root});
+		return { close() {
+			active.delete(id);
+			send({type:'unwatch',id});
+		} };
+	};
+	return { listen, receive(message: {type:'watchError';id:number} | {type:'wake';id:number;files:string[]|null}) {
+		const subscription = active.get(message.id);
+		if (!subscription) return;
+		if (message.type === 'watchError') subscription.failed();
+		else if (!message.files) subscription.change(null);
+		else for (const file of message.files) subscription.change(file);
+	} };
+}
 
 function changeHint(name: unknown): string | undefined {
 	if (typeof name !== "string" || !/[^/\\]\.jsonl$/i.test(name)) return;
@@ -12,7 +42,7 @@ function changeHint(name: unknown): string | undefined {
 	return relative;
 }
 
-export function watchSources(wake: (root: string, relative?: string) => void) {
+export function watchSources(wake: (root: string, relative?: string) => void, listen: WatchDirectory = localWatch) {
 	const sources = new Map<string, Subscription>();
 	let closed = false;
 
@@ -41,14 +71,12 @@ export function watchSources(wake: (root: string, relative?: string) => void) {
 				sources.set(root, { ino, watcher: null, retryAt: Date.now() + 30_000 });
 			}
 			try {
-				source.watcher = fs.watch(root, { recursive: true });
-				source.watcher.on("change", (event, name) => {
+				source.watcher = listen(root, name => {
 					if (!source.watcher) return;
-					const relative = event === "change" ? changeHint(name) : undefined;
+					const relative = changeHint(name);
 					if (relative) wake(root, relative);
 					else wake(root);
-				});
-				source.watcher.on("error", failed);
+				}, failed);
 			} catch {
 				failed();
 			}

@@ -18,6 +18,8 @@ const badRanges = [null, false, comparison, [], [null], [[0, 1]], [comparison, n
 	[{ from: 0, to: Number.MAX_SAFE_INTEGER + 1 }], [comparison, { ...comparison, extra: true }]];
 const invalid = [...routes.map(route => JSON.stringify({ type: `/api/${route}` })), "{", "null", "X".repeat(6000),
 	'{"type":"overview","from":0,"to":-1}', '{"type":"overview","from":"0","to":100}',
+	'{"type":"wake","id":1,"files":["live.jsonl"]}', '{"type":"watchError","id":1}',
+	'{"type":"watch","id":1,"root":"forbidden"}', '{"type":"unwatch","id":1}',
 	'{"type":"events","cursor":-1}', '{"type":"events","cursor":"1"}',
 	...badRanges.map(ranges => JSON.stringify({ type: 'events', ranges })),
 	...[null, 0, 1.5, Number.MAX_SAFE_INTEGER + 1].map(cursor => JSON.stringify({ type: 'events', cursor, ranges: [comparison] })),

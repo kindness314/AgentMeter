@@ -17,7 +17,7 @@ $runtime = @(
     'vk_swiftshader_icd.json', 'vulkan-1.dll'
 )
 $desktop = @('monitor.cjs', 'monitor-app.cjs', 'monitor-lifetime.cjs', 'monitor-preload.cjs',
-    'monitor-hud.cjs', 'monitor-hud-preload.cjs', 'monitor-glass.cjs')
+    'monitor-hud.cjs', 'monitor-hud-preload.cjs', 'monitor-glass.cjs', 'monitor-watch.cjs')
 $web = @('monitor.html', 'monitor.css', 'monitor.js', 'analytics.js', 'monitor-panel.js',
     'monitor-hud.html', 'monitor-hud.css', 'monitor-hud.js')
 Push-Location -LiteralPath $root

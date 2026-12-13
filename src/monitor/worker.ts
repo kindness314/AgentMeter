@@ -1,6 +1,7 @@
 import { isAbsolute } from "node:path";
 import { discover, type Catalog } from "./discovery";
 import { startMonitor } from "./service";
+import { desktopWatches } from "./watch";
 import { dimensions, measures } from "./events";
 import type { HistoryRow } from "./history";
 
@@ -25,11 +26,17 @@ function sendPage(rows: HistoryRow[]) {
 	rows.length = 0;
 }
 
-function parse(line: string) {
+function parse(line: string, desktop: boolean) {
 	let input;
 	try { input = JSON.parse(line); } catch { return; }
 	if (!input || typeof input !== "object" || Array.isArray(input)) return;
 	const count = Object.keys(input).length;
+	if (desktop && Number.isSafeInteger(input.id) && input.id > 0) {
+		if (count === 2 && input.type === 'watchError') return input;
+		if (count === 3 && input.type === 'wake' && (input.files === null ||
+			(Array.isArray(input.files) && input.files.length > 0 && input.files.length <= 64 &&
+			input.files.every((file:unknown) => typeof file === 'string')))) return input;
+	}
 	if (count === 1 && ["snapshot", "shutdown", "rebuild"].includes(input.type)) return input;
 	if (input.type === "events") {
 		const { cursor, ranges } = input;
@@ -51,10 +58,11 @@ function parse(line: string) {
 	if (input.type === "remove" && typeof input.instance === "string") return input;
 }
 
-export async function serve(path: string, catalog: Catalog) {
+export async function serve(path: string, catalog: Catalog, useDesktopWatch = false) {
 	if (!path || !isAbsolute(path)) throw new Error("Invalid storage path");
 	const importing = Promise.withResolvers<void>();
-	const monitor = startMonitor(path, catalog, importing.resolve, () => console.log('{"type":"changed"}'));
+	const desktop = useDesktopWatch ? desktopWatches(message => console.log(JSON.stringify(message))) : undefined;
+	const monitor = startMonitor(path, catalog, importing.resolve, () => console.log('{"type":"changed"}'), desktop?.listen);
 	try {
 		const initial = monitor.refresh();
 		const readable = Promise.race([initial, importing.promise]);
@@ -67,10 +75,14 @@ export async function serve(path: string, catalog: Catalog) {
 					if (line.length <= 4096) line += char;
 					continue;
 				}
-				const request = line.length <= 4096 && parse(line);
+				const request = line.length <= 4096 && parse(line, useDesktopWatch);
 				line = "";
 				if (!request) { console.log('{"type":"invalid"}'); continue; }
 				if (request.type === "shutdown") return;
+				if (desktop && (request.type === 'wake' || request.type === 'watchError')) {
+					desktop.receive(request);
+					continue;
+				}
 				await readable;
 				if (request.type === "snapshot") {
 					console.log(JSON.stringify({ type: "summary", ...monitor.snapshot() }));
@@ -107,7 +119,7 @@ if (import.meta.main) {
 	try {
 		const home = process.env.USERPROFILE || process.env.HOME;
 		if (!home || !isAbsolute(home)) throw new Error("Home unavailable");
-		await serve(process.argv[2], discover(home));
+		await serve(process.argv[2], discover(home), process.argv[3] === '--desktop-watch');
 	} catch {
 		console.error("Monitor unavailable");
 		process.exitCode = 1;

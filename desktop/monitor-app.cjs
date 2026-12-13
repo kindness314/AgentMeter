@@ -7,6 +7,7 @@ const { createInterface } = require("node:readline");
 const path = require("node:path");
 const { pathToFileURL } = require("node:url");
 const { bindLifetime } = require("./monitor-lifetime.cjs");
+const { createWatchHost } = require("./monitor-watch.cjs");
 
 const page = path.resolve(__dirname, "../web/monitor.html");
 const worker = path.resolve(__dirname, "../.tmp/monitor-worker.exe");
@@ -18,10 +19,18 @@ function connect(command, notify) {
 		env: { USERPROFILE, HOME, PATH, SystemRoot, TEMP, TMP } });
 	const queue = [];
 	let ready, failed = false;
+	const watches = createWatchHost(message => {
+		if (failed || !child.stdin.writable) return;
+		let line = JSON.stringify(message);
+		// Oversized bursts request a source scan within the worker's existing line limit.
+		if (line.length > 4096) line = JSON.stringify({type:'wake',id:message.id,files:null});
+		child.stdin.write(line + '\n');
+	});
 	const startup = new Promise((resolve, reject) => { ready = { resolve, reject }; });
 	const closed = new Promise(resolve => child.once("close", resolve));
 	function fail() {
 		failed = true;
+		watches.close();
 		ready.reject(new Error("Worker unavailable"));
 		for (const item of queue.splice(0)) item.resolve(item.fallback);
 	}
@@ -31,6 +40,7 @@ function connect(command, notify) {
 	const timer = setTimeout(fail, 10000);
 	const lines = createInterface({ input: child.stdout });
 	lines.on("line", line => {
+		if (failed) return;
 		// Event pages are JSON arrays. Decode once in the renderer, not on Electron's UI thread.
 		const pending = queue[0];
 		if (line[0] === "[" && pending?.type === "events") {
@@ -42,6 +52,8 @@ function connect(command, notify) {
 		if (message.type === "ready") return ready.resolve();
 		// Unsolicited changes do not consume a queued snapshot or event-page response.
 		if (message.type === "changed") return notify();
+		if (message.type === 'watch') return watches.watch(message.id,message.root);
+		if (message.type === 'unwatch') return watches.unwatch(message.id);
 		if (!pending) return;
 		queue.shift();
 		if (message.type === "summary" || message.type === "overview") pending.resolve(message);
@@ -79,7 +91,7 @@ function trayImage() {
 	return nativeImage.createFromBitmap(pixels, { width: 16, height: 16 });
 }
 
-async function startDesktop(directory, command = file => [worker, file]) {
+async function startDesktop(directory, command = file => [worker, file, '--desktop-watch']) {
 	let tray, win, lifetime, surfaces;
 	const connection = connect(command(path.join(directory, "history.db")), () => {
 		if (win && !win.isDestroyed() && win.isVisible()) win.webContents.send("monitor:changed");

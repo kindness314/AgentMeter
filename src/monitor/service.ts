@@ -5,7 +5,7 @@ import { dirname, isAbsolute, resolve } from "node:path";
 import { openHistory, type Registration } from "./history";
 import { contains, scan, type Report } from "./indexer";
 import type { Catalog } from "./discovery";
-import { watchSources } from "./watch";
+import { watchSources, type WatchDirectory } from "./watch";
 
 interface SourceGroup {
 	entries: Registration[];
@@ -32,7 +32,7 @@ const capabilities: Record<string, string[]> = {
 	opencode: ["会话", "用量", "模型", "费用"], dsh: ["会话", "用量", "模型"],
 };
 
-export function startMonitor(path: string, catalog: Catalog, onImport?: () => void, onChange?: () => void) {
+export function startMonitor(path: string, catalog: Catalog, onImport?: () => void, onChange?: () => void, listen?: WatchDirectory) {
 	mkdirSync(dirname(path), { recursive: true });
 	const directory = realpathSync.native(dirname(resolve(path)));
 	if (existsSync(path) && !contains(directory, realpathSync.native(path))) throw new Error("Storage overlap");
@@ -57,7 +57,7 @@ export function startMonitor(path: string, catalog: Catalog, onImport?: () => vo
 		else if (!files) dirty.set(root,new Set([relative]));
 		else if (files.add(relative).size > 64) dirty.set(root,null);
 		if (!pending && !files && dirty.size === 1) schedule();
-	});
+	}, listen);
 
 	async function discoverGroups() {
 		const byId = new Map<string, SourceGroup>();

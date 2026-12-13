@@ -161,6 +161,36 @@ async function inspect(win) {
 	await total('9,500');
 	assert.equal(await evaluate('document.querySelector("#preset").value'),'all');
 	console.log('Period restore, comparison, quick changes, live update and reset verified');
+
+	const logs = Array.from({length:65}, (_, i) => `burst-${i}`);
+	for (const id of logs) {
+		fs.writeFileSync(path.join(sessions, `${id}.jsonl`),
+			JSON.stringify({type:'session', id, timestamp:new Date(now).toISOString(), cwd:'D:/example'}) + '\n');
+		append(`seed-${id}`, id);
+	}
+	await total('10,150');
+	const state = () => evaluate(`window.monitor.snapshot().then(({status, known, total}) => ({
+		status, known, total, displayed:document.querySelector('#total').textContent
+	}))`);
+	const seeded = {status:'active', known:84, total:10150, displayed:'10,150'};
+	assert.deepEqual(await state(), seeded);
+	// Drain creation notifications, then anchor both rounds to a fresh three-second sweep interval.
+	await delay(350);
+	assert.equal(await evaluate('window.monitor.rebuild()'), true);
+	const deadline = performance.now() + 2500;
+	await delay(350);
+	assert.deepEqual(await state(), seeded);
+	for (const [size, known, tokens, displayed] of [[64,148,10790,'10,790'], [65,213,11440,'11,440']]) {
+		for (let i = 0; i < size; i++) append(`round-${size}-${i}`, logs[i]);
+		let current = await state();
+		while (current.displayed !== displayed && performance.now() < deadline) {
+			await delay(50);
+			current = await state();
+		}
+		assert.deepEqual(current, {status:'active', known, total:tokens, displayed});
+		assert.ok(performance.now() < deadline, `Late desktop update for ${size} concurrent appends`);
+	}
+	console.log('Live desktop totals and known usage verified for 64 and 65 concurrent appends');
 	app.quit();
 }
 app.once("browser-window-created", (_, win) => inspect(win).catch(error => { console.error(error); app.exit(1); }));

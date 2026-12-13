@@ -1,7 +1,7 @@
 import { expect, spyOn, test } from "bun:test";
 import fs from "node:fs";
 import { resolve } from "node:path";
-import { watchSources } from "./watch";
+import { desktopWatches, watchSources } from "./watch";
 
 fs.mkdirSync(".tmp", { recursive: true });
 
@@ -26,6 +26,31 @@ test("nested writes wake the root even after directory replacement", async () =>
 		sources.close();
 		fs.rmSync(dir, { recursive: true, force: true });
 	}
+});
+
+test('desktop batches use current subscriptions only and keep unsafe hints out of targeted reads', () => {
+	const requests: {type:string; id:number}[] = [];
+	const desktop = desktopWatches(message => requests.push(message));
+	const changes: [string,string?][] = [];
+	const sources = watchSources((...args) => changes.push(args),desktop.listen);
+	const root = resolve('.tmp','logs');
+	sources.observe(root,1);
+	const first = requests[0].id;
+	desktop.receive({type:'wake',id:first,files:['project\\a.jsonl','b.jsonl']});
+	sources.observe(root,2);
+	const second = requests.at(-1)!.id;
+	desktop.receive({type:'wake',id:first,files:['stale.jsonl']});
+	desktop.receive({type:'wake',id:second,files:['../outside.jsonl']});
+	desktop.receive({type:'wake',id:second,files:null});
+	desktop.receive({type:'watchError',id:second});
+	desktop.receive({type:'wake',id:second,files:['late.jsonl']});
+	expect(changes).toEqual([[root,'project/a.jsonl'],[root,'b.jsonl'],[root],[root]]);
+	sources.observe(root,3);
+	const third = requests.at(-1)!.id;
+	sources.close();
+	desktop.receive({type:'wake',id:third,files:null});
+	expect(changes).toHaveLength(4);
+	expect(requests.at(-1)).toEqual({type:'unwatch',id:third});
 });
 
 test("only unambiguous JSONL changes include a relative path in the wake", () => {
