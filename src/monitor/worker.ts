@@ -8,14 +8,14 @@ import type { HistoryRow } from "./history";
 const fields = ['tool','instance','session','id','time','kind', ...dimensions, ...measures] as const;
 const rangeFields = [...fields, 'partial'] as const;
 const evidence = dimensions.filter(key => key !== 'request');
-type PanelRow = HistoryRow & { partial?: 1 };
+type PageRow = Partial<HistoryRow> & { time: number; partial?: 1 };
 type Period = { from:number; to:number };
 const lineLimit = 4096;
 
 // Full range reads arrive in primary-key order, not time order. Keep the earliest
 // event per session on each page for startTime, plus the first evidence in ID order
 // for each period. Only usage outside every requested period is eligible for omission.
-function compactPage(rows: PanelRow[], ranges: Period[]) {
+function compactPage(rows: PageRow[], ranges: Period[]) {
 	let kept = 0;
 	for (let start = 0; start < rows.length;) {
 		const {tool,instance,session} = rows[start];
@@ -26,7 +26,7 @@ function compactPage(rows: PanelRow[], ranges: Period[]) {
 			if (row.time < rows[earliest].time) earliest = end;
 			end++;
 		}
-		let anchor: PanelRow | undefined, canExpand: boolean | undefined;
+		let anchor: PageRow | undefined, canExpand: boolean | undefined;
 		for (let i = start; i < end; i++) {
 			const row = rows[i];
 			if (row.kind === 'usage' && !ranges.some(({from,to}) => row.time >= from && row.time < to)) {
@@ -50,7 +50,7 @@ function compactPage(rows: PanelRow[], ranges: Period[]) {
 }
 
 // Constant columns stay scalar. Use [length, value] for runs that save space in JSON.
-function sendPage(rows: PanelRow[], ranges?: Period[]) {
+function sendPage(rows: PageRow[], ranges?: Period[]) {
 	if (ranges) compactPage(rows,ranges);
 	const columns: Record<string, unknown> = {};
 	let timeBase: number | undefined;
@@ -119,8 +119,11 @@ function parse(line: string, desktop: boolean) {
 		}
 		return input;
 	}
-	if (count === 3 && input.type === "overview" && Number.isSafeInteger(input.from) && Number.isSafeInteger(input.to)
-		&& input.from >= 0 && input.to > input.from) return input;
+	if (Number.isSafeInteger(input.from) && Number.isSafeInteger(input.to) && input.from >= 0 && input.to > input.from) {
+		if (count === 3 && input.type === 'overview') return input;
+		if (input.type === 'charges' && count === 3 + Number(input.cursor !== undefined)
+			&& (input.cursor === undefined || (Number.isSafeInteger(input.cursor) && input.cursor > 0))) return input;
+	}
 	if (count !== 3 || typeof input.tool !== "string") return;
 	if (input.type === "add" && typeof input.root === "string" && !input.root.includes("\0")) return input;
 	if (input.type === "remove" && typeof input.instance === "string") return input;
@@ -156,11 +159,12 @@ export async function serve(path: string, catalog: Catalog, useDesktopWatch = fa
 					console.log(JSON.stringify({ type: "summary", ...monitor.snapshot() }));
 				} else if (request.type === "overview") {
 					console.log(JSON.stringify({type:"overview", ...monitor.overview(request.from, request.to)}));
-				} else if (request.type === "events") {
-					const rows: HistoryRow[] = [];
+				} else if (request.type === 'events' || request.type === 'charges') {
+					const rows: PageRow[] = [];
 					// A detail read must not advance or replace the main panel's incremental cursor.
 					const key = request.session;
-					const response = key ? {rows:monitor.sessionEvents(key[0],key[1],key[2]), append:false, cursor:undefined}
+					const response = request.type === 'charges' ? monitor.charges(request.from, request.to, request.cursor)
+						: key ? {rows:monitor.sessionEvents(key[0],key[1],key[2]), append:false, cursor:undefined}
 						: monitor.sync(request.cursor, request.ranges);
 					const ranges = response.append ? undefined : request.ranges;
 					for (const row of response.rows) {
@@ -168,7 +172,8 @@ export async function serve(path: string, catalog: Catalog, useDesktopWatch = fa
 						if (rows.length === 512) sendPage(rows,ranges);
 					}
 					if (rows.length) sendPage(rows,ranges);
-					console.log(JSON.stringify({ type:"end", append:response.append, cursor:response.cursor }));
+					console.log(JSON.stringify({ type:'end', append:response.append, cursor:response.cursor,
+						nextAt: 'nextAt' in response ? response.nextAt : undefined }));
 				} else {
 					await initial;
 					let ok = false;

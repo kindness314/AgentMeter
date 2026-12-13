@@ -21,6 +21,8 @@ const invalid = [...routes.map(route => JSON.stringify({ type: `/api/${route}` }
 	'{"type":"wake","id":1,"files":["live.jsonl"]}', '{"type":"watchError","id":1}',
 	'{"type":"watch","id":1,"root":"forbidden"}', '{"type":"unwatch","id":1}',
 	'{"type":"events","cursor":-1}', '{"type":"events","cursor":"1"}',
+	'{"type":"charges","from":0,"to":1,"cursor":0}', '{"type":"charges","from":1,"to":1}',
+	'{"type":"charges","from":0,"to":1,"extra":true}',
 	...badRanges.map(ranges => JSON.stringify({ type: 'events', ranges })),
 	...[null, [], 's', ['pi','default'], ['pi','default',1], ['pi','default','s',1]].map(session => JSON.stringify({type:'events',session})),
 	JSON.stringify({type:'events',session:['pi','default','paged'],cursor:1}),
@@ -54,6 +56,8 @@ writeFileSync(resolve(sessions,'paged.jsonl'),rows.map(row=>JSON.stringify(row)+
 const current = { from: timestamp, to: timestamp + 1 };
 const requests = [
 	{ type: 'overview', from:timestamp, to:timestamp+1024 }, { type: 'events' }, { type: 'events', cursor: 1 },
+	{ type: 'charges', from: timestamp, to: timestamp + 1024 },
+	{ type: 'charges', from: timestamp, to: timestamp + 1024, cursor: 1 },
 	{ type: 'events', ranges: [current] },
 	{ type: 'events', session: ['pi','default','paged'] },
 	{ type: 'events', session: ['pi','other','paged'] },
@@ -87,6 +91,13 @@ function readEvents(cursor, append, sizes) {
 }
 const events = readEvents(1, false, [512, 512, 2]);
 readEvents(2, true, []);
+const charges = pages.slice(index,index+2).flatMap(decodePage);
+index += 2;
+assert.equal(charges.length,1024);
+assert.equal(charges[513].input,513);
+assert.ok(charges.every(row => !('session' in row || 'instance' in row || 'id' in row || 'project' in row || 'request' in row)));
+assert.deepEqual(pages[index++], {type:'end',cursor:1,append:false,nextAt:null});
+assert.deepEqual(pages[index++], {type:'end',cursor:2,append:true,nextAt:null});
 function readRange(cursor) {
 	const batch = [];
 	while (Array.isArray(pages[index])) batch.push(...decodePage(pages[index++]));

@@ -299,6 +299,27 @@ export function openHistory(path: string) {
 				selection = undefined;
 			} else additions.push(wholeSession ? [tool,instance,session] : [tool,instance,session,id]);
 		}
+		// Billing has its own cursor. The panel may be hidden or looking at another period.
+		const chargeColumns = 'time,kind,tool,model,provider,input,output,cacheRead,cacheWrite,amount,currency,amountType';
+		type Charge = Pick<HistoryRow, 'time'|'kind'|'tool'|'model'|'provider'|'input'|'output'|'cacheRead'|'cacheWrite'|'amount'|'currency'|'amountType'>;
+		const chargeRange = prepare<Charge,[number,number]>(`SELECT ${chargeColumns} FROM events INDEXED BY events_by_time
+			WHERE time>=? AND time<? AND kind='usage' ORDER BY time`);
+		const chargeByKey = prepare<Charge,EventKey>(`SELECT ${chargeColumns} FROM events WHERE tool=? AND instance=? AND session=? AND id=?`);
+		const nextCharge = prepare<{time:number|null},[number]>('SELECT min(time) AS time FROM events INDEXED BY events_by_time WHERE time>=? AND kind=\'usage\'');
+		const chargeVersion = prepare<{data_version:number},[]>('PRAGMA data_version');
+		let billing: (TimeRange & { late: EventKey[]; version: number }) | undefined;
+		let billingSequence = 0;
+		function* chargeRows(from: number, to: number, late?: EventKey[]) {
+			if (late) for (const key of late) yield chargeByKey.get(...key)!;
+			if (from < to) yield* chargeRange.iterate(from, to);
+		}
+		function charges(from: number, to: number, previous?: number) {
+			const version = chargeVersion.get()!.data_version;
+			const prior = billing && previous === billingSequence && billing.version === version && from === billing.from && to >= billing.to ? billing : undefined;
+			billing = { from, to, late: [], version };
+			return { cursor: ++billingSequence, append: !!prior, nextAt: nextCharge.get(to)!.time,
+				rows: chargeRows(prior?.to ?? from, to, prior?.late) };
+		}
 		const overview = prepareOverview(prepare);
 		// Persist only the last requested tool totals at shutdown. No extra commit per HUD refresh.
 		const savedDay = prepare<{revision:number;day:string|null;data_version:number},[number,number]>(
@@ -328,6 +349,7 @@ export function openHistory(path: string) {
 		// A correction or rollback invalidates all views of this connection's writes.
 		function invalidate() {
 			overview.clear();
+			billing = undefined;
 			additions = undefined;
 			selection = undefined;
 			pendingDay = undefined;
@@ -384,6 +406,11 @@ export function openHistory(path: string) {
 				if (batch.from === current && insert.run(s.tool, s.instance, row.session, row.id, ...values).changes) {
 					if (index && row.kind === "usage") remember.run(s.instance,row.session,row.time,row.id);
 					queueAddition(s,row);
+					// Newer timestamps are already covered by the next indexed range scan.
+					if (billing && row.kind === 'usage' && row.time >= billing.from && row.time < billing.to) {
+						if (billing.late.length >= 4096) billing = undefined;
+						else billing.late.push([s.tool, s.instance, row.session, row.id]);
+					}
 					overview.insert(s,row);
 					changed = true;
 					continue;
@@ -516,7 +543,7 @@ export function openHistory(path: string) {
 				selection = undefined;
 				return {cursor,append:false,rows:ranges ? readKeys(selectSessions(ranges)) : rows.iterate()};
 			},
-			overview: readOverview,
+			overview: readOverview, charges,
 			firstUsage: (s: StreamKey, session: string) => earliest.get(s.tool, s.instance, session)!.time,
 			checkpoint({tool,instance,stream}: StreamKey) {
 				const cached = checkpoints.get(stream);

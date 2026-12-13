@@ -1,13 +1,33 @@
 import { expect, test } from 'bun:test';
-import { defaults, monthlyWatch, validatePolicy, watchSpan } from './budget.js';
+import { defaults, monthlyWatch, projectCosts, validatePolicy, watchSpan } from './budget.js';
 import { applyPrices, priceBook } from './pricing.js';
-import { prepareHistory } from './analytics.js';
+import { prepareHistory, summarizeHistory } from './analytics.js';
 
 const date = (day: number, hour = 0) => new Date(2024, 1, day, hour).getTime();
 const now = date(15, 12);
 const policy = { ...defaults, budgets: [{ currency: 'USD', limit: 10 }, { currency: 'CNY', limit: 100 }] };
-const usage = (time: number, data = {}) => ({ tool: 'omp', instance: 'a', session: 's', kind: 'usage', time, ...data });
+const usage = (time: number, data = {}) => ({ tool: 'omp', instance: 'a', session: 's', id: String(time), kind: 'usage', time, ...data });
 const cost = (time: number, amount: number, amountType = 'actual', currency = 'USD') => usage(time, { amount, amountType, currency });
+
+test('project spending uses matching sessions, excludes equivalents and separates zero from missing costs', () => {
+	const history = prepareHistory([
+		usage(1, { kind: 'session', project: 'A' }), cost(3, 1), cost(4, 2, 'local'), cost(5, 100, 'subscription'),
+		{ ...cost(6, 6, 'actual', 'CNY'), project: 'B' }, { ...cost(7, 9, 'estimated'), project: 'B' },
+		usage(8, { instance: 'b', total: 12 }), { ...cost(9, 0), session: 'free', project: 'C' },
+		{ ...cost(10, 20), project: 'C' }, usage(2, { kind: 'error', project: 'D' }),
+	]);
+	const read = (filters = {}) => summarizeHistory(history, { groupBy: 'project', from: 2, to: 10, filters });
+	const result = read();
+	const usd = projectCosts(result.groups, 'USD');
+	expect(usd.map(item => [item.key, item.spent, item.share])).toEqual([['B', 9, 0.75], ['A', 3, 0.25], ['C', 0, 0], ['未知', null, null]]);
+	expect(usd[1]).toMatchObject({ actual: 1, estimated: 2 });
+	expect(usd[3]).toMatchObject({ unpriced: 1, total: 12 });
+	expect(projectCosts(result.groups, 'CNY')[0]).toMatchObject({ key: 'B', spent: 6, share: 1 });
+	expect(projectCosts(read({ project: 'C' }).groups, 'USD')[0]).toMatchObject({ spent: 0, share: null });
+	history.append([{ ...cost(4, 9), id: 'late', project: 'A' }]);
+	expect(projectCosts(read().groups, 'USD')[0]).toMatchObject({ key: 'A', spent: 12 });
+	expect(usd[1].spent).toBe(3);
+});
 
 test('monthly spending ignores out-of-month, future, subscription, cache and incomplete amounts', () => {
 	const rows = [cost(date(1) - 1, 80), cost(date(1), 4), cost(now, 2, 'estimated'), cost(now + 1, 30),

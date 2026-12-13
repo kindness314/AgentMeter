@@ -166,6 +166,10 @@ async function run() {
 	for (const mode of ['expanded','tiny','standard']) {
 		await hud.webContents.executeJavaScript('document.querySelector("#mode").click()');
 		await surface(mode);
+		const {width,height} = hud.getContentBounds();
+		const painted = () => hud.webContents.executeJavaScript(`!document.hidden && Math.abs(innerWidth-${width}) <= 1 && Math.abs(innerHeight-${height}) <= 1`);
+		for (let i=0; i<30 && !await painted(); i++) await delay(50);
+		assert.ok(await painted(), `HUD viewport should follow ${mode} bounds`);
 		assert.equal(await hud.webContents.executeJavaScript('document.body.scrollWidth <= innerWidth'),true);
 	}
 	fs.writeFileSync(path.resolve(__dirname,'../.tmp/monitor-hud.png'),(await hud.webContents.capturePage()).toPNG());

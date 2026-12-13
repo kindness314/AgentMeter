@@ -42,7 +42,48 @@ function summarize(snapshot, result, now = Date.now()) {
 	return {status:snapshot.status, ...stats(result.totals), tools:[...rows.values()]};
 }
 
-function createTodayReader(snapshot, overview, notify) {
+// Only the active currency and totals reach the HUD. Discard metering rows page by page.
+function createBudgetReader(charges) {
+	let config, cache;
+	async function configure(policy, rules) {
+		const budget = await import('../web/budget.js');
+		const pricing = await import('../web/pricing.js');
+		budget.validatePolicy(policy);
+		config = policy.budgets.length ? { budgets: policy.budgets, book: pricing.priceBook(rules), budget, pricing } : null;
+		cache = undefined;
+	}
+	async function read(revision, now = Date.now()) {
+		if (!config) return;
+		const active = config;
+		const { range, decodePage } = await import('../web/analytics.js');
+		const { budget, pricing, budgets, book } = active;
+		const { from } = range('month', now);
+		const prior = cache?.from === from && now >= cache.asOf ? cache : null;
+		if (prior && prior.revision === revision && now < prior.nextAt) return prior.summary;
+		const batch = budget.spending([]);
+		const reply = await charges({ from, to: now + 1, cursor: prior?.cursor }, page => {
+			const rows = decodePage(JSON.parse(page));
+			if (book.size) pricing.applyPrices(rows, book);
+			for (const row of rows) batch.add(row);
+		});
+		if (!reply || config !== active) return;
+		const totals = reply.append ? prior.totals : budget.spending(budgets);
+		totals.merge(batch.result(now));
+		const { costs, unpriced } = totals.result(now);
+		// Thresholds are shared by all currencies, so the highest usage fraction is the most urgent.
+		const fraction = cost => cost.count ? cost.spent / cost.limit : -1;
+		const top = costs.reduce((a,b) => fraction(b) > fraction(a) ? b : a);
+		const summary = { currency: top.currency, remaining: top.remaining, spent: top.spent, limit: top.limit,
+			status: top.status, label: budget.budgetStatus[top.status], warnings: costs.filter(budget.budgetWarning).length,
+			unpriced, estimated: top.estimated };
+		cache = { from, revision, asOf: now, cursor: reply.cursor, totals, summary,
+			nextAt: Math.min(range('today', now).to, reply.nextAt ?? Infinity) };
+		return summary;
+	}
+	return { configure, read };
+}
+
+function createTodayReader(snapshot, overview, notify, budget) {
 	let cache, pending, queued = false;
 	async function today() {
 		const current = await snapshot();
@@ -53,7 +94,9 @@ function createTodayReader(snapshot, overview, notify) {
 			if (!result) return summarize({...current,status:'stopped'}, {groups:[]});
 			cache = {revision:current.revision, ...period, totals:result.totals, groups:result.groups};
 		}
-		return summarize(current,cache);
+		const summary = summarize(current,cache);
+		if (budget && !current.progress && current.status !== 'stopped') summary.budget = await budget.read(current.revision);
+		return summary;
 	}
 	return {
 		read() {
@@ -73,7 +116,7 @@ function createTodayReader(snapshot, overview, notify) {
 	};
 }
 
-function createSurfaces({snapshot,overview,open,settings,save,testDisplay}) {
+function createSurfaces({snapshot,overview,charges,open,settings,save,testDisplay}) {
 	const {BrowserWindow,ipcMain,screen} = require('electron');
 	const file = path.join(__dirname,'../web/monitor-hud.html');
 	const url = pathToFileURL(file).href;
@@ -90,19 +133,28 @@ function createSurfaces({snapshot,overview,open,settings,save,testDisplay}) {
 		const work = screen.getDisplayNearestPoint(cursor).workArea;
 		return place(work,quickSize,drop(work,quickSize,{x:cursor.x-quickSize.width/2,y:cursor.y-quickSize.height-8}));
 	}
+	const budget = createBudgetReader(charges);
 	const today = createTodayReader(snapshot, overview, () => {
 		for (const win of [hud,quick]) {
 			if (win && !win.isDestroyed() && win.isVisible()) win.webContents.send('surface:refresh');
 		}
-	});
+	}, budget);
+	async function configureBudget(policy, rules) {
+		await budget.configure(policy, rules);
+		today.changed();
+	}
 	function make(rect) {
 		const win = new BrowserWindow({...rect,frame:false,transparent:true,alwaysOnTop:true,skipTaskbar:true,
 			resizable:false,maximizable:false,fullscreenable:false,show:false,hasShadow:false,
 			webPreferences:{sandbox:true,contextIsolation:true,nodeIntegration:false,preload:path.join(__dirname,'monitor-hud-preload.cjs')}});
 		win.webContents.setWindowOpenHandler(() => ({action:'deny'}));
 		win.webContents.on('will-navigate', e => e.preventDefault());
-		// showInactive() can leave Chromium reporting a hidden document on Windows.
-		const sendVisibility = () => win.webContents.send('surface:visibility', win.isVisible() && !win.isMinimized());
+		// Windows can show the native overlay while Chromium still suppresses paints and resizes.
+		const sendVisibility = () => {
+			const visible = win.isVisible() && !win.isMinimized();
+			win.webContents.setBackgroundThrottling(!visible);
+			win.webContents.send('surface:visibility', visible);
+		};
 		for (const event of ['show', 'hide', 'minimize', 'restore']) win.on(event, sendVisibility);
 		win.webContents.on('did-finish-load', sendVisibility);
 		win.on('close', e => {
@@ -161,7 +213,7 @@ function createSurfaces({snapshot,overview,open,settings,save,testDisplay}) {
 	function command(event,action,value) {
 		const win = sender(event);
 		if (!win?.isVisible()) return;
-		if (action === 'open' && (value === '' || tools.includes(value))) {
+		if (action === 'open' && (value === '' || value === 'budget' || tools.includes(value))) {
 			quick?.hide();
 			open(value);
 		} else if (action === 'hide') {
@@ -202,7 +254,7 @@ function createSurfaces({snapshot,overview,open,settings,save,testDisplay}) {
 	const changes = ['display-added','display-removed','display-metrics-changed'];
 	for (const name of changes) screen.on(name,reposition);
 	if (settings.hud) showHud();
-	return {toggleHud,toggleQuick,trayClick,changed:today.changed,destroy() {
+	return {toggleHud,toggleQuick,trayClick,configureBudget,changed:today.changed,destroy() {
 		for (const name of changes) screen.off(name,reposition);
 		ipcMain.removeHandler('surface:read');
 		ipcMain.off('surface:command',command);
@@ -212,4 +264,4 @@ function createSurfaces({snapshot,overview,open,settings,save,testDisplay}) {
 		quick?.destroy();
 	}};
 }
-module.exports = {createSurfaces,createTodayReader,place,drop,summarize};
+module.exports = {createSurfaces,createTodayReader,createBudgetReader,place,drop,summarize};

@@ -182,6 +182,9 @@ tr:hover td { background: var(--panel); }
 .rank-link button { display: block; }
 #day-body > .muted { margin: 10px 0; overflow-wrap: anywhere; }
 .input-bar { width: 100%; height: 10px; accent-color: var(--accent); }
+.projects progress { display: block; width: 100%; max-width: 94px; height: 5px; margin: 4px 0 0 auto; border: 0; }
+.projects progress::-webkit-progress-bar { background: var(--border); }
+.projects progress::-webkit-progress-value { background: var(--accent); }
 @media (max-width: 960px) {
 	.ranking :is(th, td) { padding-inline: 6px; }
 	.ranking th { white-space: normal; line-height: 1.3; }

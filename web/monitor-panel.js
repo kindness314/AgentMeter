@@ -1,5 +1,6 @@
 import { efficiency, efficiencyRows, inputSize, pricingStatus } from './analytics.js';
 import { cacheCostSummary, inclusiveInput, supportsRates } from './pricing.js';
+import { budgetStatus, budgetWarning, projectCosts } from './budget.js';
 
 export const tools = {
 	omp: 'omp', codex: 'Codex', claude: 'Claude Code', opencode: 'OpenCode', gemini: 'Gemini CLI',
@@ -243,9 +244,7 @@ export function comparison(result) {
 		table('区间对比', ['区间', 'Token 总量', '请求', '主会话', '子任务', '请求错误率', cacheTitle, ...costHeaders],
 			[result.totals, previous].map((stats, i) => [i ? title : '当前区间', ...[stats.total, stats.requests, stats.sessions, stats.children].map(v => numeric(num(v))), numeric(rate(stats.errorRate)), cacheCell(stats), ...costCells(stats)])));
 }
-const budgetStatus = { unset: '未设限额', empty: '暂无计价', ok: '预算内', near: '已用八成以上', forecast: '预计超支', reached: '已达限额', over: '已超支' };
 const alertTitle = { spike: '今日用量突增', session: '高消耗会话', burst: '高频请求' };
-const budgetWarning = cost => ['over', 'reached', 'forecast', 'near'].includes(cost.status);
 const amountText = amount => amount == null ? '—' : money.format(amount);
 
 export function budgetNotice(watch, open) {
@@ -499,6 +498,40 @@ export function trend(result, change) {
 	section.append(details);
 	return section;
 }
+let projectCurrency = '';
+export function projectView({ groups, totals }, drill) {
+	const title = '项目成本';
+	const currencies = [...new Set(totals.costs.filter(c => c.amountType !== 'subscription').map(c => c.currency))].sort();
+	if (!currencies.includes(projectCurrency)) projectCurrency = currencies[0] ?? '';
+	const head = heading(title);
+	const body = el('div');
+	function draw() {
+		const entries = projectCosts(groups, projectCurrency);
+		body.replaceChildren(list(title, ['项目', '合计', '费用占比', '实际金额', '估算金额', '已知 Token', '未计价 / 用量'], entries, item => {
+			const link = button(item.key, () => drill({ project: item.key }), 'link clip');
+			link.title = `查看会话 · ${item.key}`;
+			const share = numeric(rate(item.share));
+			if (item.share != null) {
+				const bar = el('progress', 'input-bar');
+				bar.value = item.share;
+				bar.setAttribute('aria-label', `费用占比 ${rate(item.share)}`);
+				share.append(bar);
+			}
+			return [link, numeric(amountText(item.spent)), share,
+				...['actual', 'estimated'].map(key => numeric(item.spent == null ? '—' : amountText(item[key]))),
+				numeric(num(item.total)), numeric(`${num(item.unpriced)} / ${num(item.count)}`)];
+		}, 8));
+	}
+	if (projectCurrency) head.append(control('project-currency', '费用币种', Object.fromEntries(currencies.map(c => [c, c])), projectCurrency, value => {
+		projectCurrency = value;
+		pages.delete(title);
+		draw();
+	}));
+	draw();
+	return el('section', 'ranking projects', head, body,
+		note('按所选币种的实际与估算合计排序，不含订阅等价。Token 和未计价条数覆盖筛选内的全部币种。点击项目查看会话。'));
+}
+
 export function groups(result, full, change, drill) {
 	const key = result.metadata.groupBy;
 	const headers = [dimensions[key], 'Token 总量', '请求', '主会话', '子任务', '用量覆盖', '请求错误率'];

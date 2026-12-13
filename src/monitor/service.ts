@@ -237,7 +237,7 @@ export function startMonitor(path: string, catalog: Catalog, onImport?: () => vo
 	}
 	return {
 		refresh, add, remove, events: history.events, sync: history.sync, overview: history.overview,
-		sessionEvents: history.sessionEvents,
+		sessionEvents: history.sessionEvents, charges: history.charges,
 		async rebuild() { await refresh(true); return !reports.some(r => r.status === "failed"); },
 		snapshot() {
 			const status = reports.some(r => r.status === "failed") ? "failed" : reports.some(r => r.status === "active") ? "active" : "empty";

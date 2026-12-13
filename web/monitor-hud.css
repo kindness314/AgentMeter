@@ -20,6 +20,11 @@ section { padding:7px 0; }
 #total { font-size:19px; font-weight:650; color:#78efba; padding:2px 0; }
 #health,small,span { color:#c6d9d3; font-size:12px; }
 #status:not(:empty) { color:#ffda99; font-size:12px; padding-bottom:4px; }
+#budget { display:flex; align-items:center; justify-content:space-between; gap:5px; font-size:12px; padding:4px 2px; margin-bottom:4px; color:#85fac4; white-space:nowrap; }
+#budget.warning, #budget.warning span { color:#ffda99; }
+#remaining { overflow:hidden; text-overflow:ellipsis; font-weight:600; }
+.tiny #budget { padding:1px 0; margin-bottom:1px; }
+.tiny #status:not(:empty) { padding-bottom:0; }
 #rows { overflow:auto; flex:1; scrollbar-width:thin; scrollbar-color:#74978a transparent; }
 #rows>div { border-top:1px solid #ffffff1c; min-height:36px; }
 .tool { flex:1; display:grid; grid-template-columns:1.3fr 1fr 1fr; text-align:left; align-items:center; padding:7px 5px; gap:2px; }
@@ -38,3 +43,6 @@ footer { padding-top:9px; border-top:1px solid #ffffff2b; }
 .tiny #total { font-size:16px; }
 .tiny #rows>div { min-height:29px; }
 .tiny .tool { padding:4px; }
+.tiny:has(#budget:not([hidden])) main { padding-block:3px; }
+.tiny:has(#budget:not([hidden])) #rows>div { min-height:22px; }
+.tiny:has(#budget:not([hidden])) .tool { font-size:12px; padding:2px 4px; }

@@ -230,7 +230,14 @@ function scopeLine(metadata) {
 	compare.disabled = preset.value === 'all';
 	compare.title = compare.disabled ? '请选择有限的日期范围后再对比' : '选择对比区间';
 	compare.onchange = () => { query.compare = compare.value; changed(); };
-	return el('div', 'heading scope', el('p', 'muted', `${text} · ${timeZone}`), el('label', '', '区间对比', compare));
+	const scope = el('div', 'heading scope', el('p', 'muted', `${text} · ${timeZone}`));
+	if (page === 'stats' && query.groupBy !== 'project') {
+		const projects = button('项目成本', () => { query.groupBy = 'project'; changed(); }, '');
+		projects.id = 'project-costs';
+		scope.append(projects);
+	}
+	scope.append(el('label', '', '区间对比', compare));
+	return scope;
 }
 function reportActions() {
 	const select = el('select');
@@ -327,6 +334,7 @@ function render() {
 		}
 		if (overviewAlerts) parts.push(panel.budgetNotice(watch, () => navigate('budget')));
 		if (query.compare) parts.push(panel.comparison(result));
+		if (page === 'stats' && query.groupBy === 'project' && totals.count) parts.push(panel.projectView(result, drill));
 		if (page !== 'overview') parts.push(panel.breakdown(result, value => {
 			setFilter('pricing', value);
 			changed();
@@ -516,6 +524,7 @@ byId('budget-form').onsubmit = event => {
 	try { localStorage.setItem(policyKey, JSON.stringify(next)); }
 	catch { byId('budget-error').textContent = '无法保存预算，请检查本地存储权限和空间。'; return; }
 	policy = next;
+	void monitor.configureBudget(policy, policy.budgets.length ? rules : []);
 	watch = null;
 	budgetDialog.close();
 	render();
@@ -587,6 +596,7 @@ function saveRates(next) {
 	catch { byId('rate-error').textContent = '本地单价保存失败，请检查存储空间和权限。'; return; }
 	rules = next;
 	book = nextBook;
+	if (policy.budgets.length) void monitor.configureBudget(policy, rules);
 	applyPrices(rows, book);
 	watch = null;
 	history = prepareHistory(rows);
@@ -633,6 +643,7 @@ try {
 	byId('add-rate').hidden = true;
 }
 if (rules.length) renderRates();
+if (policy.budgets.length) void monitor.configureBudget(policy, rules);
 
 options(byId('filter-tool'), { '': '全部工具', ...tools, '未知': '未知' }, '');
 options(byId('source-tool'), tools, 'omp');
@@ -691,6 +702,12 @@ monitor.onFilter(tool => {
 	byId('event-dialog').close();
 	byId('day-dialog').close();
 	sessionDialog.close();
+	if (tool === 'budget') {
+		// The HUD can be ahead of a hidden panel. Keep its cursor, but refresh before showing amounts.
+		revision = undefined;
+		navigate('budget');
+		return;
+	}
 	reset(tool);
 	setPeriod('today');
 	navigate('stats');

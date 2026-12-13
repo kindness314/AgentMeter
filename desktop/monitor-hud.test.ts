@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-const { place, drop, summarize, createTodayReader } = require('./monitor-hud.cjs');
+const { place, drop, summarize, createTodayReader, createBudgetReader } = require('./monitor-hud.cjs');
 const { glassRect } = require('./monitor-glass.cjs');
 
 test('glass follows the largest physical overlap and clips only the refracting layer', () => {
@@ -65,6 +65,39 @@ test('a commit during an overview read schedules one fresh shared result for bot
 	expect(hud).toMatchObject({status:'failed',total:30});
 	expect(quick).toEqual(hud);
 	expect(calls).toBe(2);
+});
+
+test('a shared monthly budget prioritizes overruns, advances on future charges and resets on price and month changes', async () => {
+	const now = new Date(2024, 1, 29, 10).getTime();
+	const policy = { budgets: [{ currency: 'USD', limit: 10 }, { currency: 'CNY', limit: 2 }], sessionTokens: 100, perMinute: 2, spike: 2 };
+	const rate = { tool: 'omp', provider: '', model: 'private-model', input: 3, output: 0, cacheRead: 0, cacheWrite: 0, currency: 'CNY' };
+	const calls: (number | undefined)[] = [];
+	const reader = createBudgetReader(async ({cursor, from}: {cursor?: number; from: number}, receive: (page:string) => void) => {
+		calls.push(cursor);
+		if (from < now) {
+			if (!cursor) {
+				receive(JSON.stringify([1, { kind: 'usage', amount: 8, currency: 'USD', amountType: 'actual' }]));
+				receive(JSON.stringify([1, { time: now, kind: 'usage', tool: 'omp', model: rate.model, input: 1e6, output: 0, cacheRead: 0, cacheWrite: 0 }]));
+			} else receive(JSON.stringify([1, { kind: 'usage', amount: 2, currency: 'USD', amountType: 'estimated' }]));
+		}
+		return { cursor: calls.length, append: !!cursor, nextAt: cursor ? null : now + 10 };
+	});
+	expect(await reader.read('a', now)).toBeUndefined();
+	await reader.configure(policy, [rate]);
+	const initial = await reader.read('a', now);
+	expect(initial).toMatchObject({ currency: 'CNY', status: 'over', remaining: -1, warnings: 2 });
+	expect(JSON.stringify(initial)).not.toContain(rate.model);
+	expect(await reader.read('a', now + 5)).toEqual(initial);
+	expect(calls).toHaveLength(1);
+	await reader.read('a', now + 10);
+	expect(calls).toEqual([undefined, 1]);
+	await reader.configure(policy, [{ ...rate, input: 1 }]);
+	expect(await reader.read('a', now + 10)).toMatchObject({ currency: 'USD', status: 'near', remaining: 2, warnings: 1 });
+	expect(await reader.read('a', new Date(2024, 2, 1).getTime())).toMatchObject({ status: 'empty', remaining: null, warnings: 0 });
+	expect(calls).toEqual([undefined, 1, undefined, undefined]);
+	await reader.configure({ ...policy, budgets: [] }, []);
+	expect(await reader.read('b', now)).toBeUndefined();
+	expect(calls).toHaveLength(4);
 });
 
 test('heartbeat timestamps do not change displayed data until all instances are stale', () => {

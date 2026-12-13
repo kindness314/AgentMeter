@@ -29,6 +29,26 @@ function state(row) {
 	if (row.status === 'empty') return '暂无数据';
 	return '';
 }
+function renderBudget(cost) {
+	const button = $('budget');
+	button.hidden = !cost;
+	if (!cost) return;
+	const { currency, limit, remaining, spent, warnings, label, unpriced, estimated } = cost;
+	const known = remaining != null;
+	const percent = 100 * spent / limit;
+	const rounded = +percent.toFixed(1);
+	let usage = known ? `${rounded}%` : '';
+	if (rounded === 100 && remaining) usage = remaining < 0 ? '>100%' : '<100%';
+	const amount = known ? Number(Math.abs(remaining).toPrecision(5)).toString() : '';
+	const state = !known || warnings ? label : '剩余';
+	const detail = warnings && remaining > 0 ? ` · 余 ${amount}` : remaining === 0 || !known ? '' : ` ${amount}`;
+	$('spent').textContent = `本月 ${currency} ${usage}`;
+	$('remaining').textContent = `${state}${detail}${warnings > 1 ? ` (+${warnings - 1})` : ''}`;
+	button.className = warnings ? 'warning' : '';
+	button.title = [`本月全部工具 · ${currency} · ${label}`, known ? `已用 ${spent} / ${limit}，剩余 ${remaining}` : `限额 ${limit}`,
+		estimated ? `含估算 ${estimated}` : '', unpriced ? `另有 ${exact(unpriced)} 条未计价` : '',
+		warnings > 1 ? `${warnings} 个币种有提醒` : '', '点击查看全部预算'].filter(Boolean).join('\n');
+}
 function render() {
 	const {quick,mode,docked,tools} = data;
 	const current = detail && tools.find(t => t.tool === selected);
@@ -57,6 +77,7 @@ function render() {
 	const warning = data.status === 'stopped' ? '采集已停止' : data.status === 'failed' ? '采集异常' : data.status === 'empty' ? '无可用来源' : data.status === 'scanning' ? '扫描中' : state(summary);
 	const note = quick && percent ? (data.total ? '占今日已知用量' : '今日无正数用量，无法计算占比') : summary.known < summary.count ? `已知 ${summary.known}/${summary.count}` : '';
 	$('status').textContent = [warning,note].filter(Boolean).join(' · ');
+	renderBudget(data.budget);
 	const list = $('rows');
 	const focused = list.contains(document.activeElement) ? document.activeElement.id : '';
 	const offset = detail ? list.scrollTop : scroll;
@@ -125,6 +146,7 @@ function overview() {
 }
 $('rows').onscroll = () => { if (!detail) scroll = $('rows').scrollTop; };
 $('total').onclick = $('all').onclick = () => api.open(detail ? selected : '');
+$('budget').onclick = () => api.open('budget');
 $('mode').onclick = () => api.mode();
 $('dock').onclick = () => api.dock();
 $('restore').onclick = () => api.restore();

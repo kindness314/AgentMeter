@@ -28,6 +28,31 @@ function account(currency, limit = null) {
 
 // Round floating-point noise only at the currency total, never per request.
 const rounded = value => Number(value.toPrecision(14));
+function addCharge(entry, row) {
+	entry.count++;
+	if (row.amountType === 'actual') entry.actual += row.amount;
+	else entry.estimated += row.amount;
+}
+
+// Reuse project groups so attribution, filters and session drilldown always agree.
+export function projectCosts(groups, currency) {
+	const projects = [];
+	let total = 0;
+	for (const group of groups) {
+		if (!group.count) continue;
+		const entry = account(currency);
+		for (const cost of group.costs) {
+			if (cost.currency === currency && cost.amountType !== 'subscription') addCharge(entry, cost);
+		}
+		const spent = entry.count ? rounded(entry.actual + entry.estimated) : null;
+		total += spent ?? 0;
+		projects.push({ key: group.key, total: group.total, unpriced: group.unpriced, count: group.count,
+			actual: entry.actual, estimated: entry.estimated, spent, share: null });
+	}
+	if (total > 0) for (const item of projects) if (item.spent != null) item.share = item.spent / total;
+	return projects.sort((a, b) => (b.spent ?? -1) - (a.spent ?? -1) || (b.total ?? -1) - (a.total ?? -1));
+}
+
 function forecast(cost, elapsed, days) {
 	const { actual, estimated, limit, count } = cost;
 	const spent = rounded(actual + estimated);
@@ -42,6 +67,40 @@ function forecast(cost, elapsed, days) {
 	else if (forecast > limit) status = 'forecast';
 	else if (spent >= rounded(limit * 0.8)) status = 'near';
 	return { ...cost, spent, daily, forecast, remaining, status };
+}
+
+export const budgetStatus = { unset: '未设限额', empty: '暂无计价', ok: '预算内', near: '已用八成以上', forecast: '预计超支', reached: '已达限额', over: '已超支' };
+export const budgetWarning = cost => ['over', 'reached', 'forecast', 'near'].includes(cost.status);
+
+export function spending(budgets) {
+	const accounts = new Map(budgets.map(({ currency, limit }) => [currency, account(currency, limit)]));
+	let unpriced = 0, subscriptions = 0;
+	return {
+		add(row) {
+			if (pricingStatus(row) !== 'priced') { unpriced++; return; }
+			if (row.amountType === 'subscription') { subscriptions++; return; }
+			let entry = accounts.get(row.currency);
+			if (!entry) accounts.set(row.currency, entry = account(row.currency));
+			addCharge(entry, row);
+		},
+		merge(batch) {
+			unpriced += batch.unpriced;
+			subscriptions += batch.subscriptions;
+			for (const cost of batch.costs) {
+				const entry = accounts.get(cost.currency);
+				if (!entry) continue;
+				entry.count += cost.count;
+				entry.actual += cost.actual;
+				entry.estimated += cost.estimated;
+			}
+		},
+		result(now) {
+			const month = range('month', now);
+			const elapsed = new Date(now).getDate(), days = new Date(month.to - 1).getDate();
+			return { unpriced, subscriptions, elapsed, days, from: month.from,
+				costs: Array.from(accounts.values(), cost => forecast(cost, elapsed, days)) };
+		},
+	};
 }
 
 function sessionAlerts(alerts, { attempts, total }, policy) {
@@ -64,11 +123,11 @@ function sessionAlerts(alerts, { attempts, total }, policy) {
 
 export function monthlyWatch(rows, policy, now = Date.now()) {
 	const month = range('month', now), today = range('today', now);
-	const date = new Date(now), elapsed = date.getDate(), days = new Date(month.to - 1).getDate();
+	const date = new Date(now), elapsed = date.getDate();
 	const prior = Array.from({ length: 7 }, (_, i) => ({ from: new Date(date.getFullYear(), date.getMonth(), elapsed - 7 + i).getTime(), total: 0 }));
-	const accounts = new Map(policy.budgets.map(({ currency, limit }) => [currency, account(currency, limit)]));
+	const charges = spending(policy.budgets);
 	const sessions = new Map();
-	let count = 0, unpriced = 0, subscriptions = 0, todayTotal = null, nextAt = today.to;
+	let count = 0, todayTotal = null, nextAt = today.to;
 	let session, last;
 	const from = Math.min(month.from, prior[0].from);
 	for (const row of rows) {
@@ -99,15 +158,7 @@ export function monthlyWatch(rows, policy, now = Date.now()) {
 		if (row.kind !== 'usage') continue;
 		session.total += row.total ?? 0;
 		count++;
-		if (pricingStatus(row) !== 'priced') unpriced++;
-		else if (row.amountType === 'subscription') subscriptions++;
-		else {
-			let entry = accounts.get(row.currency);
-			if (!entry) accounts.set(row.currency, entry = account(row.currency));
-			entry.count++;
-			if (row.amountType === 'actual') entry.actual += row.amount;
-			else entry.estimated += row.amount;
-		}
+		charges.add(row);
 	}
 	const alerts = [];
 	for (const session of sessions.values()) sessionAlerts(alerts, session, policy);
@@ -119,6 +170,5 @@ export function monthlyWatch(rows, policy, now = Date.now()) {
 		events.sort((a, b) => a.time - b.time);
 		alerts.unshift({ kind: 'spike', value: todayTotal, baseline, events });
 	}
-	return { count, unpriced, subscriptions, todayTotal, baseline, sampleDays: samples.length, alerts, elapsed, days, nextAt,
-		from: month.from, costs: Array.from(accounts.values(), cost => forecast(cost, elapsed, days)) };
+	return { ...charges.result(now), count, todayTotal, baseline, sampleDays: samples.length, alerts, nextAt };
 }

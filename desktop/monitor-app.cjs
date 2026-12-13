@@ -41,10 +41,11 @@ function connect(command, notify) {
 	const lines = createInterface({ input: child.stdout });
 	lines.on("line", line => {
 		if (failed) return;
-		// Event pages are JSON arrays. Decode once in the renderer, not on Electron's UI thread.
+		// Forward full history pages unchanged. Consume the smaller billing projection as it arrives.
 		const pending = queue[0];
-		if (line[0] === "[" && pending?.type === "events") {
-			pending.pages.push(line);
+		if (line[0] === '[' && (pending?.type === 'events' || pending?.type === 'charges')) {
+			if (pending.type === 'events') pending.pages.push(line);
+			else pending.receive(line);
 			return;
 		}
 		let message;
@@ -57,15 +58,16 @@ function connect(command, notify) {
 		if (!pending) return;
 		queue.shift();
 		if (message.type === "summary" || message.type === "overview") pending.resolve(message);
+		else if (message.type === 'end' && pending.type === 'charges') pending.resolve(message);
 		else if (message.type === "end") pending.resolve({pages:pending.pages,append:message.append,cursor:message.cursor});
 		else pending.resolve(message.ok ?? pending.fallback);
 	});
-	function request(type, fields = {}) {
+	function request(type, fields = {}, receive) {
 		const fallback = type === "snapshot" ? { status: "stopped", sources: [] } : false;
 		if (failed) return Promise.resolve(fallback);
 		const current = type === "snapshot" && queue.find(item => item.type === type);
 		if (current) return current.promise;
-		const item = { ...Promise.withResolvers(), type, fallback };
+		const item = { ...Promise.withResolvers(), type, fallback, receive };
 		if (type === "events") item.pages = [];
 		queue.push(item);
 		child.stdin.write(JSON.stringify({ type, ...fields }) + "\n");
@@ -167,7 +169,8 @@ async function startDesktop(directory, command = file => [worker, file, '--deskt
 			}
 			return connection.request("events", { cursor, ranges });
 		}
-		surfaces = createSurfaces({ snapshot, overview: period => connection.request("overview", period), settings, save, testDisplay, open(tool) {
+		surfaces = createSurfaces({ snapshot, overview: period => connection.request('overview', period),
+			charges: (period, receive) => connection.request('charges', period, receive), settings, save, testDisplay, open(tool) {
 			lifetime.show();
 			win.webContents.send("monitor:filter", tool);
 		} });
@@ -177,6 +180,7 @@ async function startDesktop(directory, command = file => [worker, file, '--deskt
 			if (session.length !== 3 || !session.every(value => typeof value === 'string')) return false;
 			return connection.request('events', { session });
 		});
+		handle('budget', surfaces.configureBudget);
 		handle("hud", surfaces.toggleHud);
 		handle("quick", surfaces.toggleQuick);
 		handle("rebuild", () => connection.request("rebuild"));

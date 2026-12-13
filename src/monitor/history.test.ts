@@ -397,6 +397,33 @@ test("switching ranges, losing a cursor and returning to all history replace the
 	} finally { db.close(); }
 });
 
+test('monthly charge reads isolate panel cursors, late inserts, future records, corrections and rollback', () => {
+	const db = openHistory(':memory:');
+	const key = { ...stream, tool: 'claude' };
+	const start = first.time;
+	try {
+		db.record(key, a, 'a', '');
+		const initial = db.charges(start, start + 1);
+		expect([...initial.rows].map(row => row.time)).toEqual([start]);
+		expect(initial.nextAt).toBe(start + 1);
+		const panel = db.sync();
+		db.record(key, { from: 2, to: 3, events: [{ ...zero, time: start, amount: 0, currency: 'USD', amountType: 'actual' }] }, 'b', '');
+		const delta = db.charges(start, start + 2, initial.cursor);
+		expect(delta.append).toBe(true);
+		expect([...delta.rows].map(row => row.amount)).toEqual([0, null]);
+		expect([...db.sync(panel.cursor).rows].map(row => row.id)).toEqual(['e3']);
+		db.record(key, { from: 3, to: 4, events: [{ ...first, amount: 9, amountType: 'estimated', currency: 'USD' }] }, 'c', '');
+		const corrected = db.charges(start, start + 2, delta.cursor);
+		expect(corrected.append).toBe(false);
+		expect([...corrected.rows].map(row => row.amount)).toEqual([9, 0, null]);
+		expect(() => db.record(key, { from: 4, to: 6, events: [{ ...first, id: 'late' }, { ...first, kind: 'failed' }] }, 'd', '')).toThrow('conflict');
+		const restored = db.charges(start, start + 2, corrected.cursor);
+		expect(restored.append).toBe(false);
+		expect([...restored.rows]).toHaveLength(3);
+		expect(db.charges(start, start + 1, restored.cursor).append).toBe(false);
+	} finally { db.close(); }
+});
+
 test("a correction or rollback reloads only the requested sessions", () => {
 	const db = openHistory(file());
 	const key = {...stream,tool:"claude"};

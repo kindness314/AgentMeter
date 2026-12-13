@@ -8,6 +8,7 @@ contextBridge.exposeInMainWorld("monitor", {
 	rebuild: () => ipcRenderer.invoke("monitor:rebuild"),
 	save: (format, text) => ipcRenderer.invoke("monitor:save", format, text),
 	copy: text => ipcRenderer.invoke("monitor:copy", text),
+	configureBudget: (policy, rates) => ipcRenderer.invoke('monitor:budget', policy, rates),
 	toggleHud: () => ipcRenderer.invoke("monitor:hud"),
 	toggleQuick: () => ipcRenderer.invoke("monitor:quick"),
 	onChange(callback) { ipcRenderer.on("monitor:changed", () => callback()); },
