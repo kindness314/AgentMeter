@@ -1,9 +1,9 @@
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, realpathSync } from "node:fs";
+import { existsSync, mkdirSync, realpathSync, type Stats } from "node:fs";
 import { realpath, stat } from "node:fs/promises";
 import { dirname, isAbsolute, resolve } from "node:path";
 import { openHistory, type Registration } from "./history";
-import { contains, scan, type Report } from "./indexer";
+import { contains, scan, unchangedOmpIndex, type Report } from "./indexer";
 import type { Catalog } from "./discovery";
 import { watchSources, type WatchDirectory } from "./watch";
 
@@ -11,6 +11,7 @@ interface SourceGroup {
 	entries: Registration[];
 	custom: boolean;
 	directories: Set<string>;
+	index?: string;
 	quiet: number;
 }
 
@@ -96,19 +97,20 @@ export function startMonitor(path: string, catalog: Catalog, onImport?: () => vo
 				continue;
 			}
 			const root = path.value;
-			// Independent database files and new or replaced directories always need inspection.
-			if (!previous.directories.has(root)) return false;
+			if (contains(directory,root) || contains(root,directory)) return false;
 			for (const [other, target] of paths) {
 				if (other === entry || target.status !== 'fulfilled') continue;
 				if (contains(root,target.value) || contains(target.value,root)) return false;
 			}
 			try {
 				const info = await stat(root);
-				if (!info.isDirectory() || !watchers.covers(root,info.ino)) return false;
+				if (root === previous.index) {
+					if (!await unchangedOmpIndex(history,entry,root,info)) return false;
+				} else if (!previous.directories.has(root) || !info.isDirectory() || !watchers.covers(root,info.ino)) return false;
 			} catch { return false; }
 			present++;
 		}
-		return present > 0 && present === previous.directories.size;
+		return previous.directories.size > 0 && present === previous.directories.size + Number(!!previous.index);
 	}
 
 	async function collect(force: boolean, changedRoots?: Changes, periodic?: Changes) {
@@ -139,6 +141,7 @@ export function startMonitor(path: string, catalog: Catalog, onImport?: () => vo
 				&& !affected(old.directories,periodic);
 			if (quiet && paths && canDefer(old) && await covered(group,old,paths)) {
 				group.directories = old.directories;
+				group.index = old.index;
 				group.quiet = old.quiet + 1;
 				for (const root of group.directories) active!.add(root);
 				next.push(previous);
@@ -157,10 +160,14 @@ export function startMonitor(path: string, catalog: Catalog, onImport?: () => vo
 					onImport = undefined;
 				}
 			} : undefined;
-			const observe = active ? (root: string, ino: number) => {
+			const observe = active ? (root: string, info: Stats) => {
+				if (!info.isDirectory()) {
+					if (item.tool === 'omp' && info.isFile()) group.index = root;
+					return;
+				}
 				directories.add(root);
 				active.add(root);
-				watchers.observe(root, ino);
+				watchers.observe(root, info.ino);
 			} : undefined;
 			const hints = selected?.length === 1 && previous.status === 'active' ? changedRoots : undefined;
 			if (await scan(history, catalog, directory, report, entries, seen, force, stopped, publish, observe, hints, paths)) {

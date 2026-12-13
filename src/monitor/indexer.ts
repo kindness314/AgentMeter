@@ -54,17 +54,17 @@ async function knownLogs(history: History, readers: Reader[], {tool,instance}: R
 }
 
 async function list(root: string, readers: Reader[], tool: string, files: Candidate[], stopped: () => boolean,
-	observe?: (root: string, ino: number) => void) {
+	observe?: (root: string, info: Stats) => void) {
 	const info = await stat(root);
 	function push(file: string, relative: string) {
 		const reader = readers.find(r => r.matches(tool, relative));
 		if (reader) files.push({ file, relative, reader });
 	}
+	if (!stopped()) observe?.(root, info);
 	if (info.isFile()) {
 		if (!forbidden.test(basename(root))) push(root, basename(root));
 		return;
 	}
-	if (info.isDirectory() && !stopped()) observe?.(root, info.ino);
 	const pending = [""];
 	while (pending.length && !stopped()) {
 		const dir = pending.pop()!;
@@ -112,6 +112,28 @@ async function walStamp(file: string) {
 	} finally { await handle.close(); }
 }
 
+function fileStamp(info: Stats) {
+	return `${info.ino}/${info.size}/${info.mtimeMs}/${info.ctimeMs}`;
+}
+
+async function databaseStamp(file: string, base: string) {
+	try { return base + await walStamp(file + "-wal"); }
+	catch (error) {
+		if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+		return base;
+	}
+}
+
+// A changed index needs the normal transcript-first scan before any historical backfill.
+const ompVersion = 'v3/';
+export async function unchangedOmpIndex(history: History, entry: Registration, file: string, info: Stats) {
+	if (entry.tool !== 'omp' || !info.isFile() || basename(file).toLowerCase() !== 'stats.db') return false;
+	const previous = history.checkpoint({tool:entry.tool, instance:entry.instance, stream:file, generation:0});
+	const base = ompVersion + fileStamp(info);
+	if (!previous?.stamp.startsWith(base)) return false;
+	return previous.stamp === await databaseStamp(file,base);
+}
+
 function sessionCutoffs(history: History, key: StreamKey) {
 	const cutoffs = new Map<string,number>();
 	return (session: string) => {
@@ -132,20 +154,14 @@ async function ingest(history: History, source: Report, item: Candidate, force: 
 	const key = { tool, instance, stream: file, generation: 0 };
 	const previous = item.checkpoint ?? history.checkpoint(key);
 	const incremental = reader.incremental && /\.jsonl$/i.test(relative);
-	let stamp = `${info.ino}/${info.size}/${info.mtimeMs}/${info.ctimeMs}`;
 	// Revisit old checkpoints once when the decoding rules change.
 	const version = (tool === 'antigravity' && /\.db$/i.test(file)) ||
 		(tool === 'dsh' && /(?:^|\/)session(?:\.v1)?\.jsonl(?:\.zstd)?$/.test(relative)) ? 'v4/' :
-		tool === 'omp' || tool === 'codex' || tool === 'claude' || tool === 'dsh' || tool === 'gemini' ? 'v3/' :
+		tool === 'omp' ? ompVersion :
+		tool === 'codex' || tool === 'claude' || tool === 'dsh' || tool === 'gemini' ? 'v3/' :
 		incremental ? 'v2/' : '';
-	stamp = version + stamp;
-	if (/\.(?:sqlite3?|db)$/i.test(file)) {
-		try {
-			stamp += await walStamp(file + "-wal");
-		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-		}
-	}
+	let stamp = version + fileStamp(info);
+	if (/\.(?:sqlite3?|db)$/i.test(file)) stamp = await databaseStamp(file,stamp);
 	if (!force && previous?.stamp === stamp) return;
 	let offset = 0;
 	if (previous) {
@@ -177,7 +193,7 @@ async function ingest(history: History, source: Report, item: Candidate, force: 
 
 export async function scan(history: History, catalog: Catalog, directory: string, report: Report, roots: Registration[],
 	seen: Set<string>, force: boolean, stopped: () => boolean, progress?: (done:number,total:number) => void,
-	observe?: (root: string, ino: number) => void, hints?: ReadonlyMap<string, Set<string> | null>,
+	observe?: (root: string, info: Stats) => void, hints?: ReadonlyMap<string, Set<string> | null>,
 	resolved?: ReadonlyMap<Registration, PromiseSettledResult<string>>) {
 	let changed = false, present = false;
 	const files: Candidate[] = [];

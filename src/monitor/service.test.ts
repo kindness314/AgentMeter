@@ -1,4 +1,5 @@
 import { test, expect, spyOn } from "bun:test";
+import { Database } from "bun:sqlite";
 import { desktopWatches } from "./watch";
 import { discover } from "./discovery";
 import { mkdirSync, mkdtempSync, writeFileSync, appendFileSync, readFileSync, readdirSync, rmSync } from "node:fs";
@@ -152,6 +153,24 @@ test('a vanished transcript leaves its neighbors readable across duplicate roots
 	} finally { await service.stop(); rmSync(root,{recursive:true}); }
 });
 
+function desktopSweeps(known:() => number) {
+	// Advance just the scheduled sweeps. Reads, watch messages and SQLite commits are real.
+	let scheduled = Promise.withResolvers<() => void>();
+	const timeout = globalThis.setTimeout;
+	const timer = spyOn(globalThis,'setTimeout').mockImplementation((callback,ms,...args) => {
+		if (ms && ms > 2900 && ms <= 3000) scheduled.resolve(() => callback(...args));
+		return timeout(callback,ms,...args);
+	});
+	async function sweep() {
+		const run = await scheduled.promise;
+		scheduled = Promise.withResolvers<() => void>();
+		run();
+		await scheduled.promise;
+		return known();
+	}
+	return {sweep,timer};
+}
+
 test('idle desktop logs reconcile a silent append, failed subscriptions and new overlapping roots', async () => {
 	const home = mkdtempSync(resolve('.tmp/idle-'));
 	const root = resolve(home,'.pi/agent/sessions');
@@ -167,20 +186,7 @@ test('idle desktop logs reconcile a silent append, failed subscriptions and new 
 	let id = 0;
 	const host = desktopWatches(message => { if (message.type === 'watch') id = message.id; });
 	const service = startMonitor(resolve(home,'db/history.db'),catalog,undefined,undefined,host.listen);
-	// Advance just the scheduled sweeps. Reads, watch messages and SQLite commits are real.
-	let scheduled = Promise.withResolvers<() => void>();
-	const timeout = globalThis.setTimeout;
-	const timer = spyOn(globalThis,'setTimeout').mockImplementation((callback,ms,...args) => {
-		if (ms && ms > 2900 && ms <= 3000) scheduled.resolve(() => callback(...args));
-		return timeout(callback,ms,...args);
-	});
-	async function sweep() {
-		const run = await scheduled.promise;
-		scheduled = Promise.withResolvers<() => void>();
-		run();
-		await scheduled.promise;
-		return service.snapshot().known;
-	}
+	const {sweep,timer} = desktopSweeps(() => service.snapshot().known);
 	try {
 		await service.refresh();
 		await sweep();
@@ -204,6 +210,68 @@ test('idle desktop logs reconcile a silent append, failed subscriptions and new 
 		expect(await sweep()).toBe(4);
 		await service.refresh(true);
 		expect(service.snapshot().total).toBe(4);
+	} finally {
+		timer.mockRestore();
+		await service.stop();
+		rmSync(home,{recursive:true});
+	}
+});
+
+test('idle desktop OMP scans silent logs alongside WAL backfill on the next sweep', async () => {
+	const home = mkdtempSync(resolve('.tmp/idle-omp-'));
+	const root = resolve(home,'.omp/agent/sessions');
+	const file = resolve(root,'live.jsonl');
+	const timestamp = 1700000000000;
+	const entry = (id:string,input:number) => JSON.stringify({type:'message',id,timestamp,
+		message:{role:'assistant',usage:{input,output:2}}}) + '\n';
+	mkdirSync(root,{recursive:true});
+	writeFileSync(file,JSON.stringify({type:'session',id:'live',timestamp}) + '\n' + entry('seed',1));
+	const db = new Database(resolve(home,'.omp/stats.db'));
+	const host = desktopWatches(() => {});
+	const service = startMonitor(resolve(home,'db/history.db'),discover(home),undefined,undefined,host.listen);
+	const {sweep,timer} = desktopSweeps(() => service.snapshot().known);
+	try {
+		db.exec(`PRAGMA journal_mode=WAL;
+			CREATE TABLE messages(session_file TEXT,entry_id TEXT,timestamp INTEGER,input_tokens INTEGER,output_tokens INTEGER,total_tokens INTEGER)`);
+		await service.refresh();
+		expect(service.snapshot()).toMatchObject({known:1,total:3});
+		await sweep();
+		await sweep();
+		const silent = resolve(root,'renamed.jsonl');
+		writeFileSync(silent,JSON.stringify({type:'session',id:'new-session',timestamp}) + '\n' + entry('silent',3));
+		expect(await sweep()).toBe(1);
+		db.run('INSERT INTO messages VALUES (?,?,?,6,4,10),(?,?,?,3,2,5)',
+			['old.jsonl','history',timestamp,silent,'index-id',timestamp]);
+		expect(await sweep()).toBe(3);
+		expect(service.snapshot().total).toBe(18);
+		expect(service.events().filter(row=>row.kind==='usage').map(row=>row.id).sort()).toEqual(['history','seed','silent']);
+		expect(await service.rebuild()).toBe(true);
+		expect(service.snapshot()).toMatchObject({known:3,total:18});
+	} finally {
+		timer.mockRestore();
+		await service.stop();
+		db.close();
+		rmSync(home,{recursive:true});
+	}
+});
+
+test('removing the only OMP index updates an empty watched folder on the next sweep', async () => {
+	const home = mkdtempSync(resolve('.tmp/idle-omp-'));
+	mkdirSync(resolve(home,'.omp/agent/sessions'),{recursive:true});
+	const path = resolve(home,'.omp/stats.db');
+	const db = new Database(path);
+	db.exec('CREATE TABLE messages(session_file TEXT,entry_id TEXT,timestamp INTEGER,input_tokens INTEGER,output_tokens INTEGER)');
+	db.close();
+	const service = startMonitor(resolve(home,'db/history.db'),discover(home),undefined,undefined,desktopWatches(() => {}).listen);
+	const {sweep,timer} = desktopSweeps(() => service.snapshot().known);
+	try {
+		await service.refresh();
+		await sweep();
+		await sweep();
+		expect(service.snapshot().status).toBe('active');
+		rmSync(path);
+		await sweep();
+		expect(service.snapshot().status).toBe('empty');
 	} finally {
 		timer.mockRestore();
 		await service.stop();
