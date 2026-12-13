@@ -1,5 +1,20 @@
 import { expect, test } from 'bun:test';
 const { place, drop, summarize } = require('./monitor-hud.cjs');
+const { glassRect } = require('./monitor-glass.cjs');
+
+test('glass follows the largest physical overlap and clips only the refracting layer', () => {
+	const displays = [{id:1,scale:1.5, bounds:{x:-1920,y:-320,width:1921,height:1080}},
+		{id:2,scale:1, bounds:{x:0,y:0,width:1920,height:1080}}];
+	expect(glassRect({x:-300,y:20,width:410,height:300},displays)).toEqual({x:-300,y:20,width:300,height:300,dpr:1.5,id:1});
+	expect(glassRect({x:-10,y:20,width:410,height:300},displays)).toEqual({x:0,y:20,width:400,height:300,dpr:1,id:2});
+	expect(glassRect({x:-350,y:20,width:310,height:300},displays.slice(1))).toBeNull();
+	expect(glassRect({x:1800,y:1000,width:410,height:300},displays)).toEqual({x:1800,y:1000,width:120,height:80,dpr:1,id:2});
+});
+
+test('stacked displays clip a rounded pixel at the lower edge', () => {
+	const displays = [{id:3,scale:1.25,bounds:{x:0,y:-900,width:1600,height:901}}, {id:4,scale:2,bounds:{x:0,y:0,width:2560,height:1440}}];
+	expect(glassRect({x:500,y:-200,width:300,height:210},displays)).toEqual({x:500,y:-200,width:300,height:200,dpr:1.25,id:3});
+});
 const left = { x: -1280, y: -200, width: 1280, height: 720 };
 const primary = { x: 0, y: 40, width: 1920, height: 1040 };
 const size = { width: 320, height: 360 };

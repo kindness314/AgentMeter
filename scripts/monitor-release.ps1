@@ -17,7 +17,7 @@ $runtime = @(
     'vk_swiftshader_icd.json', 'vulkan-1.dll'
 )
 $desktop = @('monitor.cjs', 'monitor-app.cjs', 'monitor-lifetime.cjs', 'monitor-preload.cjs',
-    'monitor-hud.cjs', 'monitor-hud-preload.cjs')
+    'monitor-hud.cjs', 'monitor-hud-preload.cjs', 'monitor-glass.cjs')
 $web = @('monitor.html', 'monitor.css', 'monitor.js', 'analytics.js', 'monitor-panel.js',
     'monitor-hud.html', 'monitor-hud.css', 'monitor-hud.js')
 Push-Location -LiteralPath $root
@@ -27,6 +27,18 @@ try {
     foreach ($dir in @("$app\.tmp", "$app\desktop", "$app\web", "$payload\locales")) {
         [void][IO.Directory]::CreateDirectory($dir)
     }
+    $glass = '@hicccc77\electron-liquid-glass'
+    foreach ($module in @($glass, 'node-gyp-build')) {
+        $dest = "$app\node_modules\$module"
+        [void][IO.Directory]::CreateDirectory($dest)
+        foreach ($file in @('index.js','package.json','LICENSE')) {
+            Copy-Item -LiteralPath "$root\node_modules\$module\$file" $dest
+        }
+    }
+    Copy-Item -LiteralPath "$root\node_modules\node-gyp-build\node-gyp-build.js" "$app\node_modules\node-gyp-build"
+    $native = "$glass\prebuilds\win32-x64"
+    [void][IO.Directory]::CreateDirectory("$app\node_modules\$native")
+    Copy-Item -LiteralPath "$root\node_modules\$native\@hicccc77+electron-liquid-glass.node" "$app\node_modules\$native"
     foreach ($file in $runtime) { Copy-Item -LiteralPath "$dist\$file" $payload }
     Copy-Item -LiteralPath "$dist\electron.exe" "$payload\OmpSeeMonitor.exe"
     Copy-Item -LiteralPath "$dist\electron_wer.dll" "$payload\OmpSeeMonitor_wer.dll"

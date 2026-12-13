@@ -35,6 +35,7 @@ function render() {
 	const summary = current || data;
 	const tiny = !quick && mode === 0;
 	document.body.className = quick ? 'quick' : ['tiny','standard','expanded'][mode];
+	document.body.dataset.glass = data.glass ?? '';
 	$('restore').hidden = quick || !docked;
 	document.querySelector('main').hidden = !quick && docked;
 	$('restore').textContent = `今日\n${number(data.total)}`;

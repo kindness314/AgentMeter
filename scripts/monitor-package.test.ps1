@@ -34,6 +34,8 @@ function Test-Launch([int] $expected) {
         $worker = Get-CimInstance Win32_Process -Filter "ParentProcessId=$($p.Id) AND Name='monitor-worker.exe'"
         if (@($worker).Count -ne 1) { throw 'Expected a single owned worker' }
         $process = Get-Process -Id $worker.ProcessId
+        $native = $p.Modules | Where-Object { $_.ModuleName -eq '@hicccc77+electron-liquid-glass.node' }
+        if (!$native -or !$native.FileName.StartsWith("$target\current\resources\app\node_modules\")) { throw 'Packaged native glass did not load locally' }
         $cpu = $process.CPU
         $process.WaitForExit(1000) | Out-Null
         $process.Refresh()
@@ -64,6 +66,8 @@ try {
 {"type":"message","id":"u","timestamp":"2026-01-01T00:01:00Z","message":{"role":"assistant","usage":{"input":10,"output":7}}}
 '@
     [IO.File]::WriteAllText("$inputDir\session.jsonl", $sample + "`n")
+    [void][IO.Directory]::CreateDirectory("$data\history")
+    [IO.File]::WriteAllText("$data\history\desktop.json", '{"hud":true,"hudPosition":{"x":0.5,"y":0.5}}')
     Test-Launch 17
     Remove-Item -LiteralPath "$inputDir\session.jsonl"
     Install-LocalPackage

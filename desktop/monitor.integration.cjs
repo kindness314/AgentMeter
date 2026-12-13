@@ -20,7 +20,7 @@ async function run() {
 		for (const script of ["monitor-smoke.cjs", "monitor-launch-check.cjs"]) {
 			const env = { ...process.env, APPDATA: root, LOCALAPPDATA: root, USERPROFILE: root, HOME: root, TEMP: root, TMP: root };
 			if (script === "monitor-launch-check.cjs") env.PATH = root;
-			const child = spawn(electron, [path.join(__dirname, script), path.basename(root)], { env, timeout: 30000, stdio: "inherit" });
+			const child = spawn(electron, [path.join(__dirname, script), path.basename(root)], { env, timeout: 50000, stdio: "inherit" });
 			const [code] = await once(child, "close");
 			assert.equal(code, 0, script);
 		}
@@ -43,7 +43,12 @@ async function run() {
 		assert.equal(connections, 0);
 	} finally {
 		server.close();
-		fs.rmSync(root, { recursive: true, maxRetries: 3 });
+		// The native save dialog may launch an IME that owns LocalLow files beyond app exit.
+		for (const item of fs.readdirSync(root)) {
+			if (item.toLowerCase() !== 'appdata') fs.rmSync(path.join(root,item), {recursive:true,maxRetries:3});
+		}
+		if (!fs.readdirSync(root).length) fs.rmdirSync(root);
+		else console.log('Retained external input-method data in',root);
 	}
 }
 run().catch(error => { console.error(error); process.exitCode = 1; });

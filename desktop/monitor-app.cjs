@@ -132,9 +132,9 @@ async function startDesktop(directory, command = file => [worker, file]) {
 			if (selected.canceled || !selected.filePaths.length) return false;
 			return connection.request("add", { tool, root: selected.filePaths[0] });
 		});
-		handle("copy", text => {
+		handle("copy", async text => {
 			if (typeof text !== "string") return false;
-			clipboard.writeText(text);
+			await clipboard.writeText(text);
 			return true;
 		});
 		handle("save", async (format, text) => {

@@ -2,6 +2,8 @@
 * { box-sizing:border-box; user-select:none; }
 [hidden] { display:none !important; }
 body { margin:0; height:100vh; overflow:hidden; border:1px solid #ffffff45; border-radius:16px; background:linear-gradient(135deg,#213932cf,#101b1ada 65%); box-shadow:inset 0 1px #ffffff18; }
+body[data-glass='dark'] { background:linear-gradient(135deg,#244a3c61,#091a198c); text-shadow:0 1px 3px #000; }
+body[data-glass='bright'] { background:linear-gradient(135deg,#17362eb5,#071c1bbd); }
 main { height:100%; display:flex; flex-direction:column; padding:9px 12px; }
 header,section,footer,#rows>div { display:flex; align-items:center; justify-content:space-between; gap:4px; }
 header { color:#deede8; }

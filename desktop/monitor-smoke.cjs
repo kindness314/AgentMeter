@@ -53,18 +53,94 @@ async function run() {
 	for (const tab of ["sessions", "stats", "errors", "evaluation", "reports", "settings"]) {
 		await click(`[data-tab="${tab}"]`);
 		assert.equal(await evaluate('document.body.dataset.page'), tab);
-		if (tab === "reports") assert.equal(await evaluate('document.querySelector("#format").options.length'), 3);
+		if (tab === "reports") {
+			assert.equal(await evaluate('document.querySelector("#format").options.length'), 3);
+			const {clipboard} = require('electron');
+			if (!(await clipboard.read()).length) {
+				await click('#copy');
+				await shown(/报告已复制/);
+				const text = await clipboard.readText();
+				if (text.includes('codex') && await clipboard.readText() === text) clipboard.clear();
+				assert.ok(text.includes('codex'));
+				console.log('Report clipboard verified');
+			} else console.log('Preserved existing clipboard');
+			const destination = path.join(workspace,'合成报告.json');
+			await evaluate(`const formatSelect = document.getElementById('format'); formatSelect.value='json'; formatSelect.dispatchEvent(new Event('change'))`);
+			const submit = require('node:util').promisify(require('node:child_process').execFile);
+			const save = submit('powershell.exe',['-NoProfile','-ExecutionPolicy','Bypass','-File',path.resolve(__dirname,'../scripts/monitor-save.test.ps1'),
+				String(process.pid),String(desktop.win.getNativeWindowHandle().readBigUInt64LE()),destination],{timeout:12000,windowsHide:true});
+			await Promise.all([save,click('#save')]);
+			await shown(/报告已导出/);
+			assert.equal(JSON.parse(fs.readFileSync(destination,'utf8')).totals.total,12);
+			console.log('Native save dialog and exported total verified');
+		}
 	}
 	async function surface(kind) {
 		for (let i = 0; i < 50; i++) {
-			const win = BrowserWindow.getAllWindows().find(w => w !== desktop.win && w.isVisible() && !w.webContents.isLoading());
+			const win = BrowserWindow.getAllWindows().find(w => w !== desktop.win && !backgrounds.includes(w) && w.isVisible() && !w.webContents.isLoading());
 			if (win && await win.webContents.executeJavaScript(`document.body.classList.contains('${kind}') && !!document.querySelector('#tool-codex')`)) return win;
 			await delay(100);
 		}
+		for (const win of BrowserWindow.getAllWindows()) if (!backgrounds.includes(win) && win !== desktop.win) console.log('Surface state',win.isVisible(),await win.webContents.executeJavaScript('[document.hidden, document.body.className,document.body.innerText]'));
 		throw new Error(`No visible ${kind} window`);
 	}
+	const {screen} = require('electron');
+	console.log('Display scales',screen.getAllDisplays().map(d => d.scaleFactor));
+	const primary = screen.getPrimaryDisplay();
+	const displays = [primary,...screen.getAllDisplays().filter(d => d.id !== primary.id)];
+	const backgrounds = await Promise.all(displays.map(async ({workArea}) => {
+		const win = new BrowserWindow({x:workArea.x+30,y:workArea.y+50,width:workArea.width-60,height:workArea.height-100,frame:false,show:false});
+		await win.loadURL('data:text/html,' + encodeURIComponent(`<style>
+			body {margin:0; background:linear-gradient(to right,white 50%,black 50%)}
+			@keyframes pulse {from {opacity:0.02} to {opacity:0.08}}
+			div {height:100vh; background:gray; animation:pulse 0.5s infinite alternate}
+		</style><div></div>`));
+		win.showInactive();
+		return win;
+	}));
+	let background = backgrounds[0];
 	await click('#toggle-hud');
 	const hud = await surface('standard');
+	function backdrop(color) {
+		const {x,y,width,height} = background.getBounds();
+		hud.setPosition(x + Math.round(width*(color === 'white' ? 0.25 : 0.75)-165),y + Math.round((height-318)/2));
+		hud.moveTop();
+	}
+	for (const win of backgrounds) win.setAlwaysOnTop(true,'floating');
+	hud.setAlwaysOnTop(true,'screen-saver');
+	background.moveTop();
+	backdrop('white');
+	async function glassState(expected) {
+		const state = () => hud.webContents.executeJavaScript('document.body.dataset.glass');
+		for (let i=0; i<50 && await state() !== expected; i++) await delay(50);
+		if (await state() !== expected) console.log('Native state',await hud.webContents.executeJavaScript('surface.read().then(r=>r.glass)'),hud.getBounds(),background.getBounds());
+		assert.equal(await state(),expected);
+	}
+	await glassState('bright');
+	backdrop('black');
+	await glassState('dark');
+	const original = hud.getBounds();
+	for (let i=1; i<displays.length; i++) {
+		const display = displays[i];
+		background = backgrounds[i];
+		background.focus();
+		background.moveTop();
+		backdrop('white');
+		await glassState('bright');
+		assert.equal(screen.getDisplayMatching(hud.getBounds()).id,display.id);
+		backdrop('black');
+		await glassState('dark');
+		console.log('Secondary display native response verified');
+	}
+	background = backgrounds[0];
+	hud.setBounds(original);
+	for (const mode of ['expanded','tiny','standard']) {
+		await hud.webContents.executeJavaScript('document.querySelector("#mode").click()');
+		await surface(mode);
+		assert.equal(await hud.webContents.executeJavaScript('document.body.scrollWidth <= innerWidth'),true);
+	}
+	fs.writeFileSync(path.resolve(__dirname,'../.tmp/monitor-hud.png'),(await hud.webContents.capturePage()).toPNG());
+	console.log('Native glass bright/dark response and three modes verified');
 	assert.match(await hud.webContents.executeJavaScript('document.body.innerText'), /12 Token/);
 	await hud.webContents.executeJavaScript('document.querySelector("#dock").click()');
 	const docked = () => hud.webContents.executeJavaScript('!document.querySelector("#restore").hidden && document.querySelector("main").hidden');
@@ -73,6 +149,17 @@ async function run() {
 	await hud.webContents.executeJavaScript('document.querySelector("#restore").click()');
 	for (let i = 0; i < 30 && await docked(); i++) await delay(50);
 	assert.ok(!await docked() && hud.getBounds().width > 250);
+	await click('#toggle-hud');
+	for (let i=0; i<40 && hud.isVisible(); i++) await delay(50);
+	assert.equal(hud.isVisible(),false);
+	for (let i=0; i<40 && await evaluate('document.getElementById("toggle-hud").disabled'); i++) await delay(50);
+	background.moveTop();
+	await click('#toggle-hud');
+	for (let i=0; i<40 && !hud.isVisible(); i++) await delay(50);
+	assert.equal(hud.isVisible(),true);
+	backdrop('white');
+	await glassState('bright');
+	for (const win of backgrounds) win.destroy();
 	await click('#toggle-hud');
 	for (let i = 0; i < 30 && await evaluate('document.getElementById("toggle-quick").disabled'); i++) await delay(50);
 	await click('#toggle-quick');

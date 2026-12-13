@@ -1,4 +1,5 @@
 const path = require('node:path');
+const { attachGlass } = require('./monitor-glass.cjs');
 const { pathToFileURL } = require('node:url');
 const tools = ['omp','codex','claude','opencode','gemini','cursor','antigravity','pi','dsh'];
 const modes = [{width: 286,height: 134}, {width: 330,height: 318}, {width: 378,height: 476}];
@@ -44,7 +45,7 @@ function createSurfaces({snapshot,events,open,settings,save}) {
 	const {BrowserWindow,ipcMain,screen} = require('electron');
 	const file = path.join(__dirname,'../web/monitor-hud.html');
 	const url = pathToFileURL(file).href;
-	let hud, quick, drag, cache, pending;
+	let hud, quick, drag, cache, pending, lens;
 	let mode = [0,1,2].includes(settings.hudMode) ? settings.hudMode : 1;
 	let position = settings.hudPosition;
 	if (!Number.isFinite(position?.x) || !Number.isFinite(position?.y)) position = {x:0.96,y:0.1,side:null};
@@ -70,7 +71,6 @@ function createSurfaces({snapshot,events,open,settings,save}) {
 		const win = new BrowserWindow({...rect,frame:false,transparent:true,alwaysOnTop:true,skipTaskbar:true,
 			resizable:false,maximizable:false,fullscreenable:false,show:false,hasShadow:false,
 			webPreferences:{sandbox:true,contextIsolation:true,nodeIntegration:false,preload:path.join(__dirname,'monitor-hud-preload.cjs')}});
-		if (process.platform === 'win32') win.setBackgroundMaterial('acrylic');
 		win.webContents.setWindowOpenHandler(() => ({action:'deny'}));
 		win.webContents.on('will-navigate', e => e.preventDefault());
 		win.on('close', e => {
@@ -81,9 +81,15 @@ function createSurfaces({snapshot,events,open,settings,save}) {
 		return win;
 	}
 	function showHud() {
-		hud ??= make(bounds());
+		if (!hud) {
+			hud = make(bounds());
+			lens = attachGlass(hud,screen,() => !!drag);
+			if (!lens && process.platform === 'win32') hud.setBackgroundMaterial('acrylic');
+		}
 		hud.setBounds(bounds());
 		hud.showInactive();
+		lens?.sync();
+		hud.webContents.send('surface:refresh');
 	}
 	function toggleHud() {
 		settings.hud = !settings.hud;
@@ -102,6 +108,7 @@ function createSurfaces({snapshot,events,open,settings,save}) {
 		if (!settings.quick) return false;
 		if (!quick) {
 			quick = make(quickBounds());
+			if (process.platform === 'win32') quick.setBackgroundMaterial('acrylic');
 			quick.on('blur', () => quick?.hide());
 		} else {
 			quick.setBounds(quickBounds());
@@ -119,7 +126,7 @@ function createSurfaces({snapshot,events,open,settings,save}) {
 		const win = sender(event);
 		if (!win) return;
 		pending ??= today().finally(() => { pending = null; });
-		return {...await pending,quick:win === quick,mode,docked:!!position.side};
+		return {...await pending,quick:win === quick,mode,docked:!!position.side,glass:win === hud ? lens?.state() : null};
 	});
 	function command(event,action,value) {
 		const win = sender(event);
@@ -151,6 +158,7 @@ function createSurfaces({snapshot,events,open,settings,save}) {
 			} else return;
 			settings.hudPosition = position;
 			hud.setBounds(bounds());
+			lens?.sync();
 			hud.webContents.send('surface:refresh');
 			save();
 		}
@@ -158,6 +166,7 @@ function createSurfaces({snapshot,events,open,settings,save}) {
 	ipcMain.on('surface:command',command);
 	function reposition() {
 		if (!drag && hud?.isVisible()) hud.setBounds(bounds());
+		lens?.sync(true);
 		if (quick?.isVisible()) quick.setBounds(quickBounds());
 	}
 	const changes = ['display-added','display-removed','display-metrics-changed'];
@@ -167,6 +176,8 @@ function createSurfaces({snapshot,events,open,settings,save}) {
 		for (const name of changes) screen.off(name,reposition);
 		ipcMain.removeHandler('surface:read');
 		ipcMain.off('surface:command',command);
+		lens?.release();
+		if (lens) require('@hicccc77/electron-liquid-glass').shutdown();
 		hud?.destroy();
 		quick?.destroy();
 	}};
