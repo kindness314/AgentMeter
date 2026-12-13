@@ -62,17 +62,27 @@ function dateLabel(d, bucket) {
 	return `${day} ${pad(d.getHours())}:00 ${offset < 0 ? '-' : '+'}${pad(Math.floor(Math.abs(offset) / 60))}:${pad(Math.abs(offset) % 60)}`;
 }
 
+// Use the adapter's input convention. Missing counters cannot establish a cache miss.
+const separateCache = new Set(['omp','pi','claude','opencode','antigravity','dsh']);
+function cacheInput(row) {
+	if (row.kind !== 'usage' || row.cacheRead == null || row.input == null) return 0;
+	if (row.tool === 'codex' || row.tool === 'gemini') return row.cacheRead <= row.input ? row.input : 0;
+	if (row.cacheWrite == null || !separateCache.has(row.tool)) return 0;
+	return row.input + row.cacheRead + row.cacheWrite;
+}
+
 function accumulator(from, to = endOfTime) {
 	return {
 		from, to, seen: new Set(), output: 0, milliseconds: 0, stats: {
 			count: 0, known: 0, total: null, input: null, output: null, cacheRead: null, cacheWrite: null,
+			cacheSamples: 0, cacheSampleRead: null, cacheSampleInput: null,
 			requests: 0, active: 0, failed: 0, sessions: 0, children: 0, newSessions: 0, unknownSessions: 0,
 			speed: null, errorRate: null, errorCount: 0, recovered: 0, finalFailures: 0, unresolved: 0, costs: [], unpriced: 0,
 		},
 	};
 }
 
-function add(target, row, session, outcome, status = session.status) {
+function add(target, row, session, outcome, promptTokens, status = session.status) {
 	const s = target.stats;
 	if (!target.seen.has(session)) {
 		target.seen.add(session);
@@ -98,6 +108,11 @@ function add(target, row, session, outcome, status = session.status) {
 	if (row.total != null) s.known++;
 	// Source totals already encode each adapter's cache and reasoning conventions.
 	for (const field of measures) if (row[field] != null) s[field] = (s[field] ?? 0) + row[field];
+	if (promptTokens > 0) {
+		s.cacheSamples++;
+		s.cacheSampleRead = (s.cacheSampleRead ?? 0) + row.cacheRead;
+		s.cacheSampleInput = (s.cacheSampleInput ?? 0) + promptTokens;
+	}
 	if (row.output != null && row.durationMs > 0) {
 		target.output += row.output;
 		target.milliseconds += row.durationMs;
@@ -417,12 +432,13 @@ function select(index, options, mode) {
 		if (!matches) continue;
 		const evidence = outcomes.get(row);
 		const outcome = evidence?.kind === 'usage' ? 'recovered' : evidence?.kind === 'failed' ? 'failed' : 'unknown';
-		add(total, row, session, outcome);
+		const promptTokens = cacheInput(row);
+		add(total, row, session, outcome, promptTokens);
 		if (totalsOnly) continue;
 		eventCount++;
 		const key = field(row, session, groupBy);
 		if (!groups.has(key)) groups.set(key, accumulator(from));
-		add(groups.get(key), row, session, outcome);
+		add(groups.get(key), row, session, outcome, promptTokens);
 		if (!point) {
 			if (hour) {
 				const start = row.time - (hour.getMinutes() * 60000 + hour.getSeconds() * 1000 + hour.getMilliseconds());
@@ -433,26 +449,27 @@ function select(index, options, mode) {
 			}
 			trend.set(date, point);
 		}
-		add(point, row, session, outcome, stateAtBucket.get(session)?.kind ?? 'unknown');
+		add(point, row, session, outcome, promptTokens, stateAtBucket.get(session)?.kind ?? 'unknown');
 		if (detail) {
 			events.push(row);
 			if (row.kind === 'error' || row.kind === 'tool_error') {
 				errors.push({ ...row, recovered: outcome === 'recovered', outcome, evidenceTime: evidence?.time ?? null });
 			}
 			if (!sessions.has(session)) sessions.set(session, accumulator(from));
-			add(sessions.get(session), row, session, outcome);
+			add(sessions.get(session), row, session, outcome, promptTokens);
 		}
 	}
-	if (totalsOnly) return total.stats;
-	if (live) index.rollup = { bucket, length:candidates.length, total, groups, trend, sessions, stateAtBucket, events, errors };
 	// A later append must not mutate an already displayed report or its currency amounts.
 	function snapshot({stats}, fields) {
-		const result = { ...fields, ...stats };
+		const result = live || fields ? { ...fields, ...stats } : stats;
 		if (live) result.costs = stats.costs.map(cost => ({...cost}));
+		result.cacheReadRate = stats.cacheSampleInput ? stats.cacheSampleRead / stats.cacheSampleInput : null;
 		return result;
 	}
+	if (totalsOnly) return snapshot(total);
+	if (live) index.rollup = { bucket, length:candidates.length, total, groups, trend, sessions, stateAtBucket, events, errors };
 	const series = map => Array.from(map, ([key, value]) => snapshot(value, {key}));
-	const result = { totals: live ? snapshot(total) : total.stats, groups: series(groups), trend: series(trend) };
+	const result = { totals: snapshot(total), groups: series(groups), trend: series(trend) };
 	if (!detail) result.eventCount = eventCount;
 	else {
 		result.events = events;
@@ -501,7 +518,8 @@ function evaluate({ totals, events, sessions }, from) {
 		{ title: '请求活跃时长', detail: `${timed ? (busyMs / 1000).toFixed(1) + ' 秒' : unknown}，按结束时间和耗时合并重叠区间，覆盖 ${timed}/${totals.requests} 次尝试` },
 		{ title: '重试率', detail: `同一会话重复请求标识的额外尝试 ${ratio(retries, identified)}，已知尝试编号去重，缺少请求标识 ${missingRequest} 条` },
 		{ title: '请求错误率', detail: `错误尝试占用量和错误记录 ${ratio(totals.errorCount, totals.requests)}，恢复 ${totals.recovered}，确认失败 ${totals.finalFailures}，结果未知 ${totals.unresolved}` },
-		{ title: '缓存读取', detail: `有缓存读取的用量记录占已知记录 ${ratio(cached, cacheSamples)}，缺失 ${totals.count - cacheSamples} 条` },
+		{ title: '缓存读取占比', detail: `从缓存读取的 Token 占完整输入 ${totals.cacheSamples ? ratio(totals.cacheSampleRead, totals.cacheSampleInput) : unknown}，覆盖 ${totals.cacheSamples}/${totals.count} 条用量记录` },
+		{ title: '缓存读取频率', detail: `有缓存读取的用量记录占已知记录 ${ratio(cached, cacheSamples)}，缺失 ${totals.count - cacheSamples} 条` },
 		{ title: '工具失败率', detail: `工具错误占工具结果 ${ratio(toolFailures, tools)}` },
 		{ title: '输出速度', detail: `${totals.speed == null ? unknown : totals.speed.toFixed(2) + ' Token/秒'}，已知输出总数除以对应耗时，覆盖 ${speedSamples}/${totals.count} 条` },
 		{ title: '子任务占比', detail: `子任务占类型已知的会话 ${ratio(totals.children, totals.sessions + totals.children)}，未知 ${totals.unknownSessions} 个` },
@@ -535,6 +553,7 @@ const columns = {
 	requests: '请求尝试', errorCount: '请求错误', recovered: '恢复', finalFailures: '确认失败', unresolved: '结果未知', errorRate: '错误率（比例）',
 	active: '活跃', failed: '异常', sessions: '主会话', children: '子任务', newSessions: '新主会话', unknownSessions: '类型未知',
 	speed: '输出 Token/秒', unpriced: '费用未覆盖', costs: '分币种费用',
+	cacheSamples: '缓存占比样本数', cacheSampleRead: '样本缓存读取 Token', cacheSampleInput: '样本完整输入 Token', cacheReadRate: '缓存读取占比（比例）',
 };
 
 export function report(result, format) {

@@ -128,11 +128,21 @@ function amounts(stats, type) {
 		.map(cost => `${cost.currency ?? '未知币种'} ${money.format(cost.amount)}`).join(' · ');
 	return text || '—';
 }
+const cacheTitle = '缓存读取占比';
+function cacheCell(stats) {
+	const value = rate(stats.cacheReadRate);
+	return numeric(stats.cacheSamples && stats.cacheSamples < stats.count ? `${value}（${stats.cacheSamples}/${stats.count} 条）` : value);
+}
+function cacheNote(stats) {
+	if (!stats.cacheSamples) return note('没有可计算占比的记录。需要完整的输入和缓存数据，且输入总量大于零。');
+	return note(`占比覆盖 ${num(stats.cacheSamples)} / ${num(stats.count)} 条用量记录。完整输入 ${num(stats.cacheSampleInput)} Token，其中 ${num(stats.cacheSampleRead)} Token 来自缓存。`);
+}
 const costHeaders = [...Object.values(labels.amountType), '未计价记录'];
 const costCells = stats => [...Object.keys(labels.amountType).map(type => numeric(amounts(stats, type))), numeric(num(stats.unpriced))];
 export function breakdown(stats) {
 	return el('section', '', heading('用量与费用'),
-		pairs(measures.slice(2).map(([key, title]) => [title, num(stats[key])]), 'metrics compact'),
+		pairs([...measures.slice(2).map(([key, title]) => [title, num(stats[key])]), [cacheTitle, rate(stats.cacheReadRate)]], 'metrics compact'),
+		cacheNote(stats),
 		table('费用明细', costHeaders, [costCells(stats)]),
 		note('总量遵循来源计量口径，缓存读写单列。不同币种与费用类型分别展示。'));
 }
@@ -142,8 +152,8 @@ export function comparison(result) {
 	const { comparisonRange, compare } = result.metadata;
 	const title = compare === 'year' ? '上年同期' : '上一周期';
 	return el('section', '', heading(title), note(`${time(comparisonRange.from)} 至 ${time(comparisonRange.to - 1)}`),
-		table('区间对比', ['区间', 'Token 总量', '请求', '主会话', '子任务', '请求错误率', ...costHeaders],
-			[result.totals, previous].map((stats, i) => [i ? title : '当前区间', ...[stats.total, stats.requests, stats.sessions, stats.children].map(v => numeric(num(v))), numeric(rate(stats.errorRate)), ...costCells(stats)])));
+		table('区间对比', ['区间', 'Token 总量', '请求', '主会话', '子任务', '请求错误率', cacheTitle, ...costHeaders],
+			[result.totals, previous].map((stats, i) => [i ? title : '当前区间', ...[stats.total, stats.requests, stats.sessions, stats.children].map(v => numeric(num(v))), numeric(rate(stats.errorRate)), cacheCell(stats), ...costCells(stats)])));
 }
 function timeline(rows) {
 	const root = el('div', 'timeline');
@@ -197,8 +207,8 @@ export function trend(result, change) {
 	else section.append(note(result.totals.known ? '已知用量为零。' : '当前范围没有已知用量。'));
 	const details = el('details', '', el('summary', '', '查看各时段明细'));
 	details.ontoggle = () => {
-		if (details.open && details.childElementCount === 1) details.append(list('时段明细', ['时段', ...measures.map(([, label]) => label), ...costHeaders], rows,
-			row => [row.key, ...measures.map(([key]) => numeric(num(row[key]))), ...costCells(row)]));
+		if (details.open && details.childElementCount === 1) details.append(list('时段明细', ['时段', ...measures.map(([, label]) => label), cacheTitle, ...costHeaders], rows,
+			row => [row.key, ...measures.map(([key]) => numeric(num(row[key]))), cacheCell(row), ...costCells(row)]));
 	};
 	section.append(details);
 	return section;
@@ -206,14 +216,14 @@ export function trend(result, change) {
 export function groups(result, full, change, drill) {
 	const key = result.metadata.groupBy;
 	const headers = [dimensions[key], 'Token 总量', '请求', '主会话', '子任务', '用量覆盖', '请求错误率'];
-	if (full) headers.push(...measures.slice(2).map(([, label]) => label), ...costHeaders);
+	if (full) headers.push(...measures.slice(2).map(([, label]) => label), cacheTitle, ...costHeaders);
 	return el('section', '', heading('分组明细', control('groupBy', '分组依据', dimensions, key, change)),
 		list('分组明细', headers, result.groups, row => {
 			const link = button(display(key, row.key), () => drill(key, row.key), 'link clip');
 			link.title = `查看会话 · ${link.textContent}`;
 			link.dataset.group = row.key;
 			const cells = [link, numeric(num(row.total)), numeric(num(row.requests)), numeric(num(row.sessions)), numeric(num(row.children)), numeric(coverage(row)), numeric(rate(row.errorRate))];
-			if (full) cells.push(...measures.slice(2).map(([field]) => numeric(num(row[field]))), ...costCells(row));
+			if (full) cells.push(...measures.slice(2).map(([field]) => numeric(num(row[field]))), cacheCell(row), ...costCells(row));
 			return cells;
 		}));
 }
@@ -261,6 +271,7 @@ export function sessionDetails(row, rows, expand) {
 		['会话', row.session], ['工具', display('tool', row.tool)], ['实例', row.instance], ['项目', row.project ?? '未知'],
 		['类型', display('sessionType', row.sessionType)], ['父会话', row.parent ?? '—'], ['状态', state('status', row.status)], ['状态证据时间', time(row.statusTime)],
 		['首次记录', time(row.startTime)], ['最后活动', time(row.lastTime)], ['Token 总量', num(row.total)], ['请求', num(row.requests)],
+		[cacheTitle, rate(row.cacheReadRate)], ['占比样本', `${num(row.cacheSamples)} / ${num(row.count)} 条`],
 	]), heading(expand ? '匹配的事件' : '全部会话事件', expand ? button('查看完整会话', expand) : ''), events(rows));
 }
 function openEvent(row) {

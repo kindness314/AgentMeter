@@ -330,6 +330,61 @@ test('filtered status evidence follows local hours across half-hour DST changes 
 	}
 });
 
+test('cache share weights input tokens and respects inclusive and separate source counters', () => {
+	const rows = [row(1,{tool:'codex',input:900,cacheRead:810,output:500,total:1400}),
+		row(2,{tool:'gemini',input:100,cacheRead:10,total:160}),
+		row(3,{tool:'claude',input:20,cacheRead:30,cacheWrite:50,total:105}),
+		row(4,{input:100,cacheRead:0,cacheWrite:0,total:120}),
+		row(5,{kind:'error',input:100,cacheRead:100,cacheWrite:0})];
+	const result = analyze(rows);
+	expect(result.totals).toMatchObject({total:1785,cacheRead:850,cacheSamples:4,cacheSampleRead:850,
+		cacheSampleInput:1200,cacheReadRate:850/1200});
+	expect(result.trend[0].cacheReadRate).toBe(850/1200);
+	for (const [tool,rate] of Object.entries({codex:0.9,gemini:0.1,claude:0.3,omp:0})) {
+		expect(result.groups.find(group=>group.key===tool)?.cacheReadRate).toBe(rate);
+		expect(result.sessions.find(session=>session.tool===tool)?.cacheReadRate).toBe(rate);
+	}
+	expect(summarizeHistory(rows,{filters:{tool:'claude'}}).totals.cacheReadRate).toBe(0.3);
+	expect(result.evaluation.find(e=>e.title==='缓存读取频率')?.detail).toContain('3/4');
+	expect(result.evaluation.find(e=>e.title==='缓存读取占比')?.detail).toContain('850/1200');
+});
+
+test('missing counters, empty prompts and impossible inclusive reads never distort measured cache share', () => {
+	const rows = [row(1,{input:0,cacheRead:0,cacheWrite:0}),row(2,{cacheRead:20,cacheWrite:0}),
+		row(3,{input:100,cacheWrite:0}),row(4,{input:50,cacheRead:20}),row(5,{tool:'codex',input:10,cacheRead:11}),
+		row(6,{tool:'other',input:10,cacheRead:5,cacheWrite:0})];
+	const history = prepareHistory(rows);
+	const before = summarizeHistory(history);
+	expect(before.totals).toMatchObject({cacheRead:56,cacheSamples:0,cacheSampleRead:null,cacheSampleInput:null,cacheReadRate:null});
+	history.append([row(7,{tool:'pi',input:0,cacheRead:50,cacheWrite:0})]);
+	const full = summarizeHistory(history);
+	expect(full.totals).toMatchObject({cacheSamples:1,cacheReadRate:1,cacheSampleInput:50,cacheSampleRead:50});
+	history.append([row(8,{tool:'codex',input:150,cacheRead:0})]);
+	const latest = summarizeHistory(history);
+	expect(latest.totals).toMatchObject({count:8,cacheRead:106,cacheSamples:2,cacheSampleRead:50,cacheSampleInput:200,cacheReadRate:0.25});
+	expect(before.totals.cacheReadRate).toBeNull();
+	expect(full.totals.cacheReadRate).toBe(1);
+	expect(JSON.parse(report(latest,'json')).totals).toEqual(latest.totals);
+	for (const format of ['md','csv']) {
+		const output = report(latest,format);
+		expect(output).toContain('缓存读取占比');
+		expect(output).toContain('0.25');
+	}
+});
+
+test('cache comparison and model filters preserve separate denominators after a late record', () => {
+	const period = {from:at(3,2),to:at(3,3),compare:'previous',groupBy:'model',search:'alpha'};
+	const history = prepareHistory([row(at(3,1),{tool:'dsh',model:'alpha',input:3,cacheRead:1,cacheWrite:0}),
+		row(at(3,2,8),{tool:'opencode',model:'alpha',input:1,cacheRead:3,cacheWrite:0}),
+		row(at(3,2,9),{tool:'omp',model:'beta',input:100,cacheRead:0,cacheWrite:0})]);
+	expect(summarizeHistory(history,period).totals.cacheReadRate).toBe(0.75);
+	history.append([row(at(3,2,7),{tool:'antigravity',model:'alpha',input:1,cacheRead:1,cacheWrite:2})]);
+	const result = analyze(history,period);
+	expect(result.comparison).toMatchObject({cacheSamples:1,cacheReadRate:0.25});
+	expect(result.groups[0]).toMatchObject({key:'alpha',cacheSamples:2,cacheReadRate:0.5});
+	expect(report(result,'json')).toBe(report(summarizeHistory(history,period),'json'));
+});
+
 test('same-attempt usage cannot consume pending evidence for a later retry', () => {
 	const result = analyze([row(1, { request: 'a', kind: 'error', attempt: 1 }), row(2, { request: 'a', attempt: 1 }),
 		row(3, { request: 'a', attempt: 2 })]);

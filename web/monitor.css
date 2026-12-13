@@ -120,6 +120,7 @@ dt { color: var(--muted); font-size: 13px; }
 .metrics dd { margin-top: 5px; font: 600 21px/1.4 var(--mono); overflow-wrap: anywhere; }
 .metrics.compact { grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); padding: 12px 0 16px; background: none; border: none; }
 .compact dd { font-size: 17px; }
+.metrics.compact + .muted { margin-bottom: 12px; }
 #total { color: var(--accent); }
 .footnote { margin-top: 9px; gap: 6px; }
 .footnote .numeric { color: var(--fg); margin-right: 14px; }
