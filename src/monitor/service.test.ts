@@ -252,6 +252,69 @@ test('idle desktop logs reconcile a silent append, failed subscriptions and new 
 	}
 });
 
+test('a newly nested source invalidates idle ownership even when the number of roots stays fixed', async () => {
+	const home = mkdtempSync(resolve('.tmp/idle-'));
+	const logs = resolve(home,'logs'), nested = resolve(logs,'nested'), sibling = resolve(home,'logs-other');
+	mkdirSync(nested,{recursive:true});
+	mkdirSync(sibling);
+	const file = resolve(logs,'rows');
+	writeFileSync(file,'1\n');
+	const source = fixtureSource(logs);
+	const reader = source.readers[0], read = reader.read;
+	reader.matches = () => true;
+	reader.read = async input => {
+		const batch = await read(input);
+		for (const event of batch.events) event.id = `${input.relative}/${event.id}`;
+		return batch;
+	};
+	let other = sibling;
+	const service = startMonitor(resolve(home,'db/history.db'), {
+		readers:source.readers, defaults:async () => [logs,other].map((root,i) => ({root,tool:'codex',instance:String(i)})),
+	},undefined,undefined,desktopWatches(() => {}).listen);
+	const {sweep,timer} = desktopSweeps(() => service.snapshot().known);
+	try {
+		await service.refresh();
+		await sweep();
+		await sweep();
+		appendFileSync(file,'2\n');
+		expect(await sweep()).toBe(1);
+		other = nested;
+		writeFileSync(resolve(nested,'rows'),'4\n');
+		expect(await sweep()).toBe(3);
+		expect(service.snapshot().total).toBe(7);
+		expect(service.snapshot().sources[0]).toMatchObject({status:'active',filesRead:2});
+		expect(service.snapshot().sources[1]).toMatchObject({status:'empty',duplicateFiles:1});
+	} finally { timer.mockRestore(); await service.stop(); rmSync(home,{recursive:true}); }
+});
+
+test('an index-only OMP source keeps checking its WAL and picks up a new log directory immediately', async () => {
+	const home = mkdtempSync(resolve('.tmp/idle-omp-'));
+	const root = resolve(home,'.omp/agent/sessions');
+	mkdirSync(resolve(home,'.omp'));
+	const db = new Database(resolve(home,'.omp/stats.db'));
+	const service = startMonitor(resolve(home,'db/history.db'),discover(home),undefined,undefined,desktopWatches(() => {}).listen);
+	const {sweep,timer} = desktopSweeps(() => service.snapshot().known);
+	try {
+		db.exec(`PRAGMA journal_mode=WAL;
+			CREATE TABLE messages(session_file TEXT,entry_id TEXT,timestamp INTEGER,input_tokens INTEGER,output_tokens INTEGER,total_tokens INTEGER);
+			INSERT INTO messages VALUES ('first.jsonl','one',1700000000000,2,1,3)`);
+		await service.refresh();
+		await sweep();
+		await sweep();
+		expect(await sweep()).toBe(1);
+		expect(service.snapshot().sources[0]).toMatchObject({status:'active',scope:'full',filesSkipped:1});
+		db.exec("INSERT INTO messages VALUES ('next.jsonl','two',1700000000001,3,2,5)");
+		expect(await sweep()).toBe(2);
+		await sweep();
+		await sweep();
+		mkdirSync(root,{recursive:true});
+		writeFileSync(resolve(root,'live.jsonl'),JSON.stringify({type:'session',id:'live',timestamp:1700000000002}) + '\n' +
+			JSON.stringify({type:'message',id:'three',timestamp:1700000000003,message:{role:'assistant',usage:{input:4,output:1}}}) + '\n');
+		expect(await sweep()).toBe(3);
+		expect(service.snapshot()).toMatchObject({status:'active',total:13});
+	} finally { timer.mockRestore(); await service.stop(); db.close(); rmSync(home,{recursive:true}); }
+});
+
 test('idle desktop OMP scans silent logs alongside WAL backfill on the next sweep', async () => {
 	const home = mkdtempSync(resolve('.tmp/idle-omp-'));
 	const root = resolve(home,'.omp/agent/sessions');

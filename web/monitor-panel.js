@@ -451,7 +451,30 @@ function timeline(rows) {
 		const step = 900 / points.length;
 		const width = Math.min(64, step * 0.74);
 		const inspect = point => `${point.key} · 已知 Token ${num(point.total)} · 请求 ${num(point.requests)}`;
-		const readout = el('span', 'readout', inspect(points.at(-1)));
+		const readout = el('span', 'readout');
+		const plot = el('div', 'trend-plot', svg);
+		plot.tabIndex = 0;
+		plot.setAttribute('role', 'slider');
+		plot.setAttribute('aria-label', 'Token 趋势，左右键查看时段');
+		plot.setAttribute('aria-valuemin', '1');
+		plot.setAttribute('aria-valuemax', String(points.length));
+		let selected;
+		function select(index) {
+			if (index === selected || !points[index]) return;
+			svg.children[selected]?.classList.remove('current');
+			selected = index;
+			svg.children[index].classList.add('current');
+			readout.textContent = inspect(points[index]);
+			plot.setAttribute('aria-valuenow', String(index + 1));
+			plot.setAttribute('aria-valuetext', readout.textContent);
+		}
+		plot.onkeydown = event => {
+			const index = {ArrowLeft:selected-1, ArrowDown:selected-1, ArrowRight:selected+1, ArrowUp:selected+1, Home:0, End:points.length-1}[event.key];
+			if (index == null) return;
+			event.preventDefault();
+			select(index);
+		};
+		svg.onpointermove = event => select(Math.floor(event.offsetX / svg.clientWidth * points.length));
 		points.forEach((point, i) => {
 			const rect = document.createElementNS(svg.namespaceURI, 'rect');
 			const height = point.total && max ? Math.max(1, point.total / max * 106) : 0;
@@ -459,7 +482,6 @@ function timeline(rows) {
 			rect.setAttribute('y', 108 - height);
 			rect.setAttribute('width', width);
 			rect.setAttribute('height', height);
-			rect.onpointerenter = () => { readout.textContent = inspect(point); };
 			svg.append(rect);
 		});
 		const line = el('div', 'line', readout);
@@ -473,8 +495,9 @@ function timeline(rows) {
 		}
 		const scale = el('div', 'scale', el('span', '', points[0].key));
 		if (points.length > 1) scale.append(el('span', '', points.at(-1).key));
-		line.append(el('span', 'muted', `峰值 ${num(max)}`));
-		root.replaceChildren(line, svg, scale);
+		select(points.length - 1);
+		const axis = el('div','trend-axis',el('span','',num(max)),el('span','','0'));
+		root.replaceChildren(line, el('div','trend-chart',axis,plot,scale));
 	}
 	draw(Math.min(pages.get('trend') ?? 0, last));
 	return root;

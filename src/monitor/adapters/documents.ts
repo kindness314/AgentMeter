@@ -58,7 +58,22 @@ function* records(text: string) {
 	}
 }
 
-// google-gemini/gemini-cli, ChatRecordingService: updates append the same message ID.
+// ChatRecordingService can embed history in metadata or legacy $set checkpoints.
+// Rewinding visible history does not undo usage already recorded for a message ID.
+function* geminiMessages(header: RecordData, rows: Iterable<RecordData>) {
+	if (Array.isArray(header.messages)) yield* header.messages;
+	for (const row of rows) {
+		if (typeof row.$rewindTo === "string" || object(row.$patch)) continue;
+		if (typeof row.id === "string" || row.type !== undefined) {
+			yield row;
+			continue;
+		}
+		const metadata = object(row.$set) ? row.$set :
+			row.sessionId === header.sessionId && typeof row.projectHash === "string" ? row : undefined;
+		if (Array.isArray(metadata?.messages)) yield* metadata.messages;
+	}
+}
+
 function gemini(text: string, relative: string): UsageEvent[] {
 	const log = relative.endsWith(".jsonl");
 	const rows = records(text);
@@ -68,7 +83,7 @@ function gemini(text: string, relative: string): UsageEvent[] {
 	const common = {session, project: label(header.projectHash) ?? relative.split("/").at(-3), entry: "CLI"};
 	const events = new Map<string, UsageEvent>();
 	events.set("session", {...common, kind: "session", id: "session", time: timestamp(header.startTime)});
-	for (const row of log ? rows : header.messages as unknown[]) {
+	for (const row of log ? geminiMessages(header, rows) : header.messages as unknown[]) {
 		if (!object(row)) throw Error("malformed");
 		if (row.type !== "gemini" && row.type !== "error") continue;
 		const key = label(row.id);

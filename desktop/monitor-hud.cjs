@@ -2,19 +2,20 @@ const path = require('node:path');
 const { attachGlass } = require('./monitor-glass.cjs');
 const { pathToFileURL } = require('node:url');
 const tools = ['omp','codex','claude','opencode','gemini','cursor','antigravity','pi','dsh'];
-const modes = [{width: 286,height: 134}, {width: 330,height: 318}, {width: 378,height: 476}];
+const modes = [{width: 286,height: 134}, {width: 330,height: 318}, {width: 378,height: 476}, {width: 248,height: 44}];
+const validMode = mode => Number.isInteger(mode) && mode >= 0 && mode < modes.length;
 const tab = {width: 56,height: 64};
 const quickSize = {width: 374,height: 520};
 const ratio = value => Math.max(0, Math.min(1, value));
 const defaults = {metrics:['total','health','rate','alerts','budget','tools'],fontSize:13,opacity:100,locked:false};
 
 function validateLayout(value, displays) {
-	const {metrics,fontSize,opacity,locked,display} = value ?? {};
+	const {metrics,fontSize,opacity,locked,display,mode} = value ?? {};
 	if (!Array.isArray(metrics) || !metrics.length || metrics.length > defaults.metrics.length ||
 		new Set(metrics).size !== metrics.length || metrics.includes(undefined) || !metrics.every(key => defaults.metrics.includes(key)) ||
 		!Number.isInteger(fontSize) || fontSize < 11 || fontSize > 16 || !Number.isInteger(opacity) || opacity < 50 || opacity > 100 ||
-		typeof locked !== 'boolean' || !displays.some(d => d.id === display)) throw new Error('浮窗布局无效或显示器已断开');
-	return {metrics:[...metrics],fontSize,opacity,locked,display};
+		(mode !== undefined && !validMode(mode)) || typeof locked !== 'boolean' || !displays.some(d => d.id === display)) throw new Error('浮窗布局无效或显示器已断开');
+	return {metrics:[...metrics],fontSize,opacity,locked,display,...(mode === undefined ? {} : {mode})};
 }
 
 function displayState(settings, displays, preferred = settings.hudPosition?.display) {
@@ -152,7 +153,7 @@ function createSurfaces({snapshot,overview,charges,open,settings,save,testDispla
 	const file = path.join(__dirname,'../web/monitor-hud.html');
 	const url = pathToFileURL(file).href;
 	let hud, quick, drag, lens;
-	let mode = [0,1,2].includes(settings.hudMode) ? settings.hudMode : 1;
+	let mode = validMode(settings.hudMode) ? settings.hudMode : 1;
 	function available() {
 		const all = screen.getAllDisplays();
 		if (testDisplay) return all.filter(d => d.id === testDisplay.id && (d.bounds.x !== 0 || d.bounds.y !== 0));
@@ -177,11 +178,12 @@ function createSurfaces({snapshot,overview,charges,open,settings,save,testDispla
 		settings.hudPosition = position = next;
 	}
 	function layout() {
-		return {...style,metrics:[...style.metrics],display:position?.display ?? null,
+		return {...style,mode,metrics:[...style.metrics],display:position?.display ?? null,
 			displays:displays.map(({id,label,workArea},i) => ({id,label:`${i+1} · ${label || '显示器'} (${workArea.width}×${workArea.height})`}))};
 	}
 	function configureLayout(value) {
-		const next = validateLayout(value,displays);
+		const {mode:nextMode = mode,...next} = validateLayout(value,displays);
+		settings.hudMode = mode = nextMode;
 		drag = null;
 		remember(displayState(settings,displays,next.display));
 		style = settings.hudLayout = next;
@@ -231,7 +233,7 @@ function createSurfaces({snapshot,overview,charges,open,settings,save,testDispla
 		if (!hud) {
 			hud = make(bounds());
 			const glassScreen = testDisplay ? {getAllDisplays:available,dipToScreenRect:(win,rect) => screen.dipToScreenRect(win,rect)} : screen;
-			lens = attachGlass(hud,glassScreen,() => !!drag);
+			lens = attachGlass(hud,glassScreen,() => !!drag,() => mode === 3 || !!position?.side);
 			if (!lens && process.platform === 'win32') hud.setBackgroundMaterial('acrylic');
 		}
 		hud.setBounds(bounds());
@@ -299,7 +301,7 @@ function createSurfaces({snapshot,overview,charges,open,settings,save,testDispla
 				const target = testDisplay ? display() : screen.getDisplayNearestPoint(cursor);
 				remember({...drop(target.workArea,modes[mode],point),display:target.id});
 				drag = null;
-			} else if (action === 'mode') settings.hudMode = mode = (mode+1)%3;
+			} else if (action === 'mode') settings.hudMode = mode = (mode+1)%modes.length;
 			else if (action === 'restore') remember({...position,side:null});
 			else if (action === 'dock') {
 				const x = Math.round(position.x);

@@ -54,6 +54,9 @@ export function watchSources(wake: (root: string, relative?: string) => void, li
 	}
 
 	return {
+		listening(root: string) {
+			return !!sources.get(root)?.watcher;
+		},
 		covers(root: string, ino: number) {
 			const current = sources.get(root);
 			return current?.ino === ino && !!current.watcher;

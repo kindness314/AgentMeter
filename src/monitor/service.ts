@@ -24,6 +24,7 @@ function canDefer(group: SourceGroup) {
 
 // A null entry requests a directory scan, overriding any individual filenames in the batch.
 type Changes = Map<string, Set<string> | null>;
+type ResolvedRoots = ReadonlyMap<Registration, PromiseSettledResult<string>>;
 
 // An overlapping root must participate in the same scan so the first source still owns each file.
 function affected(directories: Set<string>, changes: Changes) {
@@ -81,14 +82,34 @@ export function startMonitor(path: string, catalog: Catalog, onImport?: () => vo
 		return [...byId.values()];
 	}
 
-	// Recheck every registration even on quiet ticks. A newly overlapping root needs the full
-	// ordered scan, otherwise the second source could claim files owned by the first one.
-	async function resolveRoots(sources: SourceGroup[]) {
+	// Re-resolve every registration. Only the path comparisons survive an unchanged layout,
+	// never the inode, watch health, index stamp or a failed lookup.
+	const layout: (string | undefined)[] = [];
+	const isolated = new Set<string>();
+	async function resolveRoots(sources: SourceGroup[]): Promise<ResolvedRoots> {
 		const entries = sources.flatMap(group => group.entries);
 		const paths = await Promise.allSettled(entries.map(entry => realpath(entry.root)));
-		return new Map(entries.map((entry,i) => [entry,paths[i]]));
+		const resolved = new Map<Registration, PromiseSettledResult<string>>();
+		let changed = layout.length !== paths.length;
+		for (let i = 0; i < paths.length; i++) {
+			const path = paths[i];
+			resolved.set(entries[i],path);
+			const root = path.status === 'fulfilled' ? path.value : undefined;
+			if (layout[i] !== root) {
+				layout[i] = root;
+				changed = true;
+			}
+		}
+		if (changed) {
+			layout.length = paths.length;
+			isolated.clear();
+		}
+		return resolved;
 	}
-	async function covered(group: SourceGroup, previous: SourceGroup, paths: Awaited<ReturnType<typeof resolveRoots>>) {
+	async function covered(group: SourceGroup, previous: SourceGroup, paths: ResolvedRoots) {
+		// Check cheap reasons for a full scan first. In particular, an index alone can't
+		// defer a sweep, so leave its checkpoint and WAL reads to the scanner.
+		if (!previous.directories.size) return false;
 		let present = 0;
 		for (const entry of group.entries) {
 			const path = paths.get(entry)!;
@@ -97,20 +118,34 @@ export function startMonitor(path: string, catalog: Catalog, onImport?: () => vo
 				continue;
 			}
 			const root = path.value;
-			if (contains(directory,root) || contains(root,directory)) return false;
-			for (const [other, target] of paths) {
-				if (other === entry || target.status !== 'fulfilled') continue;
-				if (contains(root,target.value) || contains(target.value,root)) return false;
+			if (root !== previous.index && (!previous.directories.has(root) || !watchers.listening(root))) return false;
+			if (!isolated.has(root)) {
+				if (contains(directory,root) || contains(root,directory)) return false;
+				// Count registrations, including repeated references to the same entry.
+				let matches = 0;
+				for (const other of layout) {
+					if (other === undefined) continue;
+					if (other === root) matches++;
+					else if (contains(root,other) || contains(other,root)) return false;
+				}
+				if (matches !== 1) return false;
+				isolated.add(root);
 			}
+			present++;
+		}
+		if (present !== previous.directories.size + Number(!!previous.index)) return false;
+		for (const entry of group.entries) {
+			const path = paths.get(entry)!;
+			if (path.status === 'rejected') continue;
+			const root = path.value;
 			try {
 				const info = await stat(root);
 				if (root === previous.index) {
 					if (!await unchangedOmpIndex(history,entry,root,info)) return false;
-				} else if (!previous.directories.has(root) || !info.isDirectory() || !watchers.covers(root,info.ino)) return false;
+				} else if (!info.isDirectory() || !watchers.covers(root,info.ino)) return false;
 			} catch { return false; }
-			present++;
 		}
-		return previous.directories.size > 0 && present === previous.directories.size + Number(!!previous.index);
+		return true;
 	}
 
 	function newReport({entries,custom}: SourceGroup, previous?: Report): Report {

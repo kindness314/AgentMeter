@@ -88,13 +88,50 @@ function renderMetrics(current) {
 	alerts.className = warnings.length ? 'warning' : '';
 	alerts.hidden ||= !warnings.length && metrics.some(id => id !== 'alerts' && (id !== 'budget' || budget));
 }
+const modeNames = ['紧凑','简洁','详细','极简'];
+function renderStrip() {
+	const {layout,live,budget,tools} = data;
+	const metric = layout.metrics[0];
+	const button = $('strip');
+	const alerts = layout.metrics.includes('alerts') ? live?.alerts ?? [] : [];
+	const details = [$('status').textContent,...alerts];
+	if (budget?.warnings && layout.metrics.includes('budget')) details.push($('budget').title);
+	button.classList.toggle('warning',details.some(Boolean));
+	let label, detail, target = '';
+	switch (metric) {
+		case 'total': label = `${number(data.total)} Token`; detail = `今日已知 Token ${exact(data.total)}`; break;
+		case 'rate': label = `${number(live?.perMinute)} Token/分`; detail = $('rate').title; break;
+		case 'health': label = health(data); break;
+		case 'alerts': label = alerts.length ? `${alerts.length} 条实时提醒` : $('alerts').textContent; break;
+		case 'budget':
+			label = budget ? budget.remaining == null ? budget.label : $('spent').textContent : '暂无月预算';
+			if (budget && !budget.warnings) detail = $('budget').title;
+			target = 'budget';
+			break;
+		case 'tools': {
+			let top;
+			for (const row of tools) if (row.total != null && (!top || row.total > top.total)) top = row;
+			label = top ? `${names[top.tool]} ${number(top.total)}` : '暂无已知用量';
+			if (top) {
+				target = top.tool;
+				detail = `今日用量最高 · ${names[target]} ${exact(top.total)} Token`;
+			}
+			break;
+		}
+	}
+	button.textContent = label;
+	button.title = [detail ?? label,...details,target === 'budget' ? '查看预算' : '打开完整统计'].filter(Boolean).join('\n');
+	button.setAttribute('aria-label',button.title);
+	button.onclick = () => api.open(target);
+}
 function render() {
 	const {quick,mode,docked,tools} = data;
 	const current = detail && tools.find(t => t.tool === selected);
 	if (!current) detail = false;
 	const summary = current || data;
 	const tiny = !quick && mode === 0;
-	document.body.className = quick ? 'quick' : ['tiny','standard','expanded'][mode];
+	const strip = !quick && mode === 3;
+	document.body.className = quick ? 'quick' : ['tiny','standard','expanded','strip'][mode];
 	$('restore').hidden = quick || !docked;
 	document.querySelector('main').hidden = !quick && docked;
 	const alert = data.layout.metrics.includes('alerts') && data.live?.alerts.length;
@@ -102,10 +139,12 @@ function render() {
 	$('restore').title = alert ? data.live.alerts.join('\n') : '展开浮窗';
 	renderMetrics(current);
 	if (!quick && docked) return;
-	$('handle').textContent = current ? names[selected] : quick ? '今日速览' : '今日用量';
+	$('strip').hidden = !strip;
+	$('metrics').hidden = $('status').hidden = strip;
+	$('handle').textContent = strip ? '' : current ? names[selected] : quick ? '今日速览' : '今日用量';
 	$('mode').hidden = $('dock').hidden = quick;
-	$('mode').textContent = ['极简','简洁','详细'][mode];
-	$('mode').title = `切换至${['简洁','详细','极简'][mode]}`;
+	$('mode').textContent = modeNames[mode];
+	$('mode').title = `切换至${modeNames[(mode+1)%modeNames.length]}`;
 	$('unit').hidden = !quick;
 	$('unit').textContent = percent ? '切换为 Token' : '切换为占比';
 	$('back').hidden = !detail;
@@ -118,6 +157,7 @@ function render() {
 	const warning = data.status === 'stopped' ? '采集已停止' : data.status === 'failed' ? '采集异常' : data.status === 'empty' ? '无可用来源' : data.status === 'scanning' ? '扫描中' : state(summary);
 	const note = quick && percent ? (data.total ? '占今日已知用量' : '今日无正数用量，无法计算占比') : summary.known < summary.count ? `已知 ${summary.known}/${summary.count}` : '';
 	$('status').textContent = [warning,note].filter(Boolean).join(' · ');
+	if (strip) return renderStrip();
 	const list = $('rows');
 	if (list.hidden) return;
 	const focused = list.contains(document.activeElement) ? document.activeElement.id : '';
@@ -235,6 +275,12 @@ async function refresh() {
 		if (token !== request) return;
 		last = '';
 		$('status').textContent = '读取失败，正在重试';
+		if (!$('strip').hidden) {
+			$('strip').textContent = '读取失败';
+			$('strip').classList.add('warning');
+			$('strip').title = $('status').textContent;
+			$('strip').setAttribute('aria-label',$('strip').title);
+		}
 	}
 }
 api.onOverview(overview);

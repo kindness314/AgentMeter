@@ -80,11 +80,12 @@ export function showLive(live, active) {
 	const signature = JSON.stringify(live);
 	if (signature === lastLive) return;
 	lastLive = signature;
-	const value = (label, n) => el('span','',label,' ',el('strong','',n?.toLocaleString('zh-CN') ?? '—'));
-	const line = el('div','line',el('h2','','实时用量'),value('近 5 分钟 Token',live.five),value('Token / 分',live.perMinute),value('近 1 小时 Token',live.hour));
-	if (live.top) line.append(el('span','',`近 5 分钟最高 · ${display('tool',live.top)}`));
+	const value = (label, n) => el('div','',el('dt','',label),el('dd','',n?.toLocaleString('zh-CN') ?? '—'));
+	const line = el('dl','live-values',value('近 5 分钟 Token',live.five),value('平均 Token / 分',live.perMinute),
+		value('近 1 小时 Token',live.hour),value('近 5 分钟用量最高的工具',live.top ? display('tool',live.top) : null));
 	const costs = live.costs.map(c => `${c.currency} ${c.amount.toLocaleString('zh-CN',{maximumFractionDigits:12})}`).join(' · ');
-	section.replaceChildren(line, el('p','muted',`全部工具 · 按最近 5 分钟取平均 · 近 1 小时已知 Token ${live.known} / ${live.count} 条`,
+	section.replaceChildren(el('div','line',el('h2','','实时用量'),el('span','muted','全部工具 · 按最近 5 分钟取平均')),line,
+		el('p','muted',`近 1 小时已知 Token ${live.known} / ${live.count} 条`,
 		costs ? ` · 费用含估算 ${costs}（${live.priced} / ${live.count} 条）` : ' · 无可计费用量'));
 	if (live.alerts.length) section.append(el('p','warning',live.alerts.join(' · ')));
 }
@@ -101,6 +102,7 @@ export function setupControls(runAction, notify) {
 	byId('edit-layout').onclick = () => runAction(async () => {
 		const config = await monitor.layout();
 		byId('hud-display').replaceChildren(...config.displays.map(({label,id}) => new Option(label, id, false, id === config.display)));
+		byId('hud-mode').value = config.mode;
 		byId('hud-size').value = config.fontSize;
 		byId('hud-opacity').value = config.opacity;
 		byId('hud-lock').checked = config.locked;
@@ -116,7 +118,7 @@ export function setupControls(runAction, notify) {
 		void runAction(async () => {
 			try {
 				await monitor.configureLayout({metrics:selected,display:Number(byId('hud-display').value),locked:byId('hud-lock').checked,
-					fontSize:byId('hud-size').valueAsNumber,opacity:byId('hud-opacity').valueAsNumber});
+					mode:Number(byId('hud-mode').value),fontSize:byId('hud-size').valueAsNumber,opacity:byId('hud-opacity').valueAsNumber});
 				layout.close();
 				notify('已保存浮窗布局');
 			} catch { error.textContent = '无法保存布局，请重新打开并检查显示器与设置。'; }

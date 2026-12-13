@@ -244,16 +244,17 @@ function openSession(target) {
 	show(matched, result.events.filter(same), all ? null : expand);
 	sessionDialog.showModal();
 }
+function rangeLabel({from, to}) {
+	return preset.value === 'all' ? '全部历史' : `${dateText(from)} 至 ${dateText(to - 1)}`;
+}
 function scopeLine(metadata) {
-	const { from, to, timeZone } = metadata;
-	const text = preset.value === 'all' ? '全部历史' : `${dateText(from)} 至 ${dateText(to - 1)}`;
 	const compare = el('select');
 	compare.id = 'compare';
 	options(compare, { '': '不对比', previous: '环比', year: '同比' }, query.compare);
 	compare.disabled = preset.value === 'all';
 	compare.title = compare.disabled ? '请选择有限的日期范围后再对比' : '选择对比区间';
 	compare.onchange = () => { query.compare = compare.value; changed(); };
-	const scope = el('div', 'heading scope', el('p', 'muted', `${text} · ${timeZone}`));
+	const scope = el('div', 'heading scope', el('p', 'muted', `${rangeLabel(metadata)} · ${metadata.timeZone}`));
 	if (page === 'overview') {
 		const edit = button('自定义概览', dashboard.edit, '');
 		edit.id = 'edit-dashboard';
@@ -374,7 +375,9 @@ function render() {
 		const costs = () => panel.breakdown(result, value => { setFilter('pricing', value); changed(); }, drill, editRate);
 		const trend = () => panel.trend(result, value => { query.bucket = value; changed(); });
 		const groups = () => panel.groups(result, page !== 'overview', value => { query.groupBy = value; changed(); }, drill);
-		const counts = () => el('section', '', panel.summary(totals), panel.countLine(totals, eventCount));
+		const counts = () => el('section', 'usage-summary',
+			el('div', 'line range-title', el('h2', '', '用量总计'), el('span', 'muted', `${rangeLabel(metadata)} · ${query.filters.tool ? panel.display('tool',query.filters.tool) : '全部工具'}`)),
+			panel.summary(totals), panel.countLine(totals, eventCount));
 		if (page === 'overview') {
 			if (query.compare) parts.push(panel.comparison(result));
 			const widgets = {

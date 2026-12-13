@@ -100,12 +100,13 @@
 		<div class="heading"><h2 id="layout-title">浮窗布局</h2><button id="cancel-layout">取消</button></div>
 		<form id="layout-form">
 			<label>显示器<select id="hud-display" required></select></label>
+			<label>浮窗模式<select id="hud-mode"><option value="3">极简 · 单行</option><option value="0">紧凑</option><option value="1">简洁</option><option value="2">详细</option></select></label>
 			<div class="line">
 				<label>字号<input id="hud-size" type="number" min="11" max="16" required></label>
 				<label>不透明度 (%)<input id="hud-opacity" type="number" min="50" max="100" required></label>
 				<label><input id="hud-lock" type="checkbox">锁定拖动</label>
 			</div>
-			<p class="muted">勾选要显示的内容，用上下按钮调整顺序。位置按显示器分别记忆。</p>
+			<p class="muted">极简模式只显示排在首位的已选指标。用上下按钮调整顺序。位置按显示器分别记忆。</p>
 			<div id="hud-metrics"></div>
 			<p id="layout-error" class="warning" role="alert"></p>
 			<div class="line"><button id="save-layout" class="primary">保存布局</button></div>

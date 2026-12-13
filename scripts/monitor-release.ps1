@@ -56,7 +56,7 @@ try {
     $hashes | ConvertTo-Json | Set-Content -LiteralPath "$stage\files.json" -Encoding UTF8
     Copy-Item -LiteralPath "$PSScriptRoot\monitor-install.ps1" $stage
     Copy-Item -LiteralPath "$PSScriptRoot\monitor-install.cmd" "$stage\Install.cmd"
-    [IO.Compression.ZipFile]::CreateFromDirectory($stage, "$stage.zip", [IO.Compression.CompressionLevel]::Fastest, $false)
+    [IO.Compression.ZipFile]::CreateFromDirectory($stage, "$stage.zip", [IO.Compression.CompressionLevel]::Optimal, $false)
     Move-Item -LiteralPath "$stage.zip" -Destination $archive -Force
     $hash = (Get-FileHash -LiteralPath $archive).Hash
     "$hash  $([IO.Path]::GetFileName($archive))" | Set-Content -LiteralPath "$archive.sha256" -Encoding ASCII

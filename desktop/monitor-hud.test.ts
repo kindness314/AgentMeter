@@ -31,6 +31,12 @@ test('layout accepts ordered subsets and rejects unusable or unavailable setting
 	expect(() => validateLayout({...layout,display:1},screens.slice(1))).toThrow();
 });
 
+test('single-line HUD mode can be selected without accepting invalid size indexes', () => {
+	const layout = {metrics:['total'],fontSize:13,opacity:100,locked:false,display:1};
+	expect(validateLayout({...layout,mode:3},screens).mode).toBe(3);
+	for (const mode of [4,-1,'3',1.5,null]) expect(() => validateLayout({...layout,mode},screens)).toThrow();
+});
+
 test('unplugging preserves independent docking and restores the preferred display', () => {
 	const settings = {hudPosition:{display:2,x:1,y:0.4,side:'right'},hudPositions:{1:{x:0.3,y:0.7,side:null}}};
 	const fallback = displayState(settings,screens.slice(0,1));

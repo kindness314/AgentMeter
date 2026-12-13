@@ -203,6 +203,46 @@ test('a previous Claude checkpoint is revisited once to recover a recorded estim
 	} finally { await service.stop(); }
 });
 
+test('old checkpoints recover split writes, failed Codex turns and Gemini history once without duplicate charges', async () => {
+	const {home,path,file} = setup();
+	const timestamp = 1700000000000;
+	const split = (n:number) => {
+		const row = JSON.parse(entry(n));
+		delete row.message.usage.cache_creation_input_tokens;
+		row.message.usage.cache_creation = {ephemeral_5m_input_tokens:2,ephemeral_1h_input_tokens:7};
+		if (n === 2) row.message.usage.total_tokens = 25;
+		return JSON.stringify({...row,costUSD:0.25})+'\n';
+	};
+	writeFileSync(file,split(1)+split(2));
+	const codex = join(home,'.codex','sessions'), gemini = join(home,'.gemini','tmp','p','chats');
+	for (const root of [codex,gemini]) mkdirSync(root,{recursive:true});
+	writeFileSync(join(codex,'rollout-x.jsonl'),[
+		{type:'session_meta',timestamp,payload:{id:'turn'}},
+		{type:'event_msg',timestamp,id:'done',payload:{type:'task_complete',duration_ms:25,error:{message:'private',codex_error_info:'usage_limit_exceeded'}}},
+	].map(row=>JSON.stringify(row)+'\n').join(''));
+	writeFileSync(join(gemini,'session-x.jsonl'),JSON.stringify({sessionId:'g',startTime:timestamp,
+		messages:[{id:'g1',timestamp,type:'gemini',tokens:{total:6}}]})+'\n');
+	const original = startMonitor(path,discover(home));
+	try { await original.refresh(); } finally { await original.stop(); }
+	const db = new Database(path);
+	try {
+		db.exec(`UPDATE events SET cacheWrite=NULL,total=CASE WHEN id='msg_1' THEN 4 ELSE total END WHERE tool='claude';
+			UPDATE events SET kind='completed',errorClass=NULL,durationMs=NULL WHERE tool='codex' AND id='done';
+			DELETE FROM events WHERE tool='gemini' AND kind='usage';
+			UPDATE checkpoints SET stamp=(CASE WHEN tool='claude' THEN 'v4/' ELSE 'v3/' END) || substr(stamp,4)`);
+	} finally { db.close(true); }
+	const service = startMonitor(path,discover(home));
+	try {
+		await service.refresh();
+		expect(service.snapshot()).toMatchObject({status:'active',known:3,total:44});
+		expect(service.events().find(e=>e.id==='done')).toMatchObject({kind:'failed',errorClass:'配额',durationMs:25});
+		expect(service.events().filter(e=>e.tool==='claude').map(e=>[e.total,e.cacheWrite,e.amount])).toEqual([[13,9,0.25],[25,9,0.25]]);
+		const revision = service.snapshot().revision;
+		expect(await service.rebuild()).toBe(true);
+		expect(service.snapshot()).toMatchObject({revision,known:3,total:44});
+	} finally { await service.stop(); }
+});
+
 test("complete JSON without newline counts once, delayed duplicate cannot block newer rows", async () => {
 	const {home,path,file} = setup();
 	writeFileSync(file, entry(1));

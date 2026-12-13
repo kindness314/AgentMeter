@@ -53,6 +53,18 @@ async function inspect(win) {
 	assert.match(await read(), /14 \/ 14/);
 	assert.equal(await evaluate('document.querySelector("#total").textContent'), '9,450');
 	assert.equal(await evaluate('window.monitor.events().then(result=>result.pages.some(page=>page.includes("DO_NOT_FORWARD")))'), false);
+	assert.match(await evaluate('document.querySelector("#live").innerText'),/全部工具/);
+	assert.match(await evaluate('document.querySelector(".range-title").innerText'),/全部历史/);
+	const trend = key => evaluate(`(() => {
+		const plot=document.querySelector('.trend-plot');
+		plot.dispatchEvent(new KeyboardEvent('keydown',{key:${JSON.stringify(key)}}));
+		return [plot.getAttribute('aria-valuetext'),[...plot.querySelectorAll('rect')].indexOf(plot.querySelector('.current'))];
+	})()`);
+	const [oldest, firstIndex] = await trend('Home');
+	assert.match(oldest,/已知 Token 450/);
+	assert.equal(firstIndex,0);
+	assert.match((await trend('ArrowRight'))[0],/已知 Token 750/);
+	assert.match((await trend('End'))[0],/已知 Token 2,250/);
 	fs.writeFileSync(path.resolve(__dirname, "../.tmp/monitor-overview.png"), (await win.webContents.capturePage()).toPNG());
 	const capture = async name => {
 		await evaluate('new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve(true))))');

@@ -42,6 +42,28 @@ test("Gemini preserves total including thoughts without adding cached input twic
 	await expect(collect("gemini", "p/chats/session-a.json", "{PRIVATE")).rejects.toThrow("malformed");
 });
 
+test("Gemini JSONL counts embedded history and legacy checkpoints once across replay", async () => {
+	const timestamp = new Date(modified).toISOString();
+	const header = {sessionId: uuid, projectHash: "project", startTime: timestamp};
+	const msg = {id: "a", timestamp, type: "gemini", content: "PRIVATE",
+		tokens: {input: 12, cached: 5, output: 4, thoughts: 2, tool: 3, total: 21}};
+	const next = {...msg, id: "b"};
+	const corrected = {...next, tokens: {...next.tokens, output: 5, total: 22}};
+	const error = {id: "err", type: "error", timestamp, content: "PRIVATE"};
+	const events = await collect("gemini", "p/chats/session-a.jsonl", lines(
+		{...header, messages: [msg]}, {$set: {messages: [next, error]}},
+		{$set: {messages: [next, error]}}, corrected,
+		{$patch: {removeIds: ["b"]}}, {$rewindTo: "a"},
+		{type: "user", content: "PRIVATE", messages: [{...msg, id: "fake"}]},
+	));
+	expect(events).toMatchObject([
+		{kind: "session"},
+		{kind: "usage", request: "a", input: 12, cacheRead: 5, output: 6, total: 21},
+		{kind: "usage", request: "b", output: 7, total: 22, revision: 1},
+		{kind: "error", id: "error:err"},
+	]);
+});
+
 test("Cursor nested JSONL and plain transcripts give session evidence only", async () => {
 	for (const [path, text] of [[`${uuid}/${uuid}.jsonl`, lines({role: "assistant", message: {content: "PRIVATE"}, tokens: 21})],
 		[`${uuid}.txt`, "user:\nPRIVATE\nassistant:\nPRIVATE"]]) {

@@ -36,6 +36,7 @@ test('desktop batches use current subscriptions only and keep unsafe hints out o
 	const root = resolve('.tmp','logs');
 	sources.observe(root,1);
 	const first = requests[0].id;
+	expect(sources.listening(root)).toBe(true);
 	expect(sources.covers(root,1)).toBe(true);
 	expect(sources.covers(root,2)).toBe(false);
 	desktop.receive({type:'wake',id:first,files:['project\\a.jsonl','b.jsonl']});
@@ -45,12 +46,15 @@ test('desktop batches use current subscriptions only and keep unsafe hints out o
 	desktop.receive({type:'wake',id:second,files:['../outside.jsonl']});
 	desktop.receive({type:'wake',id:second,files:null});
 	desktop.receive({type:'watchError',id:second});
+	expect(sources.listening(root)).toBe(false);
 	expect(sources.covers(root,2)).toBe(false);
 	desktop.receive({type:'wake',id:second,files:['late.jsonl']});
 	expect(changes).toEqual([[root,'project/a.jsonl'],[root,'b.jsonl'],[root],[root]]);
 	sources.observe(root,3);
 	const third = requests.at(-1)!.id;
+	expect(sources.listening(root)).toBe(true);
 	sources.close();
+	expect(sources.listening(root)).toBe(false);
 	desktop.receive({type:'wake',id:third,files:null});
 	expect(sources.covers(root,3)).toBe(false);
 	expect(changes).toHaveLength(4);

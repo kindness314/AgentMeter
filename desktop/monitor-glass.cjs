@@ -20,7 +20,7 @@ function glassRect(rect, displays) {
 	return lens;
 }
 
-function attachGlass(win, screen, dragging) {
+function attachGlass(win, screen, dragging, suspended) {
 	if (process.platform !== 'win32') return;
 	const glass = require('@hicccc77/electron-liquid-glass');
 	if (!glass.isSupported()) return;
@@ -33,7 +33,7 @@ function attachGlass(win, screen, dragging) {
 	}
 	function sync(reset = false) {
 		if (reset) displays = null;
-		if (!win.isVisible()) return;
+		if (!win.isVisible() || suspended()) return release();
 		displays ??= screen.getAllDisplays().map(d => ({id:d.id,scale:d.scaleFactor, bounds:screen.dipToScreenRect(null,d.bounds)}));
 		const rect = glassRect(screen.dipToScreenRect(win, win.getContentBounds()), displays);
 		if (!rect) return release();

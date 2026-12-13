@@ -39,6 +39,26 @@ function classify(value: unknown) {
 	return '未知';
 }
 
+function codexFailure(error: Row) {
+	const info = error.codex_error_info;
+	switch (info) {
+		case 'session_budget_exceeded': case 'usage_limit_exceeded': case 'api_key_spend_limit_exceeded':
+		case 'project_spend_limit_exceeded': case 'organization_spend_limit_exceeded': case 'gateway_spend_limit_exceeded': return '配额';
+		case 'rate_limit_exceeded': return '限流';
+		case 'context_window_exceeded': return '上下文';
+		case 'unauthorized': return '认证';
+		case 'model_not_found': return '模型';
+		case 'flex_unavailable': case 'server_overloaded': case 'policy_capacity_unavailable': case 'internal_server_error': return '服务';
+	}
+	const details = object(info);
+	const connection = details.http_connection_failed ?? details.response_stream_connection_failed ?? details.response_stream_disconnected;
+	const status = count(object(connection ?? details.response_too_many_failed_attempts).http_status_code);
+	if (status === 429) return '限流';
+	if (status === 401 || status === 403) return '认证';
+	if (status != null && status >= 500 && status < 600) return '服务';
+	return connection ? '网络' : classify(error.message);
+}
+
 interface State {
 	next: number;
 	session?: string;
@@ -56,13 +76,26 @@ interface State {
 // Cold resume replays metadata only. Keep hot append cursors bounded and free of message content.
 const cursors = new Map<string, State>();
 const split = '输入、输出、缓存读写分列';
-function tokens(u: Row, codex = false) {
+function claudeCacheWrite(value: unknown) {
+	if (value == null) return;
+	const { ephemeral_5m_input_tokens: short, ephemeral_1h_input_tokens: long } = object(value);
+	if (short === undefined) return count(long);
+	if (long === undefined) return count(short);
+	const fiveMinutes = count(short), oneHour = count(long);
+	return fiveMinutes != null && oneHour != null ? count(fiveMinutes + oneHour) : undefined;
+}
+function tokens(u: Row, tool: string) {
+	const codex = tool === 'codex';
 	const input = count(u.input ?? u.input_tokens);
 	const output = count(u.output ?? u.output_tokens);
 	const cacheRead = count(u.cacheRead ?? u.cache_read_input_tokens ?? u.cached_input_tokens);
-	const cacheWrite = count(u.cacheWrite ?? u.cache_creation_input_tokens);
-	const total = count(u.totalTokens ?? u.total_tokens) ?? (input != null && output != null
-		? input + output + (codex ? 0 : (cacheRead ?? 0) + (cacheWrite ?? 0)) : undefined);
+	// Claude's TTL buckets describe cache creation, never an additional charge on top of its aggregate.
+	const cacheWrite = count(u.cacheWrite ?? u.cache_creation_input_tokens ?? (tool === 'claude' ? claudeCacheWrite(u.cache_creation) : undefined));
+	let total = count(u.totalTokens ?? u.total_tokens);
+	if (total == null && input != null && output != null) {
+		const sum = input + output + (codex ? 0 : (cacheRead ?? 0) + (cacheWrite ?? 0));
+		total = tool === 'claude' ? count(sum) : sum;
+	}
 	return { input, output, cacheRead, cacheWrite, total, metering: codex ? '输入包含缓存读取，输出包含推理' : split };
 }
 
@@ -70,7 +103,7 @@ function codexUsage(state: State, info: Row) {
 	const last = object(info.last_token_usage);
 	const current = object(info.total_token_usage);
 	const total = count(current.total_tokens);
-	if (total == null) return Object.keys(last).length ? tokens(last, true) : undefined;
+	if (total == null) return Object.keys(last).length ? tokens(last, 'codex') : undefined;
 	const before = state.previous;
 	const prior = count(before?.total_tokens);
 	const delta: Row = {};
@@ -83,8 +116,8 @@ function codexUsage(state: State, info: Row) {
 	}
 	state.previous = snapshot;
 	if (total === prior || total === 0) return;
-	if (count(last.total_tokens) != null) return tokens(last, true);
-	return tokens(prior == null || total < prior ? current : delta, true);
+	if (count(last.total_tokens) != null) return tokens(last, 'codex');
+	return tokens(prior == null || total < prior ? current : delta, 'codex');
 }
 
 function decode(tool: string, relative: string, state: State, row: Row, position: number): UsageEvent[] {
@@ -156,9 +189,25 @@ function decode(tool: string, relative: string, state: State, row: Row, position
 	if (codex && row.type === 'event_msg') {
 		switch (p.type) {
 			case 'task_started': case 'turn_started': case 'user_message': event.kind = 'active'; break;
-			case 'task_complete': case 'turn_complete': event.kind = 'completed'; break;
+			case 'task_complete': case 'turn_complete': {
+				// This resolves the turn. An independent request error may already have been emitted.
+				const error = object(p.error);
+				event.kind = typeof error.message === 'string' ? 'failed' : 'completed';
+				if (event.kind === 'failed') event.errorClass = codexFailure(error);
+				event.durationMs = count(p.duration_ms);
+				break;
+			}
 			case 'turn_aborted': event.kind = 'exited'; event.errorClass = '中断'; break;
 			case 'error': case 'stream_error': event.kind = 'error'; event.errorClass = classify(p.message); break;
+			case 'patch_apply_end': {
+				const failed = p.success === false || p.status === 'failed' || p.status === 'declined';
+				if (!failed && p.success !== true && p.status !== 'completed') return [];
+				const call = text(p.call_id);
+				if (call) event.id = `patch:${JSON.stringify([text(p.turn_id),call])}`;
+				event.kind = failed ? 'tool_error' : 'tool';
+				if (failed) event.errorClass = '工具';
+				break;
+			}
 			case 'exec_command_end': case 'mcp_tool_call_end': {
 				const failed = p.status === 'failed' || (typeof p.exit_code === 'number' && p.exit_code !== 0) || object(p.result).Err != null;
 				event.kind = failed ? 'tool_error' : 'tool';
@@ -193,7 +242,7 @@ function decode(tool: string, relative: string, state: State, row: Row, position
 	event.kind = error ? 'error' : (recorded != null || Object.keys(u).length) ? 'usage' : 'unknown';
 	if (error) event.errorClass = classify(m.errorMessage ?? row.error ?? m.stopReason);
 	if (cost != null) Object.assign(event, { amount: cost, amountType: 'estimated', currency: 'USD' });
-	Object.assign(event, tokens(u), { model: text(m.model) ?? state.model, provider: text(m.provider) ?? state.provider,
+	Object.assign(event, tokens(u, tool), { model: text(m.model) ?? state.model, provider: text(m.provider) ?? state.provider,
 		protocol: text(m.api), durationMs: count(m.duration ?? m.durationMs) });
 	const stop = m.stopReason ?? m.stop_reason;
 	if (!error && row.type !== 'model_usage' && (stop === 'stop' || stop === 'end_turn')) return [event, { ...eventBase(event), id: `${event.id}:end`, kind: 'completed' }];

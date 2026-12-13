@@ -267,6 +267,8 @@ export function openHistory(path: string) {
 		const totals = prepare<Summary, []>(`SELECT count,known,CASE WHEN known>0 THEN tokens END AS total FROM usage_summary`);
 		const enrich = prepare(`UPDATE events SET ${fields.map(k => `${k}=coalesce(${k},?)`).join(",")}
 			WHERE tool=? AND instance=? AND session=? AND id=?`);
+		const fillClaudeCache = prepare(`UPDATE events SET cacheWrite=?,total=coalesce(?,total)
+			WHERE tool='claude' AND instance=? AND session=? AND id=?`);
 		const fillClaudeCost = prepare(`UPDATE events SET amount=?, amountType=?, currency=?
 			WHERE tool='claude' AND instance=? AND session=? AND id=?`);
 		const discardProvisional = prepare(`DELETE FROM events WHERE tool='dsh' AND instance=? AND session=? AND id=?
@@ -441,6 +443,15 @@ export function openHistory(path: string) {
 					}
 					continue;
 				}
+				// Earlier Codex readers treated every turn completion as successful.
+				if (allowEnrichment && s.tool === 'codex' && old?.kind === 'completed' && row.kind === 'failed'
+					&& old.time === row.time && old.request === (row.request ?? null) && row.errorClass
+					&& fields.every((k,i) => k === 'kind' || old[k] == null || old[k] === values[i])) {
+					settle.run(...values,s.tool,s.instance,row.session,row.id);
+					invalidate();
+					changed = true;
+					continue;
+				}
 				// Claude can repeat an assistant ID across files and beyond the reader's recent window.
 				if (allowEnrichment && s.tool === 'claude' && old?.kind === 'completed' && row.kind === 'completed'
 					&& row.id.endsWith(':end')) continue;
@@ -451,9 +462,19 @@ export function openHistory(path: string) {
 						// Keep the first reported price, including zero, when tokens arrive later.
 						if (old.amount != null) values[fields.indexOf('amount')] = old.amount;
 						settle.run(...values, s.tool, s.instance, row.session, row.id);
-					} else if (old.amount == null && row.amount != null) {
-						fillClaudeCost.run(row.amount,row.amountType ?? null,row.currency ?? null,s.instance,row.session,row.id);
-					} else continue;
+					} else {
+						const price = old.amount == null && row.amount != null;
+						const cache = old.cacheWrite == null && row.cacheWrite != null && old.time === row.time &&
+							old.input === (row.input ?? null) && old.output === (row.output ?? null) && old.cacheRead === (row.cacheRead ?? null);
+						if (!price && !cache) continue;
+						if (price) fillClaudeCost.run(row.amount!,row.amountType ?? null,row.currency ?? null,s.instance,row.session,row.id);
+						if (cache) {
+							// Only correct a derived total when both versions match the exact component sums.
+							const derived = old.input != null && old.output != null && old.total === old.input + old.output + (old.cacheRead ?? 0)
+								&& row.total === old.total + row.cacheWrite!;
+							fillClaudeCache.run(row.cacheWrite!,derived ? row.total! : null,s.instance,row.session,row.id);
+						}
+					}
 					invalidate();
 					changed = true;
 					continue;

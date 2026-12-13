@@ -150,7 +150,8 @@ async function run() {
 		for (let i = 0; i < 50; i++) {
 			for (const win of BrowserWindow.getAllWindows()) {
 				if (win === desktop.win || backgrounds.includes(win) || !win.isVisible() || win.webContents.isLoading()) continue;
-				if (await win.webContents.executeJavaScript(`document.body.classList.contains('${kind}') && !!document.querySelector('#tool-codex')`)) return win;
+				const selector = kind === 'strip' ? '#strip:not([hidden])' : '#tool-codex';
+				if (await win.webContents.executeJavaScript(`document.body.classList.contains('${kind}') && !!document.querySelector('${selector}')`)) return win;
 			}
 			await delay(100);
 		}
@@ -214,7 +215,7 @@ async function run() {
 	}
 	background = backgrounds[0];
 	hud.setBounds(original);
-	for (const mode of ['expanded','tiny','standard']) {
+	for (const mode of ['expanded','strip','tiny','standard']) {
 		await hud.webContents.executeJavaScript('document.querySelector("#mode").click()');
 		await surface(mode);
 		const {width,height} = hud.getContentBounds();
@@ -222,17 +223,38 @@ async function run() {
 		for (let i=0; i<30 && !await painted(); i++) await delay(50);
 		assert.ok(await painted(), `HUD viewport should follow ${mode} bounds`);
 		assert.equal(await hud.webContents.executeJavaScript('document.body.scrollWidth <= innerWidth'),true);
+		if (mode === 'strip') {
+			assert.equal((await evaluate('window.monitor.layout()')).mode,3);
+			assert.ok(height < 50 && width < 260);
+			assert.equal(await hud.webContents.executeJavaScript('surface.read().then(r=>r.glass)'),null);
+			assert.match(await hud.webContents.executeJavaScript('document.body.innerText'), /12 Token/);
+			assert.equal(await hud.webContents.executeJavaScript('document.querySelector("#strip").scrollWidth <= document.querySelector("#strip").clientWidth'),true);
+			fs.writeFileSync(path.resolve(__dirname,'../.tmp/monitor-strip.png'),(await hud.webContents.capturePage()).toPNG());
+			await evaluate(`window.monitor.configureLayout({...${JSON.stringify(custom)},mode:3,fontSize:16})`);
+			const stripText = () => hud.webContents.executeJavaScript('document.querySelector("#strip").textContent');
+			for (let i=0;i<40 && !(await stripText()).includes('2.4');i++) await delay(50);
+			assert.match(await stripText(), /2\.4.*分/);
+			assert.equal(await hud.webContents.executeJavaScript(`document.querySelector('#handle').dataset.locked==='true' && document.body.scrollWidth <= innerWidth`),true);
+			for (const [metric,expected] of [['health',/活跃.*异常/],['tools',/Codex 12/],['alerts',/提醒|实时数据/],['budget',/本月|预算|计价/]]) {
+				await evaluate(`window.monitor.configureLayout({...${JSON.stringify(custom)},mode:3,metrics:['${metric}']})`);
+				for (let i=0;i<40 && !expected.test(await stripText());i++) await delay(50);
+				assert.match(await stripText(),expected);
+			}
+			await evaluate(`window.monitor.configureLayout({...${JSON.stringify(custom)},mode:3,metrics:['total','health','rate','alerts','budget','tools'],fontSize:13,opacity:100,locked:false})`);
+		}
 	}
 	fs.writeFileSync(path.resolve(__dirname,'../.tmp/monitor-hud.png'),(await hud.webContents.capturePage()).toPNG());
-	console.log('Native glass bright/dark response and three modes verified');
+	console.log('Native glass bright/dark response, four modes and single-line metric selection verified');
 	assert.match(await hud.webContents.executeJavaScript('document.body.innerText'), /12 Token/);
 	await hud.webContents.executeJavaScript('document.querySelector("#dock").click()');
 	const docked = () => hud.webContents.executeJavaScript('!document.querySelector("#restore").hidden && document.querySelector("main").hidden');
 	for (let i = 0; i < 30 && !await docked(); i++) await delay(50);
 	assert.ok(await docked() && hud.getBounds().width < 70);
+	assert.equal(await hud.webContents.executeJavaScript('surface.read().then(r=>r.glass)'),null);
 	await hud.webContents.executeJavaScript('document.querySelector("#restore").click()');
 	for (let i = 0; i < 30 && await docked(); i++) await delay(50);
 	assert.ok(!await docked() && hud.getBounds().width > 250);
+	assert.ok(await hud.webContents.executeJavaScript('surface.read().then(r=>!!r.glass)'));
 	await toggle('#toggle-hud');
 	for (let i=0; i<40 && hud.isVisible(); i++) await delay(50);
 	assert.equal(hud.isVisible(),false);

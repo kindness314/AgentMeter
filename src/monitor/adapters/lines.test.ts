@@ -77,12 +77,75 @@ test('a new Codex header resets cumulative usage and model context in a joined a
 	expect(events.filter(e=>e.kind==='usage').map(e=>[e.session,e.model,e.total])).toEqual([['old','old-model',7],['new',undefined,7]]);
 });
 
+test('Codex terminal failures preserve replay IDs and stay separate from request errors', async () => {
+	const prefix = lines({ timestamp, type:'session_meta', payload:{ id:'s' } });
+	const event = (payload: unknown) => ({ timestamp, type:'event_msg', payload });
+	const terminal = (codex_error_info: unknown, type = 'task_complete') => event({ type, turn_id:'t', duration_ms:125,
+		error:{ codex_error_info, message:'private' }, last_agent_message:'private' });
+	const tail = lines(terminal('usage_limit_exceeded'), terminal('context_window_exceeded','turn_complete'),
+		terminal({response_stream_connection_failed:{http_status_code:429}}), terminal('future_error'),
+		event({type:'stream_error',message:'private timeout'}), event({type:'task_complete',error:null,duration_ms:0}));
+	const offset = Buffer.byteLength(prefix);
+	const { events } = await parse('codex',prefix+tail,offset);
+	expect(events[0]).toMatchObject({ id:`line-${offset}`, durationMs:125 });
+	expect(events.map(e=>[e.kind,e.errorClass])).toEqual([
+		['failed','配额'],['failed','上下文'],['failed','限流'],['failed','未知'],['error','网络'],['completed',undefined],
+	]);
+	expect(events.at(-1)?.durationMs).toBe(0);
+	expect(JSON.stringify(events)).not.toContain('private');
+	expect((await parse('codex',prefix+tail,0,'archive.jsonl.gz')).events.slice(1)).toEqual(events);
+});
+
+test('Codex patch outcomes use the call identity and never import patch contents or duplicate response usage', async () => {
+	const patch = (call_id: string, status: string, turn_id = 't') => ({timestamp,type:'event_msg',payload:{type:'patch_apply_end',
+		turn_id,call_id,status,success:status==='completed',changes:{'private':{}},stdout:'private',stderr:'private'}});
+	const usage = {input_tokens:12,cached_input_tokens:7,output_tokens:3,total_tokens:15};
+	const {events} = await parse('codex',lines({timestamp,type:'session_meta',payload:{id:'s'}},
+		patch('a','completed'),patch('a','completed'),patch('b:c','failed'),patch('c','declined','t:b'),
+		{timestamp,type:'token_usage_record',payload:{thread_id:'s',turn_id:'t',session_id:'s',root_turn_id:'t',response_id:'r',
+			usage,turn_token_usage:usage,thread_token_usage:usage}},
+		{timestamp,type:'event_msg',payload:{type:'token_count',info:{last_token_usage:usage,total_token_usage:usage}}}));
+	expect(events.map(e=>e.kind)).toEqual(['session','tool','tool_error','tool_error','usage']);
+	expect(events[2].errorClass).toBe('工具');
+	expect(events[4]).toMatchObject({total:15,cacheRead:7});
+	expect(JSON.stringify(events)).not.toContain('private');
+});
+
 test('Claude subagent segments share one request and split cache accounting', async () => {
 	const row = { type: 'assistant', timestamp, sessionId: 's', requestId: 'req', message: { id: 'msg', model: 'm', usage: { input_tokens: 2, output_tokens: 4, cache_creation_input_tokens: 1, cache_read_input_tokens: 8 } } };
 	const { events } = await parse('claude', lines(row, { ...row, uuid: 'other' }), 0, 'project/s/subagents/agent-ab.jsonl');
 	expect(events.filter(e => e.kind === 'usage')).toHaveLength(1);
 	expect(events.find(e => e.kind === 'usage')).toMatchObject({ parent: 's', origin: 'child', request: 'req', total: 15 });
 });
+test('Claude uses cache creation TTLs only when no aggregate is reported and keeps recorded costs', async () => {
+	const row = (id: string, usage: object) => ({type:'assistant',timestamp,sessionId:'s',costUSD:0.25,
+		message:{id,usage:{input_tokens:2,output_tokens:3,cache_read_input_tokens:4,...usage}}});
+	const split = {cache_creation:{ephemeral_5m_input_tokens:5,ephemeral_1h_input_tokens:6}};
+	const prefix = lines(row('a',split));
+	const data = prefix + lines(row('a',split),row('b',{...split,cache_creation_input_tokens:0}),
+		row('c',{...split,cache_creation_input_tokens:17}),row('d',{...split,total_tokens:31}),
+		row('e',{cache_creation:{ephemeral_1h_input_tokens:2}}),row('f',{cache_creation:{ephemeral_5m_input_tokens:0}}));
+	const {events} = await parse('claude',data);
+	expect(events.map(e=>[e.cacheWrite,e.total,e.amount])).toEqual([
+		[11,20,0.25],[0,9,0.25],[17,26,0.25],[11,31,0.25],[2,11,0.25],[0,9,0.25],
+	]);
+	expect((await parse('claude',data,Buffer.byteLength(prefix))).events).toEqual(events.slice(1));
+	expect((await parse('claude',data,0,'log.jsonl.gz')).events).toEqual(events);
+	const other = {...message,message:{...message.message,usage:{input:2,output:3,...split}}};
+	expect((await parse('pi',lines(header,other))).events[1].total).toBe(5);
+});
+
+test('Claude rejects partial malformed or overflowing cache splits without inventing writes', async () => {
+	const splits = [{}, ...[-1,1.5,'5',Number.MAX_SAFE_INTEGER].map(value=>({ephemeral_5m_input_tokens:value,ephemeral_1h_input_tokens:1}))];
+	const rows = splits.map((cache_creation,i)=>({type:'assistant',timestamp,sessionId:'s',
+		message:{id:`m${i}`,usage:{input_tokens:2,output_tokens:3,cache_creation}}}));
+	const {events} = await parse('claude',lines(...rows));
+	expect(events.map(e=>[e.cacheWrite,e.total])).toEqual(splits.map(()=>[undefined,5]));
+	const overflow = {input_tokens:1,output_tokens:1,cache_creation:{ephemeral_1h_input_tokens:Number.MAX_SAFE_INTEGER}};
+	const batch = await parse('claude',lines({...rows[0],message:{id:'overflow',usage:overflow}}));
+	expect(batch.events[0].total).toBeUndefined();
+});
+
 test('Claude reads finite nonnegative per-response USD estimates without importing session totals or other tools’ prices', async () => {
 	const values = [0, 0.0125, null, -1, '0.01', undefined];
 	const rows = values.map((costUSD, i) => ({ type:'assistant', sessionId:'s', timestamp, costUSD, total_cost_usd:99,
