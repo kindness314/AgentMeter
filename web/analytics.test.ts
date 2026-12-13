@@ -266,6 +266,54 @@ test('unknown totals remain missing and currencies never combine across price ty
 	expect(analyze([]).totals).toMatchObject({ total: null, speed: null, errorRate: null });
 });
 
+test('pricing distinguishes recorded zero, incomplete cost fields and non-usage events in the same session', () => {
+	const rows = [
+		row(1, { kind: 'session' }), row(2, { kind: 'error', total: 999 }),
+		row(3, { amount: 0, amountType: 'actual', currency: 'USD', total: 30 }),
+		row(4, { amount: 0.5, amountType: 'estimated', currency: 'USD', total: 5 }),
+		row(5, { amount: 1, amountType: 'subscription', currency: 'CNY' }),
+		row(6, { amount: 2, amountType: 'actual', total: 40 }),
+		row(7, { amount: 3, currency: 'USD', total: 0 }),
+		row(8, { currency: 'USD', amountType: 'estimated' }),
+	];
+	const result = analyze(rows, { groupBy: 'pricing' });
+	const coverage = { count: 6, unpriced: 3, unpricedKnown: 2, unpricedTokens: 40, pricingRate: 0.5 };
+	for (const stats of [result.totals, result.sessions[0], result.trend[0]]) expect(stats).toMatchObject(coverage);
+	expect(result.groups.find(g => g.key === 'priced')).toMatchObject({ count: 3, pricingRate: 1, unpricedTokens: 0 });
+	expect(result.groups.find(g => g.key === 'unpriced')).toMatchObject({ count: 3, pricingRate: 0, unpricedTokens: 40, costs: [] });
+	expect(result.groups.find(g => g.key === 'na')).toMatchObject({ count: 0, pricingRate: null, unpricedTokens: null });
+	expect(result.evaluation.find(item => item.title === '计价覆盖率')?.detail).toContain('3/6');
+	for (const [pricing, times] of Object.entries({ na: [1, 2], priced: [3, 4, 5], unpriced: [6, 7, 8] })) {
+		expect(analyze(rows, { filters: { pricing } }).events.map(event => event.time)).toEqual(times);
+	}
+});
+
+test('filtered pricing gaps survive narrowed search, late records, comparisons and all report formats', () => {
+	const history = prepareHistory([row(1, { model: 'alpha', total: 9 }), row(5, { model: 'alpha' }),
+		row(6, { model: 'alpha', amount: 0, amountType: 'estimated', currency: 'USD', total: 7 }),
+		row(7, { model: 'beta', total: 500 }), row(8, { kind: 'error', model: 'alpha' })]);
+	const options = { from: 5, to: 10, compare: 'previous', filters: { pricing: 'unpriced' }, search: 'alp', groupBy: 'model' };
+	const before = summarizeHistory(history, options);
+	expect(before.totals).toMatchObject({ count: 1, pricingRate: 0, unpricedKnown: 0, unpricedTokens: null });
+	expect(before.comparison).toMatchObject({ unpriced: 1, unpricedTokens: 9 });
+	expect(analyze(history, { ...options, filters: { pricing: 'priced' } }).totals.total).toBe(7);
+	history.append([row(9, { model: 'alpha', total: 0 })]);
+	expect(summarizeHistory(history, { ...options, search: 'alpha' }).totals.unpricedTokens).toBe(0);
+	history.append([row(6, { id: 'late', model: 'alpha', total: 41 })]);
+	const updated = analyze(history, options);
+	expect(updated.groups[0]).toMatchObject({ key: 'alpha', unpriced: 3, unpricedKnown: 2, unpricedTokens: 41 });
+	expect(before.totals.unpricedTokens).toBeNull();
+	const json = JSON.parse(report(updated, 'json'));
+	expect(json.metadata.filters).toEqual({ pricing: 'unpriced' });
+	expect(json.totals.unpricedTokens).toBe(41);
+	for (const format of ['md', 'csv']) {
+		const text = report(updated, format);
+		expect(text).toContain('计价覆盖率');
+		expect(text).toContain('已知未计价 Token');
+		expect(text).toContain(format === 'csv' ? '"2","41","0"' : '| 2 | 41 | 0 |');
+	}
+});
+
 test('group drilldown keeps historical status evidence, parent and instance scope', () => {
 	const rows = [row(1, { kind: 'session', project: 'Alpha' }), row(2, { kind: 'waiting' }), row(3, { total: 9 }),
 		row(4, { instance: 'b', parent: 'p', origin: null, total: 3 }), row(5, { kind: 'completed' })];

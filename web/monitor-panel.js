@@ -1,3 +1,5 @@
+import { pricingStatus } from './analytics.js';
+
 export const tools = {
 	omp: 'omp', codex: 'Codex', claude: 'Claude Code', opencode: 'OpenCode', gemini: 'Gemini CLI',
 	cursor: 'Cursor', antigravity: 'Antigravity', pi: 'Pi', dsh: 'dsh',
@@ -5,12 +7,13 @@ export const tools = {
 export const dimensions = {
 	tool: '工具', instance: '实例', project: '项目', model: '模型', provider: '供应商', access: '接入方式',
 	protocol: '请求协议', origin: '调用来源', entry: '使用入口', sessionType: '会话类型', status: '会话状态',
-	errorClass: '错误分类', kind: '事件类型', amountType: '费用类型', currency: '币种', metering: '计量口径',
+	errorClass: '错误分类', kind: '事件类型', pricing: '计价状态', amountType: '费用类型', currency: '币种', metering: '计量口径',
 };
 export const statuses = { active: '运行中', waiting: '等待中', completed: '已完成', failed: '异常', exited: '已退出', unknown: '未知' };
+export const pricing = { priced: '已计价', unpriced: '未计价', na: '非用量事件' };
 const sessionType = { main: '主会话', child: '子任务' };
 const labels = {
-	tool: tools, status: statuses, origin: sessionType, sessionType,
+	tool: tools, status: statuses, origin: sessionType, sessionType, pricing,
 	kind: { ...statuses, usage: '用量', session: '会话记录', error: '请求错误', tool: '工具调用', tool_error: '工具错误' },
 	errorClass: { rate_limit: '限流', quota: '配额', auth: '认证', network: '网络', context: '上下文', model: '模型', service: '服务', tool: '工具', interrupted: '中断', unknown: '未知' },
 	amountType: { actual: '实际金额', estimated: '估算金额', subscription: '订阅等价' },
@@ -137,14 +140,28 @@ function cacheNote(stats) {
 	if (!stats.cacheSamples) return note('没有可计算占比的记录。需要完整的输入和缓存数据，且输入总量大于零。');
 	return note(`占比覆盖 ${num(stats.cacheSamples)} / ${num(stats.count)} 条用量记录。完整输入 ${num(stats.cacheSampleInput)} Token，其中 ${num(stats.cacheSampleRead)} Token 来自缓存。`);
 }
-const costHeaders = [...Object.values(labels.amountType), '未计价记录'];
-const costCells = stats => [...Object.keys(labels.amountType).map(type => numeric(amounts(stats, type))), numeric(num(stats.unpriced))];
-export function breakdown(stats) {
+const costHeaders = [...Object.values(labels.amountType), '已知未计价 Token', '未计价记录'];
+const costCells = stats => [...Object.keys(labels.amountType).map(type => numeric(amounts(stats, type))),
+	numeric(num(stats.unpricedTokens)), numeric(num(stats.unpriced))];
+function pricingLine(stats, selected, change) {
+	const line = el('div', 'line footnote', '计价覆盖率', numeric(rate(stats.pricingRate)));
+	if (stats.count) line.append(`已计价 ${num(stats.count - stats.unpriced)} / ${num(stats.count)} 条用量记录`);
+	const missing = stats.unpriced - stats.unpricedKnown;
+	if (missing) line.append(`，未计价中有 ${num(missing)} 条缺少 Token 总量`);
+	if (selected || stats.unpriced) {
+		const toggle = button(selected ? '移除未计价筛选' : '只看未计价', () => change(selected ? '' : 'unpriced'));
+		toggle.id = 'unpriced';
+		line.append(toggle);
+	}
+	return line;
+}
+export function breakdown(stats, selected, change) {
 	return el('section', '', heading('用量与费用'),
 		pairs([...measures.slice(2).map(([key, title]) => [title, num(stats[key])]), [cacheTitle, rate(stats.cacheReadRate)]], 'metrics compact'),
 		cacheNote(stats),
 		table('费用明细', costHeaders, [costCells(stats)]),
-		note('总量遵循来源计量口径，缓存读写单列。不同币种与费用类型分别展示。'));
+		pricingLine(stats, selected, change),
+		note('已计价包含实际金额、估算和订阅等价。不同币种分别统计，缺少费用的记录不计入金额。'));
 }
 export function comparison(result) {
 	const previous = result.comparison;
@@ -272,6 +289,7 @@ export function sessionDetails(row, rows, expand) {
 		['类型', display('sessionType', row.sessionType)], ['父会话', row.parent ?? '—'], ['状态', state('status', row.status)], ['状态证据时间', time(row.statusTime)],
 		['首次记录', time(row.startTime)], ['最后活动', time(row.lastTime)], ['Token 总量', num(row.total)], ['请求', num(row.requests)],
 		[cacheTitle, rate(row.cacheReadRate)], ['占比样本', `${num(row.cacheSamples)} / ${num(row.count)} 条`],
+		['计价覆盖率', rate(row.pricingRate)], ['未计价记录', num(row.unpriced)],
 	]), heading(expand ? '匹配的事件' : '全部会话事件', expand ? button('查看完整会话', expand) : ''), events(rows));
 }
 function openEvent(row) {
@@ -279,7 +297,8 @@ function openEvent(row) {
 	document.getElementById('event-body').replaceChildren(pairs([
 		['事件标识', row.id], ['时间', time(row.time)], ['会话', row.session], ['父会话', row.parent ?? '—'],
 		['请求', row.request ?? '—'], ['尝试序号', num(row.attempt)],
-		...Object.entries(dimensions).filter(([key]) => key !== 'sessionType' && key !== 'status').map(([key, label]) => [label, display(key, row[key])]),
+		...Object.entries(dimensions).filter(([key]) => key !== 'sessionType' && key !== 'status')
+			.map(([key, label]) => [label, display(key, key === 'pricing' ? pricingStatus(row) : row[key])]),
 		...measures.filter(([key]) => !['requests', 'speed'].includes(key)).map(([key, label]) => [label, num(row[key])]),
 		['耗时（毫秒）', num(row.durationMs)], ['金额', row.amount == null ? '—' : money.format(row.amount)],
 	]));

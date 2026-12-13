@@ -3,7 +3,7 @@ const endOfTime = 8640000000000000;
 const textFields = ['tool', 'instance', 'session', 'id', 'kind', 'project', 'parent', 'request', 'model',
 	'provider', 'access', 'protocol', 'origin', 'entry', 'errorClass', 'metering', 'amountType', 'currency', 'status', 'sessionType'];
 const searchFields = [...textFields, 'attempt', 'time', 'input', 'output', 'cacheRead', 'cacheWrite', 'total', 'durationMs', 'amount'];
-const dimensions = new Set(searchFields);
+const dimensions = new Set([...searchFields, 'pricing']);
 const states = new Set(['active', 'waiting', 'completed', 'exited', 'failed', 'unknown']);
 const measures = ['input', 'output', 'cacheRead', 'cacheWrite', 'total'];
 const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
@@ -71,13 +71,19 @@ function cacheInput(row) {
 	return row.input + row.cacheRead + row.cacheWrite;
 }
 
+export function pricingStatus(row) {
+	if (row.kind !== 'usage') return 'na';
+	return row.amount != null && row.currency && row.amountType ? 'priced' : 'unpriced';
+}
+
 function accumulator(from, to = endOfTime) {
 	return {
 		from, to, seen: new Set(), output: 0, milliseconds: 0, stats: {
 			count: 0, known: 0, total: null, input: null, output: null, cacheRead: null, cacheWrite: null,
 			cacheSamples: 0, cacheSampleRead: null, cacheSampleInput: null,
 			requests: 0, active: 0, failed: 0, sessions: 0, children: 0, newSessions: 0, unknownSessions: 0,
-			speed: null, errorRate: null, errorCount: 0, recovered: 0, finalFailures: 0, unresolved: 0, costs: [], unpriced: 0,
+			speed: null, errorRate: null, errorCount: 0, recovered: 0, finalFailures: 0, unresolved: 0,
+			costs: [], unpriced: 0, unpricedKnown: 0, unpricedTokens: null,
 		},
 	};
 }
@@ -118,9 +124,14 @@ function add(target, row, session, outcome, promptTokens, status = session.statu
 		target.milliseconds += row.durationMs;
 		s.speed = target.output * 1000 / target.milliseconds;
 	}
-	const { amount, amountType, currency } = row;
-	if (amount == null || !currency || !amountType) s.unpriced++;
-	else {
+	if (pricingStatus(row) === 'unpriced') {
+		s.unpriced++;
+		if (row.total != null) {
+			s.unpricedKnown++;
+			s.unpricedTokens = (s.unpricedTokens ?? 0) + row.total;
+		}
+	} else {
+		const { amount, amountType, currency } = row;
 		const cost = s.costs.find(c => c.currency === currency && c.amountType === amountType);
 		if (cost) cost.amount += amount;
 		else s.costs.push({ currency, amountType, amount });
@@ -197,6 +208,7 @@ function fieldValue(row, session, name) {
 	return value == null && (name === 'project' || name === 'parent') ? session[name] : value;
 }
 function field(row, session, name) {
+	if (name === 'pricing') return pricingStatus(row);
 	const value = fieldValue(row, session, name);
 	return value == null || value === '' ? unknown : String(value);
 }
@@ -464,6 +476,8 @@ function select(index, options, mode) {
 		const result = live || fields ? { ...fields, ...stats } : stats;
 		if (live) result.costs = stats.costs.map(cost => ({...cost}));
 		result.cacheReadRate = stats.cacheSampleInput ? stats.cacheSampleRead / stats.cacheSampleInput : null;
+		result.pricingRate = stats.count ? (stats.count - stats.unpriced) / stats.count : null;
+		if (stats.count && !stats.unpriced) result.unpricedTokens = 0;
 		return result;
 	}
 	if (totalsOnly) return snapshot(total);
@@ -518,6 +532,7 @@ function evaluate({ totals, events, sessions }, from) {
 		{ title: '请求活跃时长', detail: `${timed ? (busyMs / 1000).toFixed(1) + ' 秒' : unknown}，按结束时间和耗时合并重叠区间，覆盖 ${timed}/${totals.requests} 次尝试` },
 		{ title: '重试率', detail: `同一会话重复请求标识的额外尝试 ${ratio(retries, identified)}，已知尝试编号去重，缺少请求标识 ${missingRequest} 条` },
 		{ title: '请求错误率', detail: `错误尝试占用量和错误记录 ${ratio(totals.errorCount, totals.requests)}，恢复 ${totals.recovered}，确认失败 ${totals.finalFailures}，结果未知 ${totals.unresolved}` },
+		{ title: '计价覆盖率', detail: `有金额、币种和费用类型的用量记录占 ${ratio(totals.count - totals.unpriced, totals.count)}，含估算与订阅等价。未计价 ${totals.unpriced} 条，其中 ${totals.unpriced - totals.unpricedKnown} 条缺少 Token 总量` },
 		{ title: '缓存读取占比', detail: `从缓存读取的 Token 占完整输入 ${totals.cacheSamples ? ratio(totals.cacheSampleRead, totals.cacheSampleInput) : unknown}，覆盖 ${totals.cacheSamples}/${totals.count} 条用量记录` },
 		{ title: '缓存读取频率', detail: `有缓存读取的用量记录占已知记录 ${ratio(cached, cacheSamples)}，缺失 ${totals.count - cacheSamples} 条` },
 		{ title: '工具失败率', detail: `工具错误占工具结果 ${ratio(toolFailures, tools)}` },
@@ -554,6 +569,7 @@ const columns = {
 	active: '活跃', failed: '异常', sessions: '主会话', children: '子任务', newSessions: '新主会话', unknownSessions: '类型未知',
 	speed: '输出 Token/秒', unpriced: '费用未覆盖', costs: '分币种费用',
 	cacheSamples: '缓存占比样本数', cacheSampleRead: '样本缓存读取 Token', cacheSampleInput: '样本完整输入 Token', cacheReadRate: '缓存读取占比（比例）',
+	unpricedKnown: '总量已知的未计价记录', unpricedTokens: '已知未计价 Token', pricingRate: '计价覆盖率（比例）',
 };
 
 export function report(result, format) {

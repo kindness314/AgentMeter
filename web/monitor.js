@@ -92,9 +92,9 @@ function fillFilters() {
 		if (key === 'tool') continue;
 		const choices = new Set(['未知']);
 		if (key === 'sessionType') { choices.add('main'); choices.add('child'); }
-		else if (key === 'status') {
+		else if (key === 'status' || key === 'pricing') {
 			choices.clear();
-			for (const value of Object.keys(panel.statuses)) choices.add(value);
+			for (const value of Object.keys(key === 'status' ? panel.statuses : panel.pricing)) choices.add(value);
 		} else {
 			for (const row of rows) if (row[key]) choices.add(row[key]);
 		}
@@ -302,7 +302,10 @@ function render() {
 				button('查看会话状态', () => navigate('sessions')), button('查看错误记录', () => navigate('errors'))));
 		}
 		if (query.compare) parts.push(panel.comparison(result));
-		if (page !== 'overview') parts.push(panel.breakdown(totals));
+		if (page !== 'overview') parts.push(panel.breakdown(totals, query.filters.pricing === 'unpriced', value => {
+			setFilter('pricing', value);
+			changed();
+		}));
 		if (eventCount || page !== 'overview') {
 			const trend = panel.trend(result, value => { query.bucket = value; changed(); });
 			const groups = panel.groups(result, page !== 'overview', value => { query.groupBy = value; changed(); }, drill);
