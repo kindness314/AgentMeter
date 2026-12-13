@@ -54,6 +54,19 @@ async function inspect(win) {
 	assert.equal(await evaluate('document.querySelector("#total").textContent'), '9,450');
 	assert.equal(await evaluate('window.monitor.events().then(result=>result.pages.some(page=>page.includes("DO_NOT_FORWARD")))'), false);
 	fs.writeFileSync(path.resolve(__dirname, "../.tmp/monitor-overview.png"), (await win.webContents.capturePage()).toPNG());
+	const capture = async name => {
+		await evaluate('new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve(true))))');
+		assert.ok(await evaluate('document.documentElement.scrollWidth <= innerWidth'));
+		fs.writeFileSync(path.resolve(__dirname,`../.tmp/monitor-${name}.png`),(await win.webContents.capturePage()).toPNG());
+	};
+	await click('#edit-dashboard');
+	await click('#dashboard-items input[value="live"]');
+	await click('#dashboard-items input[value="costs"]');
+	await click('#dashboard-items [aria-label="上移分组明细"]');
+	await click('#save-dashboard');
+	assert.equal(await evaluate('document.querySelector("#live")?.offsetHeight || 0'),0);
+	assert.ok(await evaluate(`!!document.querySelector('table[aria-label="费用明细"]') && document.querySelector('#groupBy').compareDocumentPosition(document.querySelector('#bucket'))===Node.DOCUMENT_POSITION_FOLLOWING`));
+	await capture('custom-overview');
 	await click('[data-group="omp"]');
 	await click('[data-session]');
 	await click('#session-dialog [data-event]');
@@ -66,6 +79,38 @@ async function inspect(win) {
 	assert.equal(await evaluate('document.documentElement.scrollWidth <= innerWidth'), true);
 	fs.writeFileSync(path.resolve(__dirname, "../.tmp/monitor-small.png"), (await win.webContents.capturePage()).toPNG());
 	console.log("Native samples, usage coverage, total, privacy, event drilldown and compact layout verified");
+	await click('#toggle-scenarios');
+	const input = (id,value) => evaluate(`(() => { const field=document.getElementById(${JSON.stringify(id)});field.value=${JSON.stringify(value)};field.dispatchEvent(new Event(field.tagName==='SELECT'?'change':'input')); })()`);
+	for (const key of ['input','cacheRead','cacheWrite','output']) await input(`scenario-${key}`,'1000');
+	assert.match(await read(), /模拟总额 USD 6\.125/);
+	await input('subscription-price','3.0625');
+	assert.match(await read(), /没有符合条件的用量/);
+	await input('subscription-mode','simulated');
+	assert.match(await read(), /回本倍数 2 倍/);
+	await capture('scenarios');
+	await evaluate('document.querySelector("#subscription-result").scrollIntoView({block:"center"})');
+	await capture('return');
+	await click('#scenario-result summary');
+	for(let i=0;i<30 && !await evaluate('!!document.querySelector("#scenario-result [data-event]")');i++) await delay(50);
+	await click('#scenario-result [data-event]');
+	assert.ok(await evaluate('document.querySelector("#event-dialog").open'));
+	await click('#close-event');
+	await click('[data-tab="reports"]');
+	await click('#open-digests');
+	for (let i=0;i<60 && !await evaluate('!!document.querySelector("#digest-kind")');i++) await delay(50);
+	const digestTotal = () => evaluate('document.querySelector("#digest-total").innerText');
+	assert.equal(await digestTotal(),'1,950');
+	await capture('digests');
+	const archive = await evaluate('window.monitor.digests()');
+	assert.doesNotMatch(JSON.stringify(archive),/DO_NOT_FORWARD|example|session-|fixture|private|model/i);
+	for (const kind of ['week','month','day']) {
+		await input('digest-kind',kind);
+		const expected = archive.find(row=>row.kind===kind);
+		assert.equal(await digestTotal(),expected.total?.toLocaleString('zh-CN') ?? '—');
+	}
+	await click('#close-digests');
+	await click('[data-tab="stats"]');
+	console.log('Dashboard ordering, cost simulation, subscription return and automatic reports verified');
 	await click('#reset');
 	const sessions = path.join(root,'.pi','agent','sessions');
 	const append = (id, session = 6, time = Date.now()) => fs.appendFileSync(path.join(sessions,`${session}.jsonl`),
@@ -155,6 +200,11 @@ async function inspect(win) {
 	await restored;
 	await total('2,280');
 	assert.equal(await evaluate('document.querySelector("#preset").value'),'today');
+	assert.ok(await evaluate(`!!document.querySelector('table[aria-label="费用明细"]') && !document.querySelector('#live')`));
+	await click('#edit-dashboard');
+	await click('#default-dashboard');
+	await click('#save-dashboard');
+	assert.ok(await evaluate(`!!document.querySelector('#live') && !document.querySelector('table[aria-label="费用明细"]')`));
 	const outsideToday = evaluate(`new Promise((resolve, reject) => {
 		const total = document.querySelector('#total');
 		const group = document.querySelector('[data-group="pi"]');
@@ -183,6 +233,13 @@ async function inspect(win) {
 	await evaluate(`Array.from(document.querySelectorAll('#session-body button')).find(b=>b.textContent==='查看完整会话').click()`);
 	for (let i=0;i<60 && !(await ids()).includes('prior-b');i++) await delay(50);
 	assert.deepEqual(await ids(),['session','prior-a','prior-b',...todayIds]);
+	await evaluate('document.querySelector(".session-flow").scrollIntoView({block:"center"})');
+	assert.ok(await evaluate('document.querySelectorAll(".flow-slot input:checked").length===1 && document.querySelector(".flow-details").innerText.includes("已知 Token")'));
+	await click('.flow-slot input');
+	await click('.flow-open');
+	assert.ok(await evaluate('document.querySelector("#event-dialog").open'));
+	await click('#close-event');
+	await capture('session-flow');
 	await click('#close-session');
 	await click('[data-tab="overview"]');
 	await click('#reset');

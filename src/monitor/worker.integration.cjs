@@ -22,6 +22,7 @@ const invalid = [...routes.map(route => JSON.stringify({ type: `/api/${route}` }
 	'{"type":"watch","id":1,"root":"forbidden"}', '{"type":"unwatch","id":1}',
 	'{"type":"events","cursor":-1}', '{"type":"events","cursor":"1"}',
 	'{"type":"dashboard","path":"PRIVATE"}', '{"type":"rescan","tool":"pi"}',
+	'{"type":"digests","path":"PRIVATE"}', '{"type":"digests","from":0}',
 	'{"type":"backup","path":"PRIVATE"}', '{"type":"restore","id":"../PRIVATE","root":"PRIVATE"}',
 	'{"type":"charges","from":0,"to":1,"cursor":0}', '{"type":"charges","from":1,"to":1}',
 	'{"type":"charges","from":0,"to":1,"extra":true}',

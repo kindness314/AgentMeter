@@ -2,7 +2,9 @@ import { activityHistory, analyze, comparisonPeriod, decodePage, prepareHistory,
 import * as panel from './monitor-panel.js';
 import { defaults as watchDefaults, monthlyWatch, validatePolicy, watchSpan } from './budget.js';
 import { applyPrices, inclusiveInput, priceBook, supportsRates } from './pricing.js';
-import { healthReport, restorePreferences, setupControls, showLive, syncPreferences } from './monitor-controls.js';
+import { healthReport, liveSection, restorePreferences, setupControls, setupDashboard, showLive, syncPreferences } from './monitor-controls.js';
+import { scenarioView } from './scenario-panel.js';
+import { openDigests } from './digest-panel.js';
 
 const { monitor } = window;
 const { el, button, display, tools, dimensions, options } = panel;
@@ -59,6 +61,11 @@ let busy = false;
 const loadBackups = setupControls(runAction, notify);
 try { await restorePreferences(); }
 catch { notify('无法恢复本地设置，已保留恢复文件。'); }
+let simulating = false;
+const dashboard = setupDashboard(() => { savePreferences(); render(); });
+function showBudgetNotice() {
+	return page === 'overview' && dashboard.items.includes('budget') && policy !== watchDefaults && !query.compare;
+}
 function savePreferences() {
 	void syncPreferences().then(ok => {
 		if (!ok) notify('单价或预算无法同步，请检查设置及备份状态。');
@@ -83,7 +90,7 @@ function eventRanges(span) {
 	if (page === 'budget') return [span];
 	const comparison = comparisonPeriod(span.from, span.to, query.compare);
 	if (comparison) return [span, comparison];
-	if (page === 'overview' && policy !== watchDefaults) {
+	if (showBudgetNotice()) {
 		const month = watchSpan();
 		if (span.from > month.from || span.to < month.to) return [span, month];
 	}
@@ -179,6 +186,7 @@ function clearFilters() {
 }
 function navigate(next, keepGroups = false) {
 	page = next;
+	if (!keepGroups) simulating = false;
 	document.body.dataset.page = page;
 	for (const tab of document.querySelectorAll('[data-tab]')) {
 		if (tab.dataset.tab === page) tab.setAttribute('aria-current', 'page');
@@ -246,6 +254,17 @@ function scopeLine(metadata) {
 	compare.title = compare.disabled ? '请选择有限的日期范围后再对比' : '选择对比区间';
 	compare.onchange = () => { query.compare = compare.value; changed(); };
 	const scope = el('div', 'heading scope', el('p', 'muted', `${text} · ${timeZone}`));
+	if (page === 'overview') {
+		const edit = button('自定义概览', dashboard.edit, '');
+		edit.id = 'edit-dashboard';
+		scope.append(edit);
+	}
+	if (page === 'stats') {
+		const toggle = button(simulating ? '返回统计' : '成本模拟与订阅回本', () => { simulating = !simulating; render(); }, '');
+		toggle.id = 'toggle-scenarios';
+		scope.append(toggle);
+		if (simulating) return scope;
+	}
 	if (page === 'stats' && query.groupBy !== 'project') {
 		const projects = button('项目成本', () => { query.groupBy = 'project'; changed(); }, '');
 		projects.id = 'project-costs';
@@ -279,7 +298,9 @@ function reportActions() {
 		item.setAttribute('aria-pressed', String(key === preset.value));
 		line.append(item);
 	}
-	line.append(el('label', '', '格式', select), copy, save);
+	const archive = button('自动报告', () => openDigests(runAction), '');
+	archive.id = 'open-digests';
+	line.append(el('label', '', '格式', select), copy, save, archive);
 	return line;
 }
 function render() {
@@ -318,7 +339,7 @@ function render() {
 		return;
 	}
 	const budget = page === 'budget';
-	const overviewAlerts = page === 'overview' && policy !== watchDefaults && !query.compare;
+	const overviewAlerts = showBudgetNotice();
 	if ((budget || overviewAlerts) && (!watch || Date.now() >= watch.nextAt)) watch = monthlyWatch(rows, policy);
 	const summary = page === 'overview' || page === 'stats' || page === 'reports';
 	const activity = page === 'activity';
@@ -341,25 +362,40 @@ function render() {
 	} else if (activity) {
 		const spanText = preset.value === 'all' ? '全部历史' : `${dateText(span.from)} 至 ${dateText(span.to - 1)}`;
 		parts.push(panel.activityView(result, spanText));
+	} else if (page === 'stats' && simulating) {
+		const usage = [];
+		history.visitUsage({...metadata, comparisonRange:null}, row => usage.push(row));
+		parts.push(scopeLine(metadata), scenarioView(usage, rules, () => {
+			navigate('settings');
+			byId('add-rate').scrollIntoView({block:'center'});
+		}));
 	} else if (summary) {
-		parts.push(scopeLine(metadata), panel.summary(totals), panel.countLine(totals, eventCount));
-		if (page === 'overview' && eventCount) {
-			parts.push(el('div', 'line activity', `运行中 ${totals.active}　异常 ${totals.failed}`,
-				button('查看会话状态', () => navigate('sessions')), button('查看错误记录', () => navigate('errors'))));
-		}
-		if (overviewAlerts) parts.push(panel.budgetNotice(watch, () => navigate('budget')));
-		if (query.compare) parts.push(panel.comparison(result));
-		if (page === 'stats' && result.comparison) parts.push(panel.changeView(history, result));
-		if (page === 'stats' && query.groupBy === 'project' && totals.count) parts.push(panel.projectView(result, drill));
-		if (page !== 'overview') parts.push(panel.breakdown(result, value => {
-			setFilter('pricing', value);
-			changed();
-		}, drill, editRate));
-		if (eventCount || page !== 'overview') {
-			const trend = panel.trend(result, value => { query.bucket = value; changed(); });
-			const groups = panel.groups(result, page !== 'overview', value => { query.groupBy = value; changed(); }, drill);
-			if (page === 'stats') parts.push(groups, trend);
-			else parts.push(trend, groups);
+		parts.push(scopeLine(metadata));
+		const costs = () => panel.breakdown(result, value => { setFilter('pricing', value); changed(); }, drill, editRate);
+		const trend = () => panel.trend(result, value => { query.bucket = value; changed(); });
+		const groups = () => panel.groups(result, page !== 'overview', value => { query.groupBy = value; changed(); }, drill);
+		const counts = () => el('section', '', panel.summary(totals), panel.countLine(totals, eventCount));
+		if (page === 'overview') {
+			if (query.compare) parts.push(panel.comparison(result));
+			const widgets = {
+				live: () => liveSection, summary: counts, costs, trend, groups,
+				activity: () => el('div', 'line activity', `运行中 ${totals.active}　异常 ${totals.failed}`,
+					button('查看会话状态', () => navigate('sessions')), button('查看错误记录', () => navigate('errors'))),
+				budget: () => overviewAlerts ? panel.budgetNotice(watch, () => navigate('budget'))
+					: el('div','line month-notice',button('查看本月预算与提醒', () => navigate('budget'))),
+			};
+			for (const key of dashboard.items) {
+				if (!eventCount && ['activity','groups','trend'].includes(key)) continue;
+				parts.push(widgets[key]());
+			}
+		} else {
+			parts.push(counts());
+			if (query.compare) parts.push(panel.comparison(result));
+			if (page === 'stats' && result.comparison) parts.push(panel.changeView(history, result));
+			if (page === 'stats' && query.groupBy === 'project' && totals.count) parts.push(panel.projectView(result, drill));
+			parts.push(costs());
+			if (page === 'stats') parts.push(groups(), trend());
+			else parts.push(trend(), groups());
 		}
 	} else if (page === 'sessions') parts.push(panel.sessions(result, openSession));
 	else if (page === 'errors') parts.push(panel.errors(result, openSession));
@@ -479,7 +515,7 @@ async function refresh() {
 		// Relative periods also roll over at local midnight without new events.
 		if (!lastScope || view !== (next.count ? 'results' : 'empty-library') ||
 			span.from !== result.metadata.from || span.to !== result.metadata.to ||
-			((page === 'budget' || (page === 'overview' && !query.compare && policy !== watchDefaults)) && watch && Date.now() >= watch.nextAt)) render();
+			((page === 'budget' || showBudgetNotice()) && watch && Date.now() >= watch.nextAt)) render();
 	} finally {
 		pending = false;
 		if (visible) timer = setTimeout(refresh, again ? 0 : snapshot?.progress ? 500 : 2000);
@@ -729,6 +765,8 @@ for (const [name, toggle] of [['hud', monitor.toggleHud], ['quick', monitor.togg
 	});
 }
 monitor.onFilter(tool => {
+	byId('dashboard-dialog').close();
+	byId('digest-dialog').close();
 	byId('backup-dialog').close();
 	byId('layout-dialog').close();
 	budgetDialog.close();

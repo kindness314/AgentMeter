@@ -35,7 +35,11 @@ function validateSettings(text: string, ui: boolean) {
 	check(typeof text === "string");
 	const obj = JSON.parse(text);
 	check(obj && typeof obj === "object" && !Array.isArray(obj));
-	if (ui) check(Object.keys(obj).length === 3 && ["monitorPeriod", "monitorPrices", "monitorBudget"].every(k => obj[k] === null || typeof obj[k] === "string"));
+	if (ui) {
+		const keys = ['monitorPeriod', 'monitorPrices', 'monitorBudget'];
+		if (Object.hasOwn(obj,'monitorDashboard')) keys.push('monitorDashboard');
+		check(Object.keys(obj).length === keys.length && keys.every(k => obj[k] === null || typeof obj[k] === 'string'));
+	}
 	return text;
 }
 function save(path: string, text: string) {

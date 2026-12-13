@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { applyPendingRestore, backupStatus, cancelRestore, createBackup, listBackups, protectBeforeUpgrade, scheduleRestore, verifyBackup } from './backups';
 import { defaults, validatePolicy } from '../../web/budget.js';
 import { priceBook } from '../../web/pricing.js';
+import { createDigests } from './digests';
 import { discover, type Catalog } from "./discovery";
 import { startMonitor } from "./service";
 import { desktopWatches } from "./watch";
@@ -104,7 +105,7 @@ function parse(line: string, desktop: boolean) {
 			(Array.isArray(input.files) && input.files.length > 0 && input.files.length <= 64 &&
 			input.files.every((file:unknown) => typeof file === 'string')))) return input;
 	}
-	if (count === 1 && ['snapshot', 'dashboard', 'shutdown', 'rebuild', 'preferences', 'backups', 'backup', 'cancelRestore'].includes(input.type)) return input;
+	if (count === 1 && ['snapshot', 'dashboard', 'shutdown', 'rebuild', 'preferences', 'backups', 'backup', 'cancelRestore', 'digests'].includes(input.type)) return input;
 	if (count === 2 && ['restore', 'verify'].includes(input.type) && typeof input.id === 'string') return input;
 	if (input.type === "events") {
 		if (input.session !== undefined) {
@@ -140,7 +141,25 @@ export async function serve(path: string, catalog: Catalog, useDesktopWatch = fa
 	protectBeforeUpgrade(path, '4');
 	const importing = Promise.withResolvers<void>();
 	const desktop = useDesktopWatch ? desktopWatches(message => console.log(JSON.stringify(message))) : undefined;
-	const monitor = startMonitor(path, catalog, importing.resolve, () => console.log('{"type":"changed"}'), desktop?.listen);
+	const digests = createDigests(path);
+	let midnight: ReturnType<typeof setTimeout> | undefined, delayed: ReturnType<typeof setTimeout> | undefined;
+	function updateDigests() {
+		clearTimeout(delayed);
+		delayed = undefined;
+		if (!renderer) return false;
+		try { digests.update(Date.now(),config.book); return true; }
+		catch { return false; }
+	}
+	function scheduleDay() {
+		const now = new Date();
+		const end = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
+		midnight = setTimeout(() => { updateDigests(); scheduleDay(); }, Math.max(1,end.getTime() - now.getTime()));
+	}
+	function changed() {
+		console.log('{"type":"changed"}');
+		if (midnight && !delayed) delayed = setTimeout(updateDigests,3000);
+	}
+	const monitor = startMonitor(path, catalog, importing.resolve, changed, desktop?.listen);
 	let renderer: string | undefined, scheduled: string | undefined;
 	let config = { ...defaults, book: priceBook([]) };
 	let autoFailed = false, autoTimer: ReturnType<typeof setInterval> | undefined;
@@ -189,8 +208,13 @@ export async function serve(path: string, catalog: Catalog, useDesktopWatch = fa
 						if (scheduled) scheduleRestore(path, scheduled, renderer);
 						if (!autoTimer) {
 							autoTimer = setInterval(automatic, 3600000);
-							void initial.then(() => { if (autoTimer) automatic(); });
-						}
+							void initial.then(() => {
+								if (!autoTimer) return;
+								scheduleDay();
+								updateDigests();
+								automatic();
+							});
+						} else if (midnight && !delayed) delayed = setTimeout(updateDigests,3000);
 						ok = true;
 					} catch { renderer = undefined; }
 					console.log(JSON.stringify({type:'result', ok}));
@@ -219,6 +243,7 @@ export async function serve(path: string, catalog: Catalog, useDesktopWatch = fa
 						else if (request.type === 'remove') ok = await monitor.remove(request.tool, request.instance);
 						else if (request.type === 'rescan') ok = await monitor.rescan(request.tool, request.instance);
 						else if (request.type === 'rebuild') ok = await monitor.rebuild();
+						else if (request.type === 'digests' && updateDigests()) ok = digests.list();
 						else if (request.type === 'backups') ok = { ...backupStatus(path), scheduled, autoFailed };
 						else if (request.type === 'backup' && renderer) ok = createBackup(path, renderer);
 						else if (request.type === 'verify') ok = verifyBackup(path, request.id);
@@ -239,6 +264,10 @@ export async function serve(path: string, catalog: Catalog, useDesktopWatch = fa
 	} finally {
 		clearInterval(autoTimer);
 		autoTimer = undefined;
+		clearTimeout(midnight);
+		midnight = undefined;
+		clearTimeout(delayed);
+		digests.close();
 		await monitor.stop();
 		console.log('{"type":"stopped"}');
 	}

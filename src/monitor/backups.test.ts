@@ -99,6 +99,15 @@ test("preview counts persisted events and restore keeps their cursors", () => {
 	try { expect(reopened.summary()).toEqual({ count: 1, known: 1, total: 12 }); }
 	finally { reopened.close(); }
 });
+test('dashboard preferences survive backup and unsupported renderer entries remain rejected', () => {
+	const {db} = fixture();
+	const prefs = JSON.stringify({...JSON.parse(settings),monitorDashboard:'["groups","summary"]'});
+	const saved = createBackup(db,prefs);
+	scheduleRestore(db,saved.id,settings);
+	expect(applyPendingRestore(db)).toBe(prefs);
+	expect(() => createBackup(db,JSON.stringify({...JSON.parse(settings),notes:'private'}))).toThrow();
+});
+
 test("rejects traversal, invalid renderer values, and hard links", () => {
 	const { db, desktop } = fixture();
 	expect(() => createBackup(db, settings.replace("null", "1"))).toThrow();

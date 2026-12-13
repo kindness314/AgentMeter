@@ -2,6 +2,7 @@ import { efficiency, efficiencyRows, inputSize, pricingStatus } from './analytic
 import { cacheCostSummary, inclusiveInput, supportsRates } from './pricing.js';
 import { budgetStatus, budgetWarning, projectCosts } from './budget.js';
 import { changes, changeEvidence, diagnostics, diagnosticRows } from './insights.js';
+import { sessionFlow } from './session-flow.js';
 
 export const tools = {
 	omp: 'omp', codex: 'Codex', claude: 'Claude Code', opencode: 'OpenCode', gemini: 'Gemini CLI',
@@ -89,7 +90,7 @@ export function resetPages(keepGroups = false) {
 	if (keepGroups) pages.delete('会话记录');
 	else pages.clear();
 }
-function list(title, headers, rows, cells, size = 30) {
+export function list(title, headers, rows, cells, size = 30) {
 	const container = el('div', 'list');
 	const last = Math.ceil(rows.length / size) - 1;
 	function show(page) {
@@ -559,7 +560,7 @@ function sessionLink(row, open) {
 	node.dataset.session = row.session;
 	return node;
 }
-function eventLink(row) {
+export function eventLink(row) {
 	const node = button(time(row.time), () => openEvent(row));
 	node.dataset.event = row.id;
 	node.title = '查看事件详情';
@@ -814,7 +815,8 @@ export function sessionDetails(row, rows, expand) {
 		['首次记录', time(row.startTime)], ['最后活动', time(row.lastTime)], ['Token 总量', num(row.total)], ['请求', num(row.requests)],
 		[cacheTitle, rate(row.cacheReadRate)], ['占比样本', `${num(row.cacheSamples)} / ${num(row.count)} 条`],
 		['计价覆盖率', rate(row.pricingRate)], ['未计价记录', num(row.unpriced)],
-	]), cacheEconomics(row), heading(expand ? '匹配的事件' : '全部会话事件', expand ? button('查看完整会话', expand) : ''), events(rows));
+	]), cacheEconomics(row), heading(expand ? '匹配的事件' : '全部会话事件', expand ? button('查看完整会话', expand) : ''),
+		sessionFlow(rows, openEvent), events(rows));
 }
 function openEvent(row) {
 	const dialog = document.getElementById('event-dialog');

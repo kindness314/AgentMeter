@@ -7,6 +7,7 @@
 	<meta name="color-scheme" content="dark">
 	<title>本地用量监控</title>
 	<link rel="stylesheet" href="monitor.css">
+	<link rel="stylesheet" href="session-flow.css">
 	<script type="module" src="monitor.js"></script>
 </head>
 <body data-page="overview">
@@ -50,8 +51,9 @@
 			<div id="selection" class="line" hidden></div>
 		</section>
 		<div id="detail" class="line" hidden></div>
-		<section id="live" aria-label="实时用量" hidden></section>
-		<section id="content" aria-label="查询结果" aria-busy="true"></section>
+		<section id="content" aria-label="查询结果" aria-busy="true">
+			<section id="live" aria-label="实时用量" hidden></section>
+		</section>
 		<section id="settings" hidden>
 			<div class="heading"><h2>桌面显示</h2></div>
 			<div class="line switches">
@@ -81,6 +83,19 @@
 		</section>
 		<footer>关闭窗口后可从系统托盘重新打开。要停止后台采集，请在托盘菜单中选择「退出」。</footer>
 	</main>
+	<dialog id="digest-dialog" aria-labelledby="digest-title">
+		<div class="heading"><h2 id="digest-title">自动报告</h2><button id="close-digests">关闭</button></div>
+		<p class="muted">全部工具 · 按本地时间统计完整周期，不受当前筛选影响。新入库的历史记录和调价会更新相关报告。</p>
+		<div id="digest-content"></div>
+		<p id="digest-message" role="status"></p>
+	</dialog>
+	<dialog id="dashboard-dialog" aria-labelledby="dashboard-title">
+		<div class="heading"><h2 id="dashboard-title">自定义概览</h2><button id="cancel-dashboard">取消</button></div>
+		<p class="muted">勾选要显示的栏目，用上移和下移调整顺序。实时用量和预算始终统计全部工具。</p>
+		<div id="dashboard-items"></div>
+		<p class="warning" role="alert" id="dashboard-error"></p>
+		<div class="line"><button id="default-dashboard" class="plain">恢复默认</button><button class="primary" id="save-dashboard">保存布局</button></div>
+	</dialog>
 	<dialog id="layout-dialog" aria-labelledby="layout-title">
 		<div class="heading"><h2 id="layout-title">浮窗布局</h2><button id="cancel-layout">取消</button></div>
 		<form id="layout-form">

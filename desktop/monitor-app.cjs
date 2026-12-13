@@ -184,12 +184,12 @@ async function startDesktop(directory, command = file => [worker, file, '--deskt
 		handle("snapshot", snapshot);
 		handle('restored', () => existsSync(restored) ? JSON.parse(readFileSync(restored, 'utf8')) : null);
 		handle('preferences', async value => {
-			const keys = ['monitorPeriod', 'monitorBudget', 'monitorPrices'];
+			const keys = ['monitorPeriod', 'monitorBudget', 'monitorPrices', 'monitorDashboard'];
 			if (!value || !keys.every(key => value[key] === null || typeof value[key] === 'string')) return false;
 			const text = JSON.stringify(value, keys);
 			if (existsSync(restored)) {
 				const expected = JSON.parse(readFileSync(restored, 'utf8'));
-				if (keys.some(key => expected[key] !== value[key])) return false;
+				if (keys.some(key => Object.hasOwn(expected,key) && expected[key] !== value[key])) return false;
 			}
 			if (text === previousPreferences) return true;
 			const temp = `${preferences}.${randomUUID()}`;
@@ -201,6 +201,7 @@ async function startDesktop(directory, command = file => [worker, file, '--deskt
 			surfaces?.changed();
 			return true;
 		});
+		handle('digests', () => connection.request('digests'));
 		handle('backups', () => connection.request('backups'));
 		handle('backup', () => connection.request('backup'));
 		handle('cancelRestore', () => connection.request('cancelRestore'));

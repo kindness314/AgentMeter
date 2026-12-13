@@ -111,6 +111,18 @@ async function run() {
 			assert.equal(JSON.parse(fs.readFileSync(destination,'utf8')).totals.total,12);
 			fs.unlinkSync(destination);
 			console.log('Native save dialog and exported total verified');
+			const generated = JSON.parse(fs.readFileSync(path.join(data,'digests.json'),'utf8')).reports;
+			assert.deepEqual(generated.map(r=>r.kind).sort(),['day','month','week']);
+			await click('#open-digests');
+			await shown(/导出本期/);
+			const archive = submit('powershell.exe',['-NoProfile','-ExecutionPolicy','Bypass','-File',path.resolve(__dirname,'../scripts/monitor-save.test.ps1'),
+				String(process.pid),String(desktop.win.getNativeWindowHandle().readBigUInt64LE()),destination],{timeout:12000,windowsHide:true});
+			await Promise.all([archive,click('#digest-dialog .primary')]);
+			for (let i=0;i<50 && !await evaluate('document.querySelector("#digest-message").innerText.includes("已导出")');i++) await delay(50);
+			assert.deepEqual(JSON.parse(fs.readFileSync(destination,'utf8')),generated.find(r=>r.kind==='day'));
+			fs.unlinkSync(destination);
+			await click('#close-digests');
+			console.log('Automatic generation before opening reports and archived JSON export verified');
 		}
 	}
 	await toggle('#sources button');

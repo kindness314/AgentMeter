@@ -5,6 +5,7 @@ contextBridge.exposeInMainWorld("monitor", {
 	snapshot: () => ipcRenderer.invoke("monitor:snapshot"),
 	restored: () => ipcRenderer.invoke('monitor:restored'),
 	preferences: value => ipcRenderer.invoke('monitor:preferences', value),
+	digests: () => ipcRenderer.invoke('monitor:digests'),
 	backups: () => ipcRenderer.invoke('monitor:backups'),
 	backup: () => ipcRenderer.invoke('monitor:backup'),
 	verify: id => ipcRenderer.invoke('monitor:verify', id),

@@ -19,7 +19,8 @@ $runtime = @(
 $desktop = @('monitor.cjs', 'monitor-app.cjs', 'monitor-lifetime.cjs', 'monitor-preload.cjs',
     'monitor-hud.cjs', 'monitor-hud-preload.cjs', 'monitor-glass.cjs', 'monitor-watch.cjs')
 $web = @('monitor.html', 'monitor.css', 'monitor.js', 'analytics.js', 'monitor-panel.js', 'pricing.js', 'budget.js', 'insights.js',
-    'monitor-controls.js', 'monitor-hud.html', 'monitor-hud.css', 'monitor-hud.js')
+    'monitor-controls.js', 'monitor-hud.html', 'monitor-hud.css', 'monitor-hud.js',
+    'scenarios.js', 'scenario-panel.js', 'session-flow.js', 'session-flow.css', 'digest-panel.js')
 Push-Location -LiteralPath $root
 try {
     & bun run build:monitor-worker

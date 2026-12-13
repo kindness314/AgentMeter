@@ -2,7 +2,10 @@ import { button, display, el, time } from './monitor-panel.js';
 
 const {monitor} = window;
 const byId = id => document.getElementById(id);
-const keys = ['monitorPeriod', 'monitorBudget', 'monitorPrices'];
+const keys = ['monitorPeriod', 'monitorBudget', 'monitorPrices', 'monitorDashboard'];
+const dashboardKey = 'monitorDashboard';
+const widgets = { live:'实时用量', summary:'用量总计', activity:'会话状态', budget:'预算与提醒', trend:'Token 趋势', groups:'分组明细', costs:'用量与费用' };
+const standard = ['live','summary','activity','budget','trend','groups'];
 const metrics = {total:'今日 Token',health:'会话状态',rate:'实时速率',alerts:'实时提醒',budget:'月度预算',tools:'工具明细'};
 const types = {auto:'自动', manual:'手动', upgrade:'升级前', restore:'恢复前'};
 const size = bytes => `${(bytes / 1048576).toLocaleString('zh-CN',{maximumFractionDigits:3})} MiB`;
@@ -11,6 +14,7 @@ export async function restorePreferences() {
 	const restored = await monitor.restored();
 	if (!restored) return;
 	for (const key of keys) {
+		if (!Object.hasOwn(restored,key)) continue;
 		if (restored[key] === null) localStorage.removeItem(key);
 		else localStorage.setItem(key, restored[key]);
 	}
@@ -19,16 +23,65 @@ export function syncPreferences() {
 	return monitor.preferences(Object.fromEntries(keys.map(key => [key, localStorage.getItem(key)])));
 }
 
+function orderList(list, labels, enabled) {
+	list.replaceChildren();
+	for (const id of new Set([...enabled,...Object.keys(labels)])) {
+		const input = el('input');
+		input.type = 'checkbox';
+		input.value = id;
+		input.checked = enabled.includes(id);
+		const row = el('div','line',el('label','',input,labels[id]));
+		for (const up of [true,false]) {
+			const move = button(up ? '上移' : '下移', () => {
+				if (up) row.previousElementSibling?.before(row);
+				else row.nextElementSibling?.after(row);
+				move.focus();
+			},'plain');
+			move.type = 'button';
+			move.setAttribute('aria-label',`${move.textContent}${labels[id]}`);
+			row.append(move);
+		}
+		list.append(row);
+	}
+}
+
+export function setupDashboard(changed) {
+	const dialog = byId('dashboard-dialog'), list = byId('dashboard-items'), error = byId('dashboard-error');
+	let selected = standard;
+	try {
+		const stored = JSON.parse(localStorage.getItem(dashboardKey));
+		if (Array.isArray(stored) && stored.length && new Set(stored).size === stored.length &&
+			stored.every(id => typeof id === 'string' && Object.hasOwn(widgets,id))) selected = stored;
+	} catch { /* Keep the original setting until the user saves a new layout. */ }
+	function fill(keys) {
+		error.textContent = '';
+		orderList(list,widgets,keys);
+	}
+	byId('default-dashboard').onclick = () => fill(standard);
+	byId('cancel-dashboard').onclick = () => dialog.close();
+	byId('save-dashboard').onclick = () => {
+		const next = Array.from(list.querySelectorAll('input:checked'), input => input.value);
+		if (!next.length) { error.textContent = '请至少选择一个栏目。'; return; }
+		try { localStorage.setItem(dashboardKey, JSON.stringify(next)); }
+		catch { error.textContent = '无法保存概览布局，请检查本机存储空间。'; return; }
+		selected = next;
+		dialog.close();
+		changed();
+	};
+	return { get items() { return selected; }, edit() { fill(selected); dialog.showModal(); } };
+}
+
+export const liveSection = byId('live');
 let lastLive;
 export function showLive(live, active) {
-	const section = byId('live');
+	const section = liveSection;
 	section.hidden = !active || !live;
 	if (section.hidden) return;
 	const signature = JSON.stringify(live);
 	if (signature === lastLive) return;
 	lastLive = signature;
 	const value = (label, n) => el('span','',label,' ',el('strong','',n?.toLocaleString('zh-CN') ?? '—'));
-	const line = el('div','line',el('h2','','实时用量'),value('近 5 分钟',live.five),value('Token / 分',live.perMinute),value('近 1 小时',live.hour));
+	const line = el('div','line',el('h2','','实时用量'),value('近 5 分钟 Token',live.five),value('Token / 分',live.perMinute),value('近 1 小时 Token',live.hour));
 	if (live.top) line.append(el('span','',`近 5 分钟最高 · ${display('tool',live.top)}`));
 	const costs = live.costs.map(c => `${c.currency} ${c.amount.toLocaleString('zh-CN',{maximumFractionDigits:12})}`).join(' · ');
 	section.replaceChildren(line, el('p','muted',`全部工具 · 按最近 5 分钟取平均 · 近 1 小时已知 Token ${live.known} / ${live.count} 条`,
@@ -52,25 +105,7 @@ export function setupControls(runAction, notify) {
 		byId('hud-opacity').value = config.opacity;
 		byId('hud-lock').checked = config.locked;
 		byId('layout-error').textContent = '';
-		list.replaceChildren();
-		for (const id of new Set([...config.metrics,...Object.keys(metrics)])) {
-			const input = el('input');
-			input.type = 'checkbox';
-			input.value = id;
-			input.checked = config.metrics.includes(id);
-			const row = el('div','line',el('label','',input,metrics[id]));
-			for (const up of [true,false]) {
-				const move = button(up ? '上移' : '下移', () => {
-					if (up) row.previousElementSibling?.before(row);
-					else row.nextElementSibling?.after(row);
-					move.focus();
-				},'plain');
-				move.type = 'button';
-				move.setAttribute('aria-label',`${move.textContent}${metrics[id]}`);
-				row.append(move);
-			}
-			list.append(row);
-		}
+		orderList(list,metrics,config.metrics);
 		layout.showModal();
 	});
 	byId('layout-form').onsubmit = event => {
