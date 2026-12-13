@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { analyze, decodePage, prepareHistory, range, report } from './analytics.js';
+import { analyze, decodePage, prepareHistory, range, report, summarizeHistory } from './analytics.js';
 
 const at = (month: number, day: number, hour = 0, year = 2024) => new Date(year, month - 1, day, hour).getTime();
 function row(time: number, data: Record<string, unknown> = {}) {
@@ -112,6 +112,34 @@ function historyFixture(initial: HistoryRow[]) {
 		},
 	};
 }
+
+test('overview, drilldown and reports retain status and retry evidence across live updates', () => {
+	const start = at(3, 1, 8);
+	const rows = [row(start - 1, { kind:'active' }), row(start, { kind:'error', request:'r', attempt:1 }),
+		row(start + 1, { session:'t', total:0, model:'other' })];
+	const history = prepareHistory(rows);
+	function check(options = {}) {
+		const summary = summarizeHistory(history, options);
+		const full = analyze(rows, options);
+		expect(summary.eventCount).toBe(full.events.length);
+		for (const format of ['json','csv','md']) expect(report(summary, format)).toBe(report(full, format));
+		return summary;
+	}
+	const before = check();
+	history.append([row(start + 2, { kind:'failed', session:'t' })]);
+	expect(check().totals).toMatchObject({active:1, failed:1, total:0});
+	history.append([row(start + 3, { request:'r', attempt:2, total:5 })]);
+	expect(check().totals.recovered).toBe(1);
+	expect(analyze(history).errors[0]).toMatchObject({outcome:'recovered', evidenceTime:start+3});
+	check();
+	history.append([row(start + 4, { kind:'completed' })]);
+	expect(check().totals.active).toBe(0);
+	expect(analyze(history).sessions.find(s => s.session === 's')).toMatchObject({status:'completed', total:5});
+	check({from:start, to:start+5, compare:'previous', bucket:'hour', filters:{kind:'error'}, groupBy:'status'});
+	check({search:'other',groupBy:'model'});
+	expect(check({search:'no-match'}).eventCount).toBe(0);
+	expect(before.totals).toMatchObject({active:1, failed:0, recovered:0, total:0});
+});
 
 test('successive appends update hourly metrics and leave earlier results intact', () => {
 	const start = at(3, 1, 8), next = at(3, 1, 9);

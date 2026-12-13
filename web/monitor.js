@@ -1,4 +1,4 @@
-import { analyze, comparisonPeriod, decodePage, prepareHistory, range, report } from './analytics.js';
+import { analyze, comparisonPeriod, decodePage, prepareHistory, range, report, summarizeHistory } from './analytics.js';
 import * as panel from './monitor-panel.js';
 
 const { monitor } = window;
@@ -262,24 +262,27 @@ function render() {
 		void refresh();
 		return;
 	}
-	// Only changes to the loaded rows invalidate analysis for the same query.
+	const summary = page === 'overview' || page === 'stats' || page === 'reports';
 	const scope = JSON.stringify([span, query]);
-	if (!result || scope !== lastScope) {
-		result = analyze(history, { ...span, ...query });
+	// Reuse an open drilldown's aggregates until the selection or the data changes.
+	if (!result || scope !== lastScope || (!summary && !result.events)) {
+		const read = summary ? summarizeHistory : analyze;
+		result = read(history, { ...span, ...query });
 		lastScope = scope;
 	}
 	const parts = [];
 	const { totals, metadata } = result;
 	if (page === 'reports') parts.push(reportActions());
-	if (['overview', 'stats', 'reports'].includes(page)) {
-		parts.push(scopeLine(metadata), panel.summary(totals), panel.countLine(totals, result.events.length));
-		if (page === 'overview' && result.sessions.length) {
+	const eventCount = result.events?.length ?? result.eventCount;
+	if (summary) {
+		parts.push(scopeLine(metadata), panel.summary(totals), panel.countLine(totals, eventCount));
+		if (page === 'overview' && eventCount) {
 			parts.push(el('div', 'line activity', `运行中 ${totals.active}　异常 ${totals.failed}`,
 				button('查看会话状态', () => navigate('sessions')), button('查看错误记录', () => navigate('errors'))));
 		}
 		if (query.compare) parts.push(panel.comparison(result));
 		if (page !== 'overview') parts.push(panel.breakdown(totals));
-		if (result.events.length || page !== 'overview') {
+		if (eventCount || page !== 'overview') {
 			const trend = panel.trend(result, value => { query.bucket = value; changed(); });
 			const groups = panel.groups(result, page !== 'overview', value => { query.groupBy = value; changed(); }, drill);
 			if (page === 'stats') parts.push(groups, trend);
@@ -288,7 +291,7 @@ function render() {
 	} else if (page === 'sessions') parts.push(panel.sessions(result, openSession));
 	else if (page === 'errors') parts.push(panel.errors(result, openSession));
 	else if (page === 'evaluation') parts.push(panel.evaluation(result, () => navigate('sessions')));
-	if (!result.events.length) {
+	if (!eventCount) {
 		parts.push(el('div', 'empty', snapshot.count ? '没有符合条件的事件。' : '本机历史库中暂无事件。',
 			snapshot.count ? button('清除筛选', clearFilters) : button('查看数据源', () => navigate('settings'))));
 	}

@@ -227,12 +227,12 @@ export function prepareHistory(rows) {
 			if (current) current = indexPeriod(batch, current.from, current.to, current);
 			if (comparison) comparison = indexPeriod(batch, comparison.from, comparison.to, comparison);
 		},
-		query(metadata) {
+		query(metadata, mode = 'detail') {
 			const { from, to, comparisonRange } = metadata;
 			current = period(current, from, to);
 			comparison = comparisonRange && period(comparison, comparisonRange.from, comparisonRange.to);
-			const result = select(current, metadata, false);
-			result.comparison = comparison && select(comparison, metadata, true);
+			const result = select(current, metadata, mode);
+			result.comparison = comparison && select(comparison, metadata, 'totals');
 			return result;
 		},
 	};
@@ -265,8 +265,9 @@ function indexPeriod(rows, from, to, previous) {
 		if (row.origin === 'child') session.sessionType = 'child';
 		else if (row.origin === 'main' && session.sessionType !== 'child') session.sessionType = 'main';
 		if (states.has(row.kind) && (session.statusTime == null || row.time >= session.statusTime)) {
-			if (rollup?.sessions.has(session) && session.status !== row.kind) {
-				for (const target of [rollup.total, rollup.groups.get(field(row, session, 'tool')), rollup.sessions.get(session)]) {
+			if (rollup?.total.seen.has(session) && session.status !== row.kind) {
+				for (const target of [rollup.total, rollup.groups.get(field(row, session, 'tool')), rollup.sessions?.get(session)]) {
+					if (!target) continue;
 					if (session.status === 'active' || session.status === 'failed') target.stats[session.status]--;
 					if (row.kind === 'active' || row.kind === 'failed') target.stats[row.kind]++;
 				}
@@ -323,29 +324,34 @@ function matchesSearch(row, session, query) {
 	return false;
 }
 
-function select(index, options, summaryOnly) {
+function select(index, options, mode) {
+	const totalsOnly = mode === 'totals', detail = mode === 'detail';
 	const { from, to, candidates, outcomes, priorStates } = index;
 	const { groupBy, bucket, filters, search } = options;
 	const criteria = Object.entries(filters);
 	// Only the unfiltered tool view has stable membership when session status changes.
-	const live = !summaryOnly && groupBy === 'tool' && !criteria.length && !search;
-	const saved = live && index.rollup?.bucket === bucket ? index.rollup : undefined;
-	const stateAtBucket = summaryOnly ? null : saved?.stateAtBucket ?? new Map(priorStates);
+	const live = !totalsOnly && groupBy === 'tool' && !criteria.length && !search;
+	// A detailed result can supply aggregates, but drilldown needs the full matching rows.
+	const saved = live && index.rollup?.bucket === bucket && (!detail || index.rollup.sessions) ? index.rollup : undefined;
+	const stateAtBucket = totalsOnly ? null : saved?.stateAtBucket ?? new Map(priorStates);
 	const total = saved?.total ?? accumulator(from, to), groups = saved?.groups ?? new Map();
-	const trend = saved?.trend ?? new Map(), sessions = saved?.sessions ?? new Map();
-	const events = saved ? saved.events.slice() : [], errors = saved ? saved.errors.slice() : [];
+	const trend = saved?.trend ?? new Map();
+	const sessions = detail ? saved?.sessions ?? new Map() : null;
+	const events = detail ? saved?.events.slice() ?? [] : null;
+	const errors = detail ? saved?.errors.slice() ?? [] : null;
+	let eventCount = saved?.length ?? 0;
 	const query = search.toLowerCase();
-	const hour = !summaryOnly && bucket === 'hour' ? new Date(0) : null;
+	const hour = !totalsOnly && bucket === 'hour' ? new Date(0) : null;
 	let point, offset, date, session;
 	for (let i = saved?.length ?? 0; i < candidates.length; i++) {
 		const row = candidates[i];
 		session = sessionFor(index.histories, row, session);
-		const state = !summaryOnly && states.has(row.kind);
+		const state = !totalsOnly && states.has(row.kind);
 		const matches = (!criteria.length || !criteria.some(([name, value]) => field(row, session, name) !== value))
 			&& (!query || matchesSearch(row, session, query));
 		if (!matches && !state) continue;
 		// Sorted rows can share the current interval. An offset change can split a local hour early.
-		if (!summaryOnly) {
+		if (!totalsOnly) {
 			if (hour) hour.setTime(row.time);
 			if (!point || row.time >= point.to || (hour && hour.getTimezoneOffset() !== offset)) {
 				if (hour) offset = hour.getTimezoneOffset();
@@ -365,11 +371,8 @@ function select(index, options, summaryOnly) {
 		const evidence = outcomes.get(row);
 		const outcome = evidence?.kind === 'usage' ? 'recovered' : evidence?.kind === 'failed' ? 'failed' : 'unknown';
 		add(total, row, session, outcome);
-		if (summaryOnly) continue;
-		events.push(row);
-		if (row.kind === 'error' || row.kind === 'tool_error') {
-			errors.push({ ...row, recovered: outcome === 'recovered', outcome, evidenceTime: evidence?.time ?? null });
-		}
+		if (totalsOnly) continue;
+		eventCount++;
 		const key = field(row, session, groupBy);
 		if (!groups.has(key)) groups.set(key, accumulator(from));
 		add(groups.get(key), row, session, outcome);
@@ -384,10 +387,16 @@ function select(index, options, summaryOnly) {
 			trend.set(date, point);
 		}
 		add(point, row, session, outcome, stateAtBucket.get(session)?.kind ?? 'unknown');
-		if (!sessions.has(session)) sessions.set(session, accumulator(from));
-		add(sessions.get(session), row, session, outcome);
+		if (detail) {
+			events.push(row);
+			if (row.kind === 'error' || row.kind === 'tool_error') {
+				errors.push({ ...row, recovered: outcome === 'recovered', outcome, evidenceTime: evidence?.time ?? null });
+			}
+			if (!sessions.has(session)) sessions.set(session, accumulator(from));
+			add(sessions.get(session), row, session, outcome);
+		}
 	}
-	if (summaryOnly) return total.stats;
+	if (totalsOnly) return total.stats;
 	if (live) index.rollup = { bucket, length:candidates.length, total, groups, trend, sessions, stateAtBucket, events, errors };
 	// A later append must not mutate an already displayed report or its currency amounts.
 	function snapshot({stats}, fields) {
@@ -396,8 +405,14 @@ function select(index, options, summaryOnly) {
 		return result;
 	}
 	const series = map => Array.from(map, ([key, value]) => snapshot(value, {key}));
-	return { totals: live ? snapshot(total) : total.stats, events, errors, groups: series(groups), trend: series(trend),
-		sessions: Array.from(sessions, ([session, value]) => snapshot(value, session)).sort((a, b) => b.lastTime - a.lastTime) };
+	const result = { totals: live ? snapshot(total) : total.stats, groups: series(groups), trend: series(trend) };
+	if (!detail) result.eventCount = eventCount;
+	else {
+		result.events = events;
+		result.errors = errors;
+		result.sessions = Array.from(sessions, ([session, value]) => snapshot(value, session)).sort((a, b) => b.lastTime - a.lastTime);
+	}
+	return result;
 }
 
 function evaluate({ totals, events, sessions }, from) {
@@ -447,15 +462,25 @@ function evaluate({ totals, events, sessions }, from) {
 	];
 }
 
-export function analyze(rows, options = {}) {
+function queryHistory(rows, options, mode) {
 	const { from = 0, to = endOfTime, filters = {}, search = '', groupBy = 'tool', bucket = 'day', compare = null } = options;
 	const comparisonRange = comparisonPeriod(from, to, compare);
 	const metadata = { from, to, timeZone: zone, filters: Object.fromEntries(Object.entries(filters).filter(([k, v]) => dimensions.has(k) && v)),
 		groupBy: dimensions.has(groupBy) ? groupBy : 'tool', bucket, compare, comparisonRange, search: search.trim() };
 	const history = Array.isArray(rows) ? prepareHistory(rows) : rows;
-	const result = history.query(metadata);
+	const result = history.query(metadata, mode);
+	result.metadata = metadata;
+	return result;
+}
+
+export function summarizeHistory(rows, options = {}) {
+	return queryHistory(rows, options, 'summary');
+}
+
+export function analyze(rows, options = {}) {
+	const result = queryHistory(rows, options, 'detail');
 	let evaluation;
-	return { ...result, metadata, get evaluation() { return evaluation ??= evaluate(result, from); } };
+	return { ...result, get evaluation() { return evaluation ??= evaluate(result, result.metadata.from); } };
 }
 
 const columns = {
