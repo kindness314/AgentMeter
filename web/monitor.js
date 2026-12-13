@@ -1,4 +1,4 @@
-import { analyze, decodePage, prepareHistory, range, report } from './analytics.js';
+import { analyze, comparisonPeriod, decodePage, prepareHistory, range, report } from './analytics.js';
 import * as panel from './monitor-panel.js';
 
 const { monitor } = window;
@@ -24,6 +24,7 @@ let history = prepareHistory(rows);
 let snapshot;
 let revision;
 let cursor;
+let loadedRange;
 const eventKeys = ['tool','instance','session','id'];
 function eventOrder(a, b) {
 	for (const key of eventKeys) {
@@ -72,6 +73,12 @@ function period() {
 	const end = new Date(`${byId('to').value}T00:00:00`);
 	const to = end.setDate(end.getDate() + 1);
 	return from < to ? { from: from.getTime(), to } : null;
+}
+function eventRanges(span) {
+	if (!span) return null;
+	if (preset.value === 'all') return undefined;
+	const comparison = comparisonPeriod(span.from, span.to, query.compare);
+	return comparison ? [span, comparison] : [span];
 }
 function setPeriod(value) {
 	preset.value = value;
@@ -154,6 +161,11 @@ function reset(tool = '') {
 	byId('dates').hidden = true;
 	preset.value = 'all';
 }
+function clearFilters() {
+	localStorage.setItem('monitorPeriod', 'all');
+	reset();
+	changed();
+}
 function navigate(next) {
 	page = next;
 	document.body.dataset.page = page;
@@ -178,14 +190,14 @@ function drill(key, value) {
 function openSession(target) {
 	const same = row => row.tool === target.tool && row.instance === target.instance && row.session === target.session;
 	const matched = result.sessions.find(same);
-	const { tool, instance, session } = matched;
+	const source = rows;
 	const all = preset.value === 'all' && !query.search && !Object.keys(query.filters).length;
 	function show(row, events, expand) {
 		byId('session-body').replaceChildren(panel.sessionDetails(row, events, expand));
 		sessionDialog.scrollTop = 0;
 	}
 	function expand() {
-		const full = analyze(rows, { filters: { tool, instance, session } });
+		const full = analyze(source.filter(same));
 		show(full.sessions[0], full.events);
 	}
 	show(matched, result.events.filter(same), all ? null : expand);
@@ -253,6 +265,13 @@ function render() {
 	const span = period();
 	if (!span) {
 		content.replaceChildren(el('p', 'warning', '请填写完整日期，结束日期不能早于开始日期。'));
+		content.setAttribute('aria-busy', 'false');
+		return;
+	}
+	if (revision !== snapshot.revision || loadedRange !== JSON.stringify(eventRanges(span))) {
+		content.setAttribute('aria-busy', 'true');
+		content.replaceChildren(el('p', 'muted', '正在加载所选区间…'));
+		void refresh();
 		return;
 	}
 	const scope = JSON.stringify([revision, span, query]);
@@ -281,8 +300,8 @@ function render() {
 	else if (page === 'errors') parts.push(panel.errors(result, openSession));
 	else if (page === 'evaluation') parts.push(panel.evaluation(result, () => navigate('sessions')));
 	if (!result.events.length) {
-		parts.push(el('div', 'empty', rows.length ? '没有符合条件的事件。' : '本机历史库中暂无事件。',
-			rows.length ? button('清除筛选', () => { reset(); changed(); }) : button('查看数据源', () => navigate('settings'))));
+		parts.push(el('div', 'empty', snapshot.count ? '没有符合条件的事件。' : '本机历史库中暂无事件。',
+			snapshot.count ? button('清除筛选', clearFilters) : button('查看数据源', () => navigate('settings'))));
 	}
 	const focus = content.contains(document.activeElement) && document.activeElement.id;
 	content.replaceChildren(...parts);
@@ -331,10 +350,16 @@ async function refresh() {
 	if (pending) { again = true; return; }
 	pending = true;
 	try {
-		let next, events;
+		let next, events, requestedRange;
 		try {
 			next = await monitor.snapshot();
-			if (next.status !== 'stopped' && !next.progress && (!snapshot || next.revision !== revision)) events = await monitor.events(cursor);
+			if (next.status !== 'stopped' && !next.progress && page !== 'settings') {
+				const ranges = eventRanges(period());
+				requestedRange = JSON.stringify(ranges);
+				if (ranges !== null && (next.revision !== revision || loadedRange !== requestedRange)) {
+					events = await monitor.events(cursor, ranges);
+				}
+			}
 		} catch {
 			showStatus('stopped');
 			return;
@@ -347,14 +372,21 @@ async function refresh() {
 		byId('query').hidden = page === 'settings' || !!next.progress;
 		if (next.progress) { render(); return; }
 		if (events) {
+			// A different date can be selected while the worker is streaming pages.
+			if (requestedRange !== JSON.stringify(eventRanges(period()))) {
+				again = true;
+				render();
+				return;
+			}
 			applyEvents(events);
+			loadedRange = requestedRange;
 			cursor = events.cursor;
 			revision = next.revision;
 			filterValues = null;
 			if (!filters.hidden) syncQuery();
 		}
 		// Relative periods roll over at local midnight even without new events.
-		if (events || (result && period()?.from !== result.metadata.from)) render();
+		if (events || !result || period()?.from !== result.metadata.from) render();
 	} finally {
 		pending = false;
 		if (!document.hidden) timer = setTimeout(refresh, again ? 0 : snapshot?.progress ? 500 : 2000);
@@ -375,8 +407,15 @@ for (const tab of document.querySelectorAll('[data-tab]')) tab.onclick = () => n
 byId('status').onclick = () => navigate('settings');
 byId('filter-tool').onchange = event => { setFilter('tool', event.target.value); changed(); };
 byId('filter-toggle').onclick = () => { filters.hidden = !filters.hidden; syncQuery(); };
-byId('reset').onclick = () => { reset(); changed(); };
-preset.onchange = () => setPeriod(preset.value);
+byId('reset').onclick = clearFilters;
+const savedPeriod = localStorage.getItem('monitorPeriod');
+if (savedPeriod && savedPeriod !== 'custom' && Array.from(preset.options).some(option => option.value === savedPeriod)) {
+	setPeriod(savedPeriod);
+}
+preset.onchange = () => {
+	localStorage.setItem('monitorPeriod', preset.value === 'custom' ? 'all' : preset.value);
+	setPeriod(preset.value);
+};
 byId('from').onchange = byId('to').onchange = changed;
 search.oninput = event => {
 	clearTimeout(searchTimer);
@@ -384,6 +423,7 @@ search.oninput = event => {
 };
 search.onkeydown = event => { if (event.key === 'Enter' && !event.isComposing) changed(); };
 byId('close-session').onclick = () => sessionDialog.close();
+sessionDialog.onclose = () => { if (!sessionDialog.open) byId('session-body').replaceChildren(); };
 byId('close-event').onclick = () => byId('event-dialog').close();
 byId('add-source').onclick = () => runAction(async () => {
 	const added = await monitor.addSource(byId('source-tool').value);

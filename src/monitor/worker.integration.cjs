@@ -11,9 +11,17 @@ const file = resolve(dir, "history/history.db");
 execFileSync("bun", ["src/monitor/testing/seed.ts", file]);
 const routes = ["model", "setting", "settings", "role", "agent-model", "agent-disabled", "agent-settings", "refresh-models",
 	"models/override", "models/add", "providers/upsert", "session-refresh/events", "session-refresh/result", "config"];
+const comparison = { from: -1, to: 2 };
+const badRanges = [null, false, comparison, [], [null], [[0, 1]], [comparison, null], [comparison, comparison, comparison],
+	[{ from: 0 }], [{ from: 1, to: 1 }], [{ from: 2, to: 1 }], [{ from: '0', to: 1 }], [{ from: 0, to: 1.5 }],
+	[{ from: 0, to: Number.MAX_SAFE_INTEGER + 1 }], [comparison, { ...comparison, extra: true }]];
 const invalid = [...routes.map(route => JSON.stringify({ type: `/api/${route}` })), "{", "null", "X".repeat(6000),
 	'{"type":"overview","from":0,"to":-1}', '{"type":"overview","from":"0","to":100}',
 	'{"type":"events","cursor":-1}', '{"type":"events","cursor":"1"}',
+	...badRanges.map(ranges => JSON.stringify({ type: 'events', ranges })),
+	...[null, 0, 1.5, Number.MAX_SAFE_INTEGER + 1].map(cursor => JSON.stringify({ type: 'events', cursor, ranges: [comparison] })),
+	'{"type":"events","range":[]}', '{"type":"events","cursor":1,"extra":true}',
+	JSON.stringify({ type: 'events', ranges: [comparison], extra: true }),
 	JSON.stringify({ type: "shutdown", path: "PRIVATE" })];
 for (const shutdown of [false, true]) {
 	const lines = [...invalid, '{"type":"snapshot"}'];
@@ -36,20 +44,46 @@ mkdirSync(sessions, {recursive:true});
 const timestamp = 1700000000000;
 const rows = [{type:'session',timestamp,id:'paged'}, ...Array.from({length:1024}, (_,i) => ({type:'message',timestamp,id:`p${i}`,message:{role:'assistant',usage:{input:i,output:1}}}))];
 writeFileSync(resolve(sessions,'paged.jsonl'),rows.map(row=>JSON.stringify(row)+'\n').join(''));
+const current = { from: timestamp, to: timestamp + 1 };
+const requests = [
+	{ type: 'overview', ...current }, { type: 'events' }, { type: 'events', cursor: 1 },
+	{ type: 'events', ranges: [current] }, { type: 'events', cursor: 3, ranges: [current] },
+	{ type: 'events', cursor: 4, ranges: [comparison] },
+	{ type: 'events', cursor: 5, ranges: [current, comparison] },
+	{ type: 'events', cursor: 6, ranges: [current, comparison] },
+	{ type: 'events', cursor: 7, ranges: [{ from: 2, to: timestamp }] },
+	{ type: 'events', cursor: 8 }, { type: 'shutdown' },
+];
 const result = spawnSync(resolve('.tmp/monitor-worker.exe'),[file],{cwd:dir,encoding:'utf8',timeout:10000,maxBuffer:2*1024*1024,
-	input:`{"type":"overview","from":${timestamp},"to":${timestamp+1}}\n{"type":"events"}\n{"type":"events","cursor":1}\n{"type":"shutdown"}\n`,
+	input:requests.map(request => JSON.stringify(request)).join('\n') + '\n',
 	env:{PATH:dir,HOME:dir,USERPROFILE:dir,TEMP:dir,TMP:dir,SystemRoot:process.env.SystemRoot}});
 assert.ifError(result.error);
 assert.equal(result.status,0);
 const pages = result.stdout.trim().split(/\r?\n/).map(line=>JSON.parse(line));
-assert.deepEqual(pages.map(p=>Array.isArray(p)?'page':p.type),['ready','overview','page','page','page','end','end','stopped']);
-assert.deepEqual(pages[5], {type:'end',append:false,cursor:1});
-assert.deepEqual(pages[6], {type:'end',append:true,cursor:2});
+assert.deepEqual(pages[0], { type: 'ready' });
+assert.equal(pages[1].type, 'overview');
 assert.equal(pages[1].totals.total,524800);
 assert.equal(pages[1].groups[0].key,'pi');
 assert.equal(pages[1].groups[0].sessions,1);
 assert.ok(!JSON.stringify(pages[1]).includes('paged'));
-const events = pages.filter(Array.isArray).flatMap(decodePage);
+let index = 2;
+function readEvents(cursor, append, sizes) {
+	const batch = pages.slice(index, index + sizes.length);
+	index += batch.length;
+	assert.deepEqual(batch.map(page => page[0]), sizes);
+	assert.deepEqual(pages[index++], { type: 'end', append, cursor });
+	return batch.flatMap(decodePage);
+}
+const events = readEvents(1, false, [512, 512, 2]);
+readEvents(2, true, []);
+assert.deepEqual(readEvents(3, false, [512, 512, 1]), events.filter(row => row.session === 'paged'));
+readEvents(4, true, []);
+assert.deepEqual(readEvents(5, false, [1]), events.filter(row => row.tool === 'fixture'));
+assert.deepEqual(readEvents(6, false, [512, 512, 2]), events);
+readEvents(7, true, []);
+readEvents(8, false, []);
+assert.deepEqual(readEvents(9, false, [512, 512, 2]), events);
+assert.deepEqual(pages.slice(index), [{ type: 'stopped' }]);
 assert.equal(events.find(row=>row.tool==='fixture').total,0);
 assert.equal(events.some(row=>Object.values(row).includes(null)),false);
 const usage = events.filter(row=>row.session==='paged' && row.kind==='usage');

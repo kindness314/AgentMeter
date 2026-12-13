@@ -30,8 +30,20 @@ function parse(line: string) {
 	try { input = JSON.parse(line); } catch { return; }
 	if (!input || typeof input !== "object" || Array.isArray(input)) return;
 	const count = Object.keys(input).length;
-	if (count === 1 && ["snapshot", "shutdown", "events", "rebuild"].includes(input.type)) return input;
-	if (count === 2 && input.type === "events" && Number.isSafeInteger(input.cursor) && input.cursor > 0) return input;
+	if (count === 1 && ["snapshot", "shutdown", "rebuild"].includes(input.type)) return input;
+	if (input.type === "events") {
+		const { cursor, ranges } = input;
+		if (count !== 1 + Number(cursor !== undefined) + Number(ranges !== undefined)) return;
+		if (cursor !== undefined && (!Number.isSafeInteger(cursor) || cursor < 1)) return;
+		if (ranges !== undefined) {
+			if (!Array.isArray(ranges) || ranges.length < 1 || ranges.length > 2) return;
+			for (const range of ranges) {
+				if (!range || typeof range !== "object" || Array.isArray(range) || Object.keys(range).length !== 2
+					|| !Number.isSafeInteger(range.from) || !Number.isSafeInteger(range.to) || range.from >= range.to) return;
+			}
+		}
+		return input;
+	}
 	if (count === 3 && input.type === "overview" && Number.isSafeInteger(input.from) && Number.isSafeInteger(input.to)
 		&& input.from >= 0 && input.to > input.from) return input;
 	if (count !== 3 || typeof input.tool !== "string") return;
@@ -66,7 +78,7 @@ export async function serve(path: string, catalog: Catalog) {
 					console.log(JSON.stringify({type:"overview", ...monitor.overview(request.from, request.to)}));
 				} else if (request.type === "events") {
 					const rows: HistoryRow[] = [];
-					const response = monitor.sync(request.cursor);
+					const response = monitor.sync(request.cursor, request.ranges);
 					for (const row of response.rows) {
 						rows.push(row);
 						if (rows.length === 512) sendPage(rows);

@@ -33,7 +33,8 @@ async function inspect(win) {
 		fs.mkdirSync(dir, { recursive: true });
 		for (let i = 0; i < 7; i++) {
 			const timestamp = new Date(now - (6 - i) * 86400000).toISOString();
-			const rows = [{ type: "session", id: `session-${i}`, timestamp, cwd: "D:/example" },
+			const started = i === 6 ? new Date(now - 2 * 86400000).toISOString() : timestamp;
+			const rows = [{ type: "session", id: `session-${i}`, timestamp: started, cwd: "D:/example" },
 				{ type: "message", timestamp, id: "answer", message: { role: "assistant", model: "sample", provider: "fixture", stopReason: "stop",
 					content: "DO_NOT_FORWARD", usage: { input: (i + 1) * factor * 100, output: 50, cacheRead: 20, cacheWrite: 5 } } }];
 			fs.writeFileSync(path.join(dir, `${i}.jsonl`), rows.map(row => JSON.stringify(row)).join("\n") + "\n");
@@ -98,6 +99,49 @@ async function inspect(win) {
 	win.restore();
 	await total('9,480');
 	console.log('Minimized collection and restored totals verified');
+	const choose = (id,value) => evaluate(`(() => {
+		const select = document.getElementById(${JSON.stringify(id)});
+		select.value = ${JSON.stringify(value)};
+		select.dispatchEvent(new Event('change'));
+	})()`);
+	assert.equal(await evaluate('window.monitor.events(undefined, [])'),false);
+	assert.equal(await evaluate('window.monitor.events(1, [{from:0,to:1,extra:true}])'),false);
+	await choose('preset','custom');
+	await choose('from','2000-01-02');
+	await choose('to','2000-01-01');
+	assert.match(await read(), /结束日期不能早于开始日期/);
+	await choose('from','2000-01-01');
+	for (let i=0;i<40 && !(await read()).includes('没有符合条件的事件');i++) await delay(50);
+	assert.match(await read(),/没有符合条件的事件/);
+	await choose('preset','today');
+	await total('2,280');
+	await choose('compare','previous');
+	await total('2,280');
+	assert.match(await read(),/上一周期[\s\S]*1,950/);
+	await choose('preset','yesterday');
+	await choose('preset','7d');
+	await choose('preset','today');
+	await total('2,280');
+	const restored = once(win.webContents,'did-finish-load');
+	win.reload();
+	await restored;
+	await total('2,280');
+	assert.equal(await evaluate('document.querySelector("#preset").value'),'today');
+	append('inside-today');
+	await total('2,290');
+	await click('[data-group="pi"]');
+	await click('[data-session="session-6"]');
+	const ids = () => evaluate('Array.from(document.querySelectorAll("#session-body [data-event]"),node=>node.dataset.event)');
+	const todayIds = await ids();
+	assert.ok(todayIds.includes('inside-today') && !todayIds.includes('session'));
+	await evaluate(`Array.from(document.querySelectorAll('#session-body button')).find(b=>b.textContent==='查看完整会话').click()`);
+	assert.deepEqual(await ids(),['session',...todayIds]);
+	await click('#close-session');
+	await click('[data-tab="overview"]');
+	await click('#reset');
+	await total('9,490');
+	assert.equal(await evaluate('document.querySelector("#preset").value'),'all');
+	console.log('Period restore, comparison, quick changes, live update and reset verified');
 	app.quit();
 }
 app.once("browser-window-created", (_, win) => inspect(win).catch(error => { console.error(error); app.exit(1); }));

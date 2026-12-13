@@ -8,6 +8,12 @@ const streamArgs = (s: StreamKey) => [s.tool, s.instance, s.stream, s.generation
 export type Checkpoint = { stamp: string; offset: number; generation: number; anchor: string };
 export type Registration = { tool: string; instance: string; root: string };
 export type HistoryRow = UsageEvent & Pick<StreamKey, "tool" | "instance">;
+type TimeRange = { from: number; to: number };
+
+function sameRanges(a?: TimeRange[], b?: TimeRange[]) {
+	if (!a || !b) return a === b;
+	return a.length === b.length && a.every(({from,to},i) => from === b[i].from && to === b[i].to);
+}
 
 export interface History {
 	ompSessions(instance: string): ReadonlyMap<string,string>;
@@ -136,7 +142,8 @@ export function openHistory(path: string) {
 			"SELECT offset FROM positions WHERE tool=? AND instance=? AND stream=? AND generation=?");
 		const position = (s: StreamKey) => cursor.get(...streamArgs(s))?.offset ?? 0;
 		const advance = prepare("INSERT OR REPLACE INTO positions VALUES (?,?,?,?,?)");
-		type EventKey = [string, string, string, string];
+		type SessionKey = [tool: string, instance: string, session: string];
+		type EventKey = [...SessionKey, id: string];
 		const lookup = prepare<HistoryRow, EventKey>(
 			"SELECT * FROM events WHERE tool=? AND instance=? AND session=? AND id=?");
 		const event = (s: StreamKey, session: string, id: string) => lookup.get(s.tool, s.instance, session, id);
@@ -179,11 +186,35 @@ export function openHistory(path: string) {
 			WHERE tool=? AND instance=? AND session=? AND id=?`);
 		// Single renderer. Keep only newly inserted keys between reads. Updates, long absences
 		// and lost replies require a complete snapshot rather than an ambiguous merge.
-		let additions: EventKey[] | undefined;
+		let additions: (EventKey | SessionKey)[] | undefined;
 		let sequence = 0;
+		let selection: { ranges: TimeRange[]; firstCursor: Map<string,number> } | undefined;
+		function queueAddition(s: StreamKey, row: UsageEvent) {
+			if (!additions) return;
+			const {tool,instance} = s;
+			const {session,id,time} = row;
+			let wholeSession = false;
+			if (selection) {
+				const key = JSON.stringify([tool,instance,session]);
+				const first = selection.firstCursor.get(key);
+				if (first === undefined) {
+					if (!selection.ranges.some(({from,to}) => time >= from && time < to)) return;
+					selection.firstCursor.set(key,sequence + 1);
+					wholeSession = true;
+				} else if (first > sequence) {
+					// The queued session read includes every insert up to the next sync.
+					return;
+				}
+			}
+			if (additions.length >= 4096) {
+				additions = undefined;
+				selection = undefined;
+			} else additions.push(wholeSession ? [tool,instance,session] : [tool,instance,session,id]);
+		}
 		// Both caches reflect this connection's writes. A correction or rollback invalidates them together.
 		function invalidate() {
 			additions = undefined;
+			selection = undefined;
 			summary = undefined;
 		}
 		const appendBatch = db.transaction((s: StreamKey, batch: Batch, allowEnrichment = false) => {
@@ -228,8 +259,7 @@ export function openHistory(path: string) {
 				}
 				if (batch.from === current && insert.run(s.tool, s.instance, row.session, row.id, ...values).changes) {
 					if (index && row.kind === "usage") remember.run(s.instance,row.session,row.time,row.id);
-					if (additions && additions.length >= 4096) additions = undefined;
-					additions?.push([s.tool,s.instance,row.session,row.id]);
+					queueAddition(s,row);
 					if (summary) {
 						summary.count++;
 						if (row.kind === 'usage' && row.total != null) {
@@ -301,8 +331,34 @@ export function openHistory(path: string) {
 		const earliest = prepare<{ time: number | null }, [string, string, string]>(
 			"SELECT min(time) AS time FROM events WHERE tool=? AND instance=? AND session=? AND kind IN ('usage','error')");
 		const rows = prepare<HistoryRow, []>("SELECT * FROM events ORDER BY tool,instance,session,id");
-		function* inserted(keys: EventKey[]) {
-			for (const key of keys) yield lookup.get(...key)!;
+		// Scan each time span separately, sorting only the session keys. The primary key
+		// then streams all evidence and detail rows for a session in their original order.
+		type Session = Pick<HistoryRow, "tool" | "instance" | "session">;
+		const activeSessions = prepare<Session, [number, number, number | null, number | null]>(`
+			SELECT tool,instance,session FROM events INDEXED BY events_by_time WHERE time>=? AND time<?
+			UNION
+			SELECT tool,instance,session FROM events INDEXED BY events_by_time WHERE time>=? AND time<?
+			ORDER BY tool,instance,session`);
+		const sessionRows = prepare<HistoryRow, SessionKey>(
+			"SELECT * FROM events WHERE tool=? AND instance=? AND session=? ORDER BY id");
+		function selectSessions(ranges: TimeRange[]) {
+			const [current,compare] = ranges;
+			const firstCursor = new Map<string,number>();
+			const keys: SessionKey[] = [];
+			const active = activeSessions.iterate(current.from,current.to,compare?.from ?? null,compare?.to ?? null);
+			for (const {tool,instance,session} of active) {
+				const key: SessionKey = [tool,instance,session];
+				firstCursor.set(JSON.stringify(key),sequence);
+				keys.push(key);
+			}
+			selection = {ranges:ranges.map(({from,to}) => ({from,to})),firstCursor};
+			return keys;
+		}
+		function* readKeys(keys: (EventKey | SessionKey)[]) {
+			for (const key of keys) {
+				if (key.length === 3) yield* sessionRows.iterate(...key);
+				else yield lookup.get(...key)!;
+			}
 		}
 		const roots = prepare<Registration, []>("SELECT * FROM roots");
 		const success = prepare<{ time: number }, [string, string]>("SELECT time FROM successes WHERE tool=? AND instance=?");
@@ -329,10 +385,13 @@ export function openHistory(path: string) {
 				try { return saveFiles(files, fail); }
 				catch (error) { invalidate(); throw error; }
 			},
-			sync(previous?: number) {
-				const delta = previous === sequence ? additions : undefined;
+			sync(previous?: number, ranges?: TimeRange[]) {
+				const delta = previous === sequence && sameRanges(ranges,selection?.ranges) ? additions : undefined;
+				const cursor = ++sequence;
 				additions = [];
-				return {cursor:++sequence, append:!!delta, rows:delta ? inserted(delta) : rows.iterate()};
+				if (delta) return {cursor,append:true,rows:readKeys(delta)};
+				selection = undefined;
+				return {cursor,append:false,rows:ranges ? readKeys(selectSessions(ranges)) : rows.iterate()};
 			},
 			overview: prepareOverview(prepare),
 			firstUsage: (s: StreamKey, session: string) => earliest.get(s.tool, s.instance, session)!.time,

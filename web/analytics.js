@@ -27,7 +27,7 @@ export function range(preset, now = Date.now()) {
 	}
 }
 
-function comparisonPeriod(from, to, compare) {
+export function comparisonPeriod(from, to, compare) {
 	if (!compare || to === endOfTime || to <= from) return null;
 	const a = new Date(from), b = new Date(to);
 	const calendarDay = date => Date.UTC(date.getFullYear(), date.getMonth(), date.getDate());

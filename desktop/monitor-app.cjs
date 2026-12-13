@@ -126,10 +126,17 @@ async function startDesktop(directory, command = file => [worker, file]) {
 		win.removeMenu();
 		win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
 		win.webContents.on("will-navigate", event => event.preventDefault());
-		const events = cursor => {
-			if (cursor !== undefined && (!Number.isSafeInteger(cursor) || cursor < 1)) return false;
-			return connection.request("events", {cursor});
-		};
+		function events(cursor, ranges) {
+			if (arguments.length > 2 || (cursor !== undefined && (!Number.isSafeInteger(cursor) || cursor < 1))) return false;
+			if (ranges !== undefined) {
+				if (!Array.isArray(ranges) || ranges.length < 1 || ranges.length > 2 || Object.keys(ranges).length !== ranges.length) return false;
+				for (const range of ranges) {
+					if (!range || typeof range !== "object" || Array.isArray(range) || Object.keys(range).length !== 2
+						|| !Number.isSafeInteger(range.from) || !Number.isSafeInteger(range.to) || range.from >= range.to) return false;
+				}
+			}
+			return connection.request("events", { cursor, ranges });
+		}
 		surfaces = createSurfaces({ snapshot, overview: period => connection.request("overview", period), settings, save, open(tool) {
 			lifetime.show();
 			win.webContents.send("monitor:filter", tool);

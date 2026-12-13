@@ -135,6 +135,126 @@ test("history sync sends new rows once, reloads on cursor loss and replaces corr
 	} finally { db.close(); }
 });
 
+test("range sync returns complete sessions in primary key order and preserves year comparison analytics", () => {
+	const db = openHistory(file());
+	const current = {from:new Date(2026,2,8).getTime(),to:new Date(2026,2,9).getTime()};
+	const prior = {from:new Date(2025,2,8).getTime(),to:new Date(2025,2,9).getTime()};
+	try {
+		db.appendBatch(stream,{from:0,to:1,events:[
+			{session:"root",id:"z",kind:"failed",time:current.to,origin:"child"},
+			{session:"root",id:"a",kind:"active",time:prior.from-1,origin:"main"},
+			{session:"root",id:"b",kind:"usage",time:prior.from,total:3},
+			{session:"root",id:"d",kind:"usage",time:current.from,total:8},
+			{session:"root",id:"c",kind:"waiting",time:current.from-1},
+			{session:"child",id:"parent",kind:"session",time:prior.from-2,parent:"root"},
+			{session:"child",id:"err",kind:"error",time:prior.to-1},
+			{session:"status",id:"state",kind:"active",time:current.to-1},
+			{session:"gap",id:"hidden",kind:"usage",time:prior.to,total:500},
+		]});
+		db.appendBatch({...stream,instance:"i2"},{from:0,to:1,events:[{...first,time:current.to}]});
+		db.appendBatch({...stream,tool:"other"},{from:0,to:1,events:[{...first,time:current.from-1}]});
+		const result = db.sync(undefined,[current,prior]);
+		const rows = [...result.rows];
+		expect(result.append).toBe(false);
+		expect(rows.map(row=>row.id)).toEqual(["err","parent","a","b","c","d","z","state"]);
+		const options = {...current,compare:"year",groupBy:"sessionType"};
+		expect(analyze(rows,options)).toEqual(analyze(db.events(),options));
+	} finally { db.close(); }
+});
+
+test("stable ranges backfill a newly active session once, including earlier imports and later rows in the batch", () => {
+	const db = openHistory(file());
+	const ranges = [{from:10,to:20},{from:-20,to:-10}];
+	try {
+		db.appendBatch(stream,{from:0,to:2,events:[{...first,time:10},{...child,time:-30,kind:"active"}]});
+		const initial = db.sync(undefined,ranges);
+		const rows = [...initial.rows];
+		db.appendBatch(stream,{from:2,to:3,events:[{...child,id:"gap",time:0}]});
+		const skipped = db.sync(initial.cursor,ranges.map(range=>({...range})));
+		expect(skipped.append).toBe(true);
+		expect([...skipped.rows]).toEqual([]);
+		db.appendBatch(stream,{from:3,to:9,events:[
+			{...child,id:"a",time:-10}, {...zero,time:20}, {...child,id:"b",time:-20,total:7},
+			{...child,id:"c",time:11,total:5}, {...child,id:"d",time:30}, {...child,session:"hidden",time:20},
+		]});
+		db.appendBatch({...stream,instance:"i2"},{from:0,to:1,events:[{...child,time:0}]});
+		const delta = db.sync(skipped.cursor,ranges);
+		expect(delta.append).toBe(true);
+		const added = [...delta.rows];
+		expect(added.filter(row=>row.session==="child").map(row=>row.id)).toEqual(["a","b","c","d","e2","gap"]);
+		expect(added.filter(row=>row.session!=="child").map(row=>row.id)).toEqual(["e3"]);
+		rows.push(...added);
+		db.appendBatch(stream,{from:9,to:10,events:[{...child,id:"before",time:-40,kind:"session"}]});
+		const next = db.sync(delta.cursor,ranges);
+		expect(next.append).toBe(true);
+		const earlier = [...next.rows];
+		expect(earlier.map(row=>row.id)).toEqual(["before"]);
+		rows.push(...earlier);
+		for (const period of ranges) expect(analyze(rows,period)).toEqual(analyze(db.events(),period));
+		expect([...db.sync(next.cursor,ranges).rows]).toEqual([]);
+	} finally { db.close(); }
+});
+
+test("switching ranges, losing a cursor and returning to all history replace the selected sessions", () => {
+	const db = openHistory(file());
+	try {
+		db.appendBatch(stream,{from:0,to:3,events:[{...first,time:-1},{...child,time:0},{...zero,session:"other",time:2}]});
+		const all = db.sync();
+		expect([...all.rows]).toEqual(db.events());
+		const ranges = [{from:-1,to:0},{from:-1,to:1}];
+		const overlap = db.sync(all.cursor,ranges);
+		expect(overlap.append).toBe(false);
+		expect([...overlap.rows].map(row=>row.id)).toEqual(["e2","e1"]);
+		ranges[1] = {from:2,to:3};
+		const changed = db.sync(overlap.cursor,ranges);
+		expect(changed.append).toBe(false);
+		expect([...changed.rows].map(row=>row.id)).toEqual(["e3","e1"]);
+		const stale = db.sync(overlap.cursor,ranges);
+		expect(stale.append).toBe(false);
+		expect([...stale.rows].map(row=>row.id)).toEqual(["e3","e1"]);
+		const empty = db.sync(stale.cursor,[{from:1,to:2}]);
+		expect(empty.append).toBe(false);
+		expect([...empty.rows]).toEqual([]);
+		const restored = db.sync(empty.cursor);
+		expect(restored.append).toBe(false);
+		expect([...restored.rows]).toEqual(db.events());
+	} finally { db.close(); }
+});
+
+test("a correction or rollback reloads only the requested sessions", () => {
+	const db = openHistory(file());
+	const key = {...stream,tool:"claude"};
+	const ranges = [{from:child.time,to:zero.time}];
+	try {
+		db.record(key,a,"a","");
+		const initial = db.sync(undefined,ranges);
+		expect([...initial.rows].map(row=>row.id)).toEqual(["e2"]);
+		db.record(key,{from:2,to:3,events:[{...child,total:22}]},"b","");
+		const corrected = db.sync(initial.cursor,ranges);
+		expect(corrected.append).toBe(false);
+		expect([...corrected.rows].map(row=>row.total)).toEqual([22]);
+		expect(() => db.record(key,{from:3,to:5,events:[{...zero,time:child.time},{...first,kind:"failed"}]},"c","")).toThrow("conflict");
+		const restored = db.sync(corrected.cursor,ranges);
+		expect(restored.append).toBe(false);
+		expect([...restored.rows].map(row=>row.id)).toEqual(["e2"]);
+	} finally { db.close(); }
+});
+
+test("imports outside the selected sessions do not exhaust the incremental queue", () => {
+	const db = openHistory(file());
+	const ranges = [{from:child.time,to:zero.time}];
+	try {
+		db.appendBatch(stream,a);
+		const initial = db.sync(undefined,ranges);
+		expect([...initial.rows].map(row=>row.id)).toEqual(["e2"]);
+		const events = Array.from({length:4097},(_,i)=>({...zero,id:`hidden-${i}`}));
+		db.appendBatch(stream,{from:2,to:4099,events});
+		const delta = db.sync(initial.cursor,ranges);
+		expect(delta.append).toBe(true);
+		expect([...delta.rows]).toEqual([]);
+	} finally { db.close(); }
+});
+
 test("a panel hidden during a large import reloads a complete snapshot", () => {
 	const db = openHistory(file());
 	try {

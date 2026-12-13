@@ -1,7 +1,7 @@
 const { contextBridge, ipcRenderer } = require("electron");
 contextBridge.exposeInMainWorld("monitor", {
 	snapshot: () => ipcRenderer.invoke("monitor:snapshot"),
-	events: cursor => ipcRenderer.invoke("monitor:events", cursor),
+	events: (...args) => ipcRenderer.invoke("monitor:events", ...args),
 	addSource: tool => ipcRenderer.invoke("monitor:add", tool),
 	removeSource: (tool, instance) => ipcRenderer.invoke("monitor:remove", tool, instance),
 	rebuild: () => ipcRenderer.invoke("monitor:rebuild"),
