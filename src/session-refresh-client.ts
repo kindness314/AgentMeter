@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { ensureCentral } from "./central";
+import { readAccess } from './dashboard-access.cjs';
 
 /** One connection per live extension session. Stopping it also cancels retries and acknowledgements. */
 export function startSessionRefreshClient(options: {
@@ -14,7 +15,7 @@ export function startSessionRefreshClient(options: {
 	const seen = new Set<string>();
 	let pending = Promise.resolve();
 
-	function handleEvent(data: string, baseUrl: string): void {
+	function handleEvent(data: string, baseUrl: string, authorization: string): void {
 		let event: { type?: unknown; requestId?: unknown };
 		try {
 			event = JSON.parse(data);
@@ -30,14 +31,14 @@ export function startSessionRefreshClient(options: {
 			try {
 				await options.refresh();
 				result = { ok: true };
-			} catch (error) {
-				result = { ok: false, error: error instanceof Error ? error.message : String(error) };
+			} catch {
+				result = { ok: false, error: '会话模型刷新失败' };
 			}
 			if (signal.aborted) return;
 			try {
 				await fetch(new URL("/api/session-refresh/result", baseUrl), {
 					method: "POST",
-					headers: { "content-type": "application/json" },
+					headers: { "content-type": "application/json", authorization }, redirect: 'error',
 					body: JSON.stringify({ id, secret, requestId, ...result }),
 					signal,
 				});
@@ -54,8 +55,10 @@ export function startSessionRefreshClient(options: {
 				if (signal.aborted) break;
 				if (!central.ok) throw new Error(central.error || "dashboard unavailable");
 				const url = new URL("/api/session-refresh/events", central.url);
-				url.search = new URLSearchParams({ id, secret, profile: options.profile, label: options.label }).toString();
-				const response = await fetch(url, { signal });
+				const authorization = `Bearer ${readAccess(Number(url.port || 80)).refresh}`;
+				const response = await fetch(url, { signal, method:'POST', redirect:'error',
+					headers:{'content-type':'application/json', authorization},
+					body:JSON.stringify({id,secret,profile:options.profile,label:options.label}) });
 				if (!response.ok || !response.body) throw new Error(`refresh connection failed: ${response.status}`);
 				const reader = response.body.getReader();
 				const decoder = new TextDecoder();
@@ -71,7 +74,7 @@ export function startSessionRefreshClient(options: {
 							const line = buffer.slice(0, newline).replace(/\r$/, "");
 							buffer = buffer.slice(newline + 1);
 							if (!line) {
-								if (data.length) handleEvent(data.join("\n"), central.url);
+								if (data.length) handleEvent(data.join("\n"), central.url, authorization);
 								data = [];
 							} else if (line.startsWith("data:")) {
 								data.push(line.slice(5).replace(/^ /, ""));

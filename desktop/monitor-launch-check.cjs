@@ -13,7 +13,7 @@ app.setPath("appData", path.resolve(__dirname, "../.tmp", name));
 require("./monitor.cjs");
 async function inspect(win) {
 	win.on('page-title-updated', event => event.preventDefault());
-	win.setTitle('本地用量监控 · 自动测试中，稍后自行关闭');
+	win.setTitle('AgentMeter · 自动测试中，稍后自行关闭');
 	for (let i = 0; i < 60 && !win.isVisible(); i++) await delay(100);
 	assert.equal(win.isVisible(), true);
 	if (process.env.OMP_SEE_TEST_SECONDARY === '1') {
@@ -24,18 +24,43 @@ async function inspect(win) {
 	const read = () => win.webContents.executeJavaScript("document.body.innerText");
 	for (let i = 0; i < 30 && !(await read()).includes("无可用来源"); i++) await delay(100);
 	assert.match(await read(), /无可用来源/);
+	assert.equal(await win.webContents.executeJavaScript(`document.querySelector('#filter-tool').options.length`),1);
 	win.close();
 	assert.equal(win.isVisible(), false);
 	const second = spawn(process.execPath, [__filename, name], { timeout: 5000 });
 	const [code] = await once(second, "close");
 	assert.equal(code, 0);
 	assert.equal(win.isVisible(), true);
-	assert.equal(BrowserWindow.getAllWindows().length, 1);
+	const floating = BrowserWindow.getAllWindows().filter(other => other !== win);
+	assert.equal(floating.length, 1);
+	assert.ok(floating[0].isVisible() && floating[0].isAlwaysOnTop());
+	assert.notEqual(require('electron').screen.getDisplayMatching(floating[0].getBounds()).id, require('electron').screen.getPrimaryDisplay().id);
 	console.log("Independent startup and single-instance restore verified");
 	const root = path.resolve(__dirname, "../.tmp", name);
 	assert.equal(process.env.USERPROFILE, root);
 	const evaluate = script => win.webContents.executeJavaScript(script);
 	const click = selector => evaluate(`document.querySelector(${JSON.stringify(selector)}).click()`);
+	async function checkCalendar(empty) {
+		await click('[data-tab="activity"]');
+		for (let i=0;i<60 && !await evaluate(`!!document.querySelector('.hour-map')`);i++) await delay(50);
+		const year = Number(await evaluate(`document.querySelector('#activity-year').value`));
+		const count = selector => evaluate(`document.querySelectorAll(${JSON.stringify(selector)}).length`);
+		assert.equal(await count('.heatmap .heat-cell'),new Date(year,1,29).getMonth() === 1 ? 366 : 365);
+		assert.equal(await count('.hour-map .heat-cell'),168);
+		if (empty) {
+			assert.equal(await count('.heatmap button, .hour-map button'),0);
+			assert.equal(await count('.hour-map .heat-empty'),168);
+		} else {
+			assert.ok(await count('.heatmap .heat-outside') > 350);
+			assert.ok(await count('.heatmap button') > 0);
+			assert.ok(await count('.hour-map .heat-outside') >= 143);
+			assert.ok(await count('.hour-map button') > 0);
+		}
+		await evaluate('new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve(true))))');
+		fs.writeFileSync(path.resolve(__dirname,`../.tmp/monitor-heatmap-${empty?'empty':'partial'}.png`),(await win.webContents.capturePage()).toPNG());
+		await click('[data-tab="overview"]');
+	}
+	await checkCalendar(true);
 	const now = Date.now();
 	for (const [tool, factor] of [["omp", 2], ["pi", 1]]) {
 		const dir = path.join(root, `.${tool}`, "agent", "sessions");
@@ -45,16 +70,266 @@ async function inspect(win) {
 			const started = i === 6 ? new Date(now - 2 * 86400000).toISOString() : timestamp;
 			const rows = [{ type: "session", id: `session-${i}`, timestamp: started, cwd: "D:/example" },
 				{ type: "message", timestamp, id: "answer", message: { role: "assistant", model: "sample", provider: "fixture", stopReason: "stop",
-					content: "DO_NOT_FORWARD", usage: { input: (i + 1) * factor * 100, output: 50, cacheRead: 20, cacheWrite: 5 } } }];
+					content: "DO_NOT_FORWARD", durationMs: 2000, usage: { input: (i + 1) * factor * 100, output: 50, cacheRead: 20, cacheWrite: 5,
+						cost:tool === 'pi' ? {total:0.125} : undefined } } }];
 			fs.writeFileSync(path.join(dir, `${i}.jsonl`), rows.map(row => JSON.stringify(row)).join("\n") + "\n");
 		}
 	}
 	for (let i = 0; i < 80 && !/14 \/ 14/.test(await read()); i++) await delay(100);
 	assert.match(await read(), /14 \/ 14/);
-	assert.equal(await evaluate('document.querySelector("#total").textContent'), '9,450');
-	assert.equal(await evaluate('window.monitor.events().then(result=>result.pages.some(page=>page.includes("DO_NOT_FORWARD")))'), false);
+	assert.equal(await evaluate('document.querySelector("#total [title]").title'), '9,450');
+	assert.equal(await evaluate('document.querySelector("#total").textContent'), '9.45K');
+	assert.deepEqual(await evaluate(`Array.from(document.querySelector('#filter-tool').options,o=>o.value)`),['','omp','pi']);
+	assert.equal(await evaluate(`(async () => {
+		let count = 0, leaked = false;
+		const result = await window.monitor.events(undefined, undefined, page => {
+			count += JSON.parse(page)[0];
+			leaked ||= page.includes('DO_NOT_FORWARD');
+		});
+		return result && count > 0 && !leaked;
+	})()`), true);
 	assert.match(await evaluate('document.querySelector("#live").innerText'),/全部工具/);
+	assert.equal(await evaluate('document.querySelector("#average-speed").textContent'),'25');
+	assert.equal(await evaluate('document.querySelector("#live-speed").textContent'),'25');
+	assert.equal(await evaluate('document.querySelector("#live-output").textContent'),'100');
+	assert.equal(await evaluate('document.querySelector("#interval-output").textContent'),'700');
 	assert.match(await evaluate('document.querySelector(".range-title").innerText'),/全部历史/);
+	assert.equal(await evaluate('document.querySelector("#hud-switch").getAttribute("aria-checked")'), 'true');
+	const hudTotal = () => floating[0].webContents.executeJavaScript(`document.querySelector('#total').textContent`);
+	for (let i=0; i<80 && await hudTotal() !== '2.25K Token'; i++) await delay(50);
+	assert.equal(await hudTotal(), '2.25K Token');
+	assert.match(await floating[0].webContents.executeJavaScript(`document.querySelector('#total').title`), /2,250/);
+	const hud = floating[0], surface = script => hud.webContents.executeJavaScript(script);
+	assert.match(await surface(`document.getElementById('rate').title`),/输出 25 Token\/秒/);
+	const checkCorners = async () => {
+		const shot = await hud.webContents.capturePage();
+		const pixels = shot.toBitmap(), {width,height} = shot.getSize();
+		assert.equal(pixels.length,4*width*height);
+		const alpha = (x,y) => pixels[4*(y*width+x)+3];
+		for (const x of [0,width-1]) for (const y of [0,height-1]) {
+			assert.equal(alpha(x,y),0,`Opaque corner at ${x},${y}`);
+			assert.equal(alpha(Math.abs(x-2),Math.abs(y-2)),0);
+		}
+		assert.ok(alpha(Math.floor(width/2),Math.floor(height/2))>0);
+		return shot;
+	};
+	const hoverAt = (x,y) => hud.webContents.sendInputEvent({type:'mouseMove',x,y});
+	const leaveHud = () => hud.webContents.sendInputEvent({type:'mouseLeave',x:-1,y:-1});
+	async function waitHudClass(name) {
+		for (let i=0;i<60 && !await surface(`document.body.classList.contains('${name}') && innerHeight===${hud.getBounds().height}`);i++) await delay(40);
+		assert.ok(await surface(`document.body.classList.contains('${name}')`),`expected ${name}, got ${await surface('document.body.className')}`);
+	}
+	async function checkIcons(selector,expected) {
+		const labels = await surface(`Array.from(document.querySelectorAll('${selector}'),button=>{
+			const r=button.getBoundingClientRect(), icon=button.querySelector('svg');
+			if (r.width<24 || r.height<24 || !icon || icon.getBoundingClientRect().width<16 || !button.title || button.innerText.trim() ||
+				document.elementFromPoint(r.x+r.width/2,r.y+r.height/2)?.closest('button')!==button) return null;
+			return button.getAttribute('aria-label');
+		})`);
+		assert.deepEqual(labels,expected);
+	}
+	assert.equal((await evaluate('window.monitor.layout()')).mode,4);
+	await waitHudClass('strip');
+	const bar = hud.getBounds();
+	assert.ok(bar.height<50 && !hud.isFocused());
+	assert.match(await surface(`document.body.innerText`),/2\.25K Token/);
+	await checkIcons('header .hud-icon:not([hidden])',['切换浮窗模式，当前为悬停展开','停靠到屏幕边缘','隐藏浮窗']);
+	fs.writeFileSync(path.resolve(__dirname,'../.tmp/monitor-hover-bar.png'),(await checkCorners()).toPNG());
+	hoverAt(32,18);
+	leaveHud();
+	await delay(300);
+	assert.deepEqual(hud.getBounds(),bar,'passing across the bar does not expand it');
+	hoverAt(45,18);
+	await waitHudClass('expanded');
+	const down = hud.getBounds();
+	assert.ok(down.height>bar.height && down.y===bar.y && down.x===bar.x && !hud.isFocused(),'hover opens below without stealing focus');
+	hoverAt(50,150);
+	leaveHud();
+	await delay(80);
+	hoverAt(60,170);
+	await delay(400);
+	assert.deepEqual(hud.getBounds(),down,'moving back into the dropdown cancels dismissal');
+	assert.ok(await surface(`!!document.body.dataset.glass && document.querySelector('#tool-pi').offsetHeight>0`));
+	fs.writeFileSync(path.resolve(__dirname,'../.tmp/monitor-hover-open.png'),(await checkCorners()).toPNG());
+	leaveHud();
+	await waitHudClass('strip');
+	assert.deepEqual(hud.getBounds(),bar);
+	hud.focus();
+	await surface(`document.getElementById('strip').click()`);
+	await waitHudClass('expanded');
+	hud.webContents.sendInputEvent({type:'keyDown',keyCode:'Escape'});
+	hud.webContents.sendInputEvent({type:'keyUp',keyCode:'Escape'});
+	await waitHudClass('strip');
+	assert.ok(hud.isVisible());
+	const {screen:desktopScreen} = require('electron');
+	const work = desktopScreen.getDisplayMatching(bar).workArea;
+	async function dragBar(y) {
+		const original = desktopScreen.getCursorScreenPoint;
+		const rect = hud.getBounds();
+		let cursor = {x:rect.x+18,y:rect.y+20};
+		const send = (type,dy=0) => hud.webContents.sendInputEvent({type,button:'left',clickCount:1,
+			x:18,y:20+dy,globalX:cursor.x,globalY:cursor.y,modifiers:dy ? ['leftButtonDown'] : []});
+		try {
+			desktopScreen.getCursorScreenPoint = () => cursor;
+			send('mouseMove');
+			send('mouseDown');
+			await delay(250);
+			assert.deepEqual(hud.getBounds(),rect,'holding the drag grip suppresses hover');
+			cursor = {...cursor,y:y+20};
+			send('mouseMove',y-rect.y);
+			for (let i=0;i<40 && Math.abs(hud.getBounds().y-y)>1;i++) await delay(25);
+			send('mouseUp');
+			await delay(100);
+			assert.ok(Math.abs(hud.getBounds().y-y)<=1,'bar drag reached its new position');
+		} finally { desktopScreen.getCursorScreenPoint = original; }
+		leaveHud();
+	}
+	await dragBar(work.y+work.height-bar.height-8);
+	const lower = hud.getBounds();
+	hoverAt(42,20);
+	await waitHudClass('expanded');
+	const upward = hud.getBounds();
+	assert.equal(upward.y+upward.height,lower.y+lower.height);
+	assert.ok(await surface(`document.querySelector('header').getBoundingClientRect().top > innerHeight-50`));
+	leaveHud();
+	await waitHudClass('strip');
+	assert.deepEqual(hud.getBounds(),lower);
+	await dragBar(bar.y);
+	await surface(`document.getElementById('mode').click();document.getElementById('mode-1').click()`);
+	await waitHudClass('standard');
+	const initial = hud.getBounds();
+	assert.ok(await surface(`['bright','dark'].includes(document.body.dataset.glass)`));
+	assert.equal(await surface(`document.body.scrollWidth <= innerWidth && document.querySelector('#rows').clientHeight > 0`),true);
+	console.log('Default hover bar, dropdown, re-entry, glass, focus and Escape verified');
+	assert.match(await evaluate(`document.querySelector('#interval-cost').textContent`),/部分.*USD 0\.875/);
+	assert.match(await evaluate(`document.querySelector('.summary-cost').textContent`),/已计价 7 \/ 14 条/);
+	assert.match(await evaluate(`document.querySelector('#live .live-priced').textContent`),/已计价 1 \/ 2 条/);
+	assert.match(await surface(`document.querySelector('#daily').textContent`),/部分.*USD 0\.125/);
+	assert.match(await surface(`document.querySelector('#health').innerText`),/2 次请求 · 2 会话/);
+	assert.deepEqual(await surface(`Array.from(document.querySelectorAll('.share'),n=>n.textContent)`),['65.6%','34.4%']);
+	assert.ok(await surface(`document.querySelector('#daily').scrollWidth <= document.querySelector('#daily').clientWidth && document.querySelector('#tool-pi').getBoundingClientRect().bottom <= innerHeight`));
+	fs.writeFileSync(path.resolve(__dirname,'../.tmp/monitor-glass.png'),(await checkCorners()).toPNG());
+	const press = async (id, hold) => {
+		const point = await surface(`(() => { const r=document.getElementById('${id}').getBoundingClientRect(); return {x:Math.floor(r.x+8),y:Math.floor(r.y+8)} })()`);
+		const {screen} = require('electron');
+		const original = screen.getCursorScreenPoint, rect = hud.getBounds();
+		const cursor = {x:rect.x+point.x,y:rect.y+point.y};
+		const send = type => hud.webContents.sendInputEvent({...point,type,button:'left',clickCount:1,globalX:cursor.x,globalY:cursor.y});
+		try {
+			screen.getCursorScreenPoint = () => cursor;
+			send('mouseMove');
+			send('mouseDown');
+			if (hold) {
+				await delay(720);
+				assert.deepEqual(hud.getBounds(),initial);
+			}
+			send('mouseUp');
+			await delay(100);
+		} finally { screen.getCursorScreenPoint = original; }
+	};
+	// Drive the actual pointer and window handlers without moving the user's system cursor.
+	async function dragHeld() {
+		const {screen} = require('electron');
+		const original = screen.getCursorScreenPoint;
+		const rect = hud.getBounds();
+		const viewport = () => surface('[innerWidth,innerHeight]');
+		const size = await viewport();
+		const point = await surface(`(() => {const r=document.getElementById('handle').getBoundingClientRect();return {x:Math.floor(r.x+10),y:Math.floor(r.y+10)}})()`);
+		let cursor = {x:rect.x+point.x,y:rect.y+point.y};
+		const send = (type,dx=0,dy=0) => hud.webContents.sendInputEvent({type,button:'left',clickCount:1,
+			x:point.x+dx,y:point.y+dy,globalX:cursor.x,globalY:cursor.y,modifiers:dx ? ['leftButtonDown'] : []});
+		try {
+			screen.getCursorScreenPoint = () => cursor;
+			send('mouseMove');
+			send('mouseDown');
+			await delay(750);
+			for (let i=1;i<=32;i++) {
+				cursor = {x:cursor.x-5,y:cursor.y+3};
+				send('mouseMove',-5,3);
+				await delay(35);
+				const moved = hud.getBounds();
+				assert.ok(Math.abs(moved.width-rect.width)<=1 && Math.abs(moved.height-rect.height)<=1,`Frame grew at step ${i}`);
+				assert.deepEqual(await viewport(),size,`Content resized at step ${i}`);
+			}
+			// The last renderer move crosses IPC before the native window catches up.
+			const reached = () => hud.getBounds().x <= rect.x-150 && hud.getBounds().y >= rect.y+90;
+			for (let i=0;i<20 && !reached();i++) await delay(25);
+			assert.ok(reached(),`Held drag from ${JSON.stringify(rect)} reached ${JSON.stringify(hud.getBounds())}`);
+			send('mouseUp');
+			await delay(120);
+			assert.deepEqual(await viewport(),size);
+			await checkCorners();
+			console.log('Held drag maintained viewport',size,'across 32 moves');
+		} finally { screen.getCursorScreenPoint = original; }
+	}
+	for (const id of ['handle','total','mode','dock']) {
+		await press(id,true);
+		assert.deepEqual(hud.getBounds(), initial);
+		assert.ok(hud.isVisible());
+	}
+	for (const id of ['handle','rate']) {
+		await press(id,false);
+		assert.deepEqual(hud.getBounds(),initial);
+	}
+	await dragHeld();
+	for (const [index,mode] of [[2,'expanded'],[3,'strip'],[0,'tiny'],[1,'standard']]) {
+		const before = hud.getBounds();
+		await press('mode',false);
+		assert.deepEqual(hud.getBounds(),before);
+		assert.equal(await surface(`document.getElementById('modes').hidden`),false);
+		await checkIcons('#modes button',['紧凑','简洁','详细','极简','悬停展开']);
+		if (mode==='tiny') fs.writeFileSync(path.resolve(__dirname,'../.tmp/monitor-mode-icons.png'),(await checkCorners()).toPNG());
+		await press(`mode-${index}`,false);
+		for (let i=0; i<40 && await surface('document.body.className') !== mode; i++) await delay(50);
+		assert.equal(await surface('document.body.className'),mode);
+		assert.ok(await surface('document.body.scrollWidth <= innerWidth && document.body.scrollHeight <= innerHeight'));
+		assert.equal(await surface('!!document.body.dataset.glass'),mode !== 'strip');
+		await checkCorners();
+	}
+	await surface(`document.getElementById('dock').click()`);
+	for (let i=0;i<40 && await surface(`document.getElementById('restore').hidden`);i++) await delay(50);
+	assert.ok(hud.getBounds().width<70);
+	await checkCorners();
+	await surface(`document.getElementById('restore').click()`);
+	for (let i=0;i<40 && !await surface(`document.body.dataset.glass`);i++) await delay(50);
+	assert.ok(await surface(`document.body.dataset.glass`));
+	await checkCorners();
+	console.log('Stationary holds, short clicks, four HUD sizes and native glass verified');
+	for (const [id,page,period] of [['sessions','sessions','today'],['daily','stats','today'],['rolling','overview','24h']]) {
+		await surface(`document.getElementById('${id}').click()`);
+		const reached = () => evaluate(`document.body.dataset.page==='${page}' && document.querySelector('#preset').value==='${period}' && document.querySelector('#content').getAttribute('aria-busy')==='false'`);
+		for (let i=0;i<80 && !await reached();i++) await delay(50);
+		assert.ok(await reached(),id);
+	}
+	await click('#reset');
+	for(let i=0;i<80 && !await evaluate(`!!document.querySelector('#interval-cost')`);i++) await delay(50);
+	await click('#interval-cost');
+	assert.ok(await evaluate(`document.body.dataset.page==='stats' && document.querySelector('#preset').value==='all'`));
+	await click('[data-tab="overview"]');
+	console.log('HUD daily cost, share, usage and session shortcuts verified');
+	await click('#hud-switch');
+	for (let i=0; i<40 && floating[0].isVisible(); i++) await delay(50);
+	assert.equal(floating[0].isVisible(), false);
+	assert.equal(await evaluate('window.monitor.snapshot().then(s => s.hud)'), false);
+	const settingsPath = path.join(root, 'omp-see-monitor', 'history', 'desktop.json');
+	assert.equal(JSON.parse(fs.readFileSync(settingsPath, 'utf8')).hud, false);
+	assert.match(await floating[0].webContents.executeJavaScript(`document.querySelector('#rate').title`), /近24小时 2,250/);
+	assert.equal(await evaluate(`document.querySelector('#live [data-period="24h"] [title]').title`), '2,250');
+	const checkPeriod = async (selector, expected, sum) => {
+		await click(selector);
+		for (let i=0; i<80 && await evaluate(`document.querySelector('#total')?.textContent`) !== sum; i++) await delay(50);
+		assert.equal(await evaluate(`document.querySelector('#preset').value`),expected);
+		assert.equal(await evaluate(`document.querySelector('#total')?.textContent`),sum);
+	};
+	await checkPeriod('#live [data-period="24h"]','24h','2.25K');
+	assert.equal(await evaluate(`document.querySelector('#bucket').value`),'hour');
+	assert.match(await evaluate(`document.querySelector('.range-title').innerText`),/近 24 小时/);
+	const checkNavigation = async () => assert.ok(await evaluate(`document.documentElement.scrollWidth <= innerWidth && [...document.querySelectorAll('[data-tab]')].every(tab=>tab.offsetWidth && tab.scrollWidth<=tab.clientWidth && tab.getBoundingClientRect().bottom<=innerHeight)`));
+	await checkNavigation();
+	fs.writeFileSync(path.resolve(__dirname,'../.tmp/monitor-day.png'),(await win.webContents.capturePage()).toPNG());
+	await checkCalendar(false);
+	for (let i=0;i<60 && !await evaluate(`!!document.querySelector('#total')`);i++) await delay(50);
+	await checkPeriod('.periods [data-period="all"]','all','9.45K');
 	const trend = key => evaluate(`(() => {
 		const plot=document.querySelector('.trend-plot');
 		plot.dispatchEvent(new KeyboardEvent('keydown',{key:${JSON.stringify(key)}}));
@@ -65,13 +340,28 @@ async function inspect(win) {
 	assert.equal(firstIndex,0);
 	assert.match((await trend('ArrowRight'))[0],/已知 Token 750/);
 	assert.match((await trend('End'))[0],/已知 Token 2,250/);
+	assert.match(await evaluate('document.querySelector(".trend-plot").closest(".timeline").querySelector(".readout").textContent'), /已知 Token 2\.25K/);
 	fs.writeFileSync(path.resolve(__dirname, "../.tmp/monitor-overview.png"), (await win.webContents.capturePage()).toPNG());
 	const capture = async name => {
 		await evaluate('new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve(true))))');
 		assert.ok(await evaluate('document.documentElement.scrollWidth <= innerWidth'));
 		fs.writeFileSync(path.resolve(__dirname,`../.tmp/monitor-${name}.png`),(await win.webContents.capturePage()).toPNG());
 	};
+	await click('[data-tab="activity"]');
+	assert.ok(await evaluate(`document.querySelectorAll('.hour-map button').length > 0`));
+	await capture('heatmap');
+	await click('.hour-map button');
+	assert.ok(await evaluate(`document.querySelector('#day-dialog[open] [data-event]') !== null`));
+	await evaluate(`new Promise(resolve => {
+		document.querySelector('#day-dialog').addEventListener('close',()=>resolve(true),{once:true});
+		document.querySelector('#close-day').click();
+		document.querySelector('.heatmap button').click();
+	})`);
+	assert.ok(await evaluate(`document.querySelector('#day-dialog[open] [data-event]') !== null`));
+	await click('#close-day');
+	await click('[data-tab="overview"]');
 	await click('#edit-dashboard');
+	await capture('dashboard-layout');
 	await click('#dashboard-items input[value="live"]');
 	await click('#dashboard-items input[value="costs"]');
 	await click('#dashboard-items [aria-label="上移分组明细"]');
@@ -80,8 +370,11 @@ async function inspect(win) {
 	assert.ok(await evaluate(`!!document.querySelector('table[aria-label="费用明细"]') && document.querySelector('#groupBy').compareDocumentPosition(document.querySelector('#bucket'))===Node.DOCUMENT_POSITION_FOLLOWING`));
 	await capture('custom-overview');
 	await click('[data-group="omp"]');
+	await capture('sessions');
 	await click('[data-session]');
+	await capture('session-dialog');
 	await click('#session-dialog [data-event]');
+	await capture('event-dialog');
 	assert.equal(await evaluate('document.querySelector("#event-dialog").open'), true);
 	await evaluate('document.querySelector("#event-dialog").close();document.querySelector("#session-dialog").close()');
 	assert.equal(await evaluate('document.querySelector("#filter-tool").value'), 'omp');
@@ -89,6 +382,8 @@ async function inspect(win) {
 	await click('[data-tab="stats"]');
 	await evaluate('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))');
 	assert.equal(await evaluate('document.documentElement.scrollWidth <= innerWidth'), true);
+	await checkNavigation();
+	assert.equal(await evaluate(`document.querySelector('nav [aria-current="page"]').dataset.tab`),'stats');
 	fs.writeFileSync(path.resolve(__dirname, "../.tmp/monitor-small.png"), (await win.webContents.capturePage()).toPNG());
 	console.log("Native samples, usage coverage, total, privacy, event drilldown and compact layout verified");
 	await click('#toggle-scenarios');
@@ -111,16 +406,39 @@ async function inspect(win) {
 	await click('#open-digests');
 	for (let i=0;i<60 && !await evaluate('!!document.querySelector("#digest-kind")');i++) await delay(50);
 	const digestTotal = () => evaluate('document.querySelector("#digest-total").innerText');
-	assert.equal(await digestTotal(),'1,950');
+	assert.equal(await digestTotal(),'1.95K');
 	await capture('digests');
 	const archive = await evaluate('window.monitor.digests()');
 	assert.doesNotMatch(JSON.stringify(archive),/DO_NOT_FORWARD|example|session-|fixture|private|model/i);
 	for (const kind of ['week','month','day']) {
 		await input('digest-kind',kind);
 		const expected = archive.find(row=>row.kind===kind);
-		assert.equal(await digestTotal(),expected.total?.toLocaleString('zh-CN') ?? '—');
+		const exact = await evaluate('document.querySelector("#digest-total [title]")?.title');
+		assert.equal(exact ?? await digestTotal(), expected.total?.toLocaleString('zh-CN') ?? '—');
 	}
 	await click('#close-digests');
+	await click('[data-tab="settings"]');
+	await capture('settings');
+	const checkDialog = async (id,name=id) => {
+		const check = `(() => { const dialog=document.getElementById('${id}'); return dialog.open && dialog.scrollWidth<=dialog.clientWidth &&
+			[...dialog.querySelectorAll('select,input,button')].every(e=>!e.offsetWidth || (e.getBoundingClientRect().right<=dialog.getBoundingClientRect().right+1 && e.getBoundingClientRect().left>=dialog.getBoundingClientRect().left-1)); })()`;
+		for (let i=0;i<40 && !await evaluate(check);i++) await delay(50);
+		assert.ok(await evaluate(check),id);
+		await capture(name);
+	};
+	await click('#edit-layout');
+	await checkDialog('layout-dialog');
+	await click('#cancel-layout');
+	await click('#edit-budget');
+	await checkDialog('budget-dialog');
+	await click('#cancel-budget');
+	await click('#add-rate');
+	await checkDialog('rate-dialog');
+	await click('#cancel-rate');
+	for (const page of ['errors','evaluation','budget','reports']) {
+		await click(`[data-tab="${page}"]`);
+		await capture(page);
+	}
 	await click('[data-tab="stats"]');
 	console.log('Dashboard ordering, cost simulation, subscription return and automatic reports verified');
 	await click('#reset');
@@ -139,9 +457,9 @@ async function inspect(win) {
 		return promise;
 	})()`);
 	append('added-after-cursor-loss');
-	await total('9,460');
+	await total('9.46K');
 	append('added-incrementally');
-	await total('9,470');
+	await total('9.47K');
 	assert.equal(await notices, 2);
 	async function search(text, expected) {
 		await evaluate(`(() => { const input = document.querySelector('#search'); input.value = ${JSON.stringify(text)};
@@ -152,12 +470,15 @@ async function inspect(win) {
 	await search('ADDED-INCREMENTALLY','10');
 	await search('added-','20');
 	await search('added-after','10');
-	await search('session-6','2,270');
-	await search('','9,470');
+	await search('session-6','2.27K');
+	await evaluate(`document.dispatchEvent(new KeyboardEvent('keydown',{key:'f',ctrlKey:true}))`);
+	assert.ok(await evaluate(`document.activeElement.id==='search' && document.activeElement.selectionEnd===9`));
+	await evaluate(`document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape'}))`);
+	await total('9.47K');
 	const loaded = once(win.webContents,'did-finish-load');
 	win.reload();
 	await loaded;
-	await total('9,470');
+	await total('9.47K');
 	console.log('Cursor recovery and live incremental totals verified');
 	const minimized = once(win,'minimize');
 	win.minimize();
@@ -165,9 +486,9 @@ async function inspect(win) {
 	append('while-minimized');
 	for (let i=0; i<60 && await evaluate('window.monitor.snapshot().then(s=>s.total)') !== 9480; i++) await delay(100);
 	assert.equal(await evaluate('window.monitor.snapshot().then(s=>s.total)'),9480);
-	assert.equal(await evaluate('document.querySelector("#total").textContent'),'9,470');
+	assert.equal(await evaluate('document.querySelector("#total").textContent'),'9.47K');
 	win.restore();
-	await total('9,480');
+	await total('9.48K');
 	console.log('Minimized collection and restored totals verified');
 	assert.ok(win.isVisible() && !win.isMinimized());
 	const choose = (id,value) => evaluate(`(() => {
@@ -175,9 +496,9 @@ async function inspect(win) {
 		select.value = ${JSON.stringify(value)};
 		select.dispatchEvent(new Event('change'));
 	})()`);
-	assert.equal(await evaluate('window.monitor.events(undefined, [])'),false);
+	assert.equal(await evaluate('window.monitor.events(undefined, [], () => {})'),false);
 	assert.equal(await evaluate('window.monitor.session("pi", "default", 1)'),false);
-	assert.equal(await evaluate('window.monitor.events(1, [{from:0,to:1,extra:true}])'),false);
+	assert.equal(await evaluate('window.monitor.events(1, [{from:0,to:1,extra:true}], () => {})'),false);
 	await choose('preset','custom');
 	await choose('from','2000-01-02');
 	await choose('to','2000-01-01');
@@ -193,10 +514,10 @@ async function inspect(win) {
 	for (let i=0;i<60 && await knownCount()!==19;i++) await delay(100);
 	assert.equal(await knownCount(),19);
 	await choose('preset','today');
-	await total('2,280');
+	await total('2.28K');
 	await choose('compare','previous');
-	await total('2,280');
-	assert.match(await read(),/上一周期[\s\S]*1,950/);
+	await total('2.28K');
+	assert.match(await read(),/上一周期[\s\S]*1\.95K/);
 	await click('[data-tab="stats"]');
 	await choose('change-unit','');
 	assert.equal(await evaluate(`document.querySelector('#change-unit').closest('section').querySelector('dd').innerText`), '+330');
@@ -206,17 +527,25 @@ async function inspect(win) {
 	await choose('preset','yesterday');
 	await choose('preset','7d');
 	await choose('preset','today');
-	await total('2,280');
+	await total('2.28K');
 	const restored = once(win.webContents,'did-finish-load');
 	win.reload();
 	await restored;
-	await total('2,280');
+	await total('2.28K');
 	assert.equal(await evaluate('document.querySelector("#preset").value'),'today');
 	assert.ok(await evaluate(`!!document.querySelector('table[aria-label="费用明细"]') && !document.querySelector('#live')`));
 	await click('#edit-dashboard');
 	await click('#default-dashboard');
 	await click('#save-dashboard');
 	assert.ok(await evaluate(`!!document.querySelector('#live') && !document.querySelector('table[aria-label="费用明细"]')`));
+	await capture('compact-overview');
+	assert.ok(await evaluate(`(() => {
+		const live = document.querySelector('#live').getBoundingClientRect();
+		const summary = document.querySelector('.usage-summary').getBoundingClientRect();
+		if (live.left < summary.right && live.top < summary.bottom) return false;
+		const ticks = [...document.querySelectorAll('.trend-chart .scale span')].map(t => t.getBoundingClientRect());
+		return ticks.every((tick,i) => tick.right <= innerWidth && (!i || ticks[i-1].right <= tick.left));
+	})()`));
 	const outsideToday = evaluate(`new Promise((resolve, reject) => {
 		const total = document.querySelector('#total');
 		const group = document.querySelector('[data-group="pi"]');
@@ -231,12 +560,12 @@ async function inspect(win) {
 			resolve(total?.isConnected && group?.isConnected);
 		});
 	})`);
-	assert.equal(await evaluate('document.querySelector("#total").textContent'),'2,280');
+	assert.equal(await evaluate('document.querySelector("#total").textContent'),'2.28K');
 	append('outside-today', 0, now - 6 * 86400000);
 	assert.equal(await outsideToday, true, 'An unrelated session replaced the current statistics');
-	assert.equal(await evaluate('document.querySelector("#total").textContent'),'2,280');
+	assert.equal(await evaluate('document.querySelector("#total").textContent'),'2.28K');
 	append('inside-today');
-	await total('2,290');
+	await total('2.29K');
 	await click('[data-group="pi"]');
 	await click('[data-session="session-6"]');
 	const ids = () => evaluate('Array.from(document.querySelectorAll("#session-body [data-event]"),node=>node.dataset.event)');
@@ -255,7 +584,7 @@ async function inspect(win) {
 	await click('#close-session');
 	await click('[data-tab="overview"]');
 	await click('#reset');
-	await total('9,500');
+	await total('9.5K');
 	assert.equal(await evaluate('document.querySelector("#preset").value'),'all');
 	console.log('Period restore, comparison, quick changes, live update and reset verified');
 
@@ -265,7 +594,7 @@ async function inspect(win) {
 			JSON.stringify({type:'session', id, timestamp:new Date(now).toISOString(), cwd:'D:/example'}) + '\n');
 		append(`seed-${id}`, id);
 	}
-	await total('10,150');
+	await total('10.15K');
 	// A pending render can advance the DOM while a snapshot is in flight. Read the
 	// display first so a completed round is always checked against a subsequent snapshot.
 	const state = () => evaluate(`(async () => {
@@ -273,18 +602,20 @@ async function inspect(win) {
 		const {status, known, total} = await window.monitor.snapshot();
 		return {status, known, total, displayed};
 	})()`);
-	const seeded = {status:'active', known:86, total:10150, displayed:'10,150'};
+	const seeded = {status:'active', known:86, total:10150, displayed:'10.15K'};
 	assert.deepEqual(await state(), seeded);
+	await ensurePanelVisible();
 	// Drain creation notifications, then anchor both rounds to a fresh three-second sweep interval.
 	await delay(350);
 	assert.equal(await evaluate('window.monitor.rebuild()'), true);
 	const deadline = performance.now() + 2500;
 	await delay(350);
 	assert.deepEqual(await state(), seeded);
-	for (const [size, known, tokens, displayed] of [[64,150,10790,'10,790'], [65,215,11440,'11,440']]) {
+	for (const [size, known, tokens, displayed] of [[64,150,10790,'10.79K'], [65,215,11440,'11.44K']]) {
 		for (let i = 0; i < size; i++) append(`round-${size}-${i}`, logs[i]);
 		let current = await state();
 		while (current.displayed !== displayed && performance.now() < deadline) {
+			if (win.isMinimized()) await ensurePanelVisible();
 			await delay(50);
 			current = await state();
 		}
@@ -295,6 +626,8 @@ async function inspect(win) {
 	}
 	console.log('Live desktop totals and known usage verified for 64 and 65 concurrent appends');
 	await click('[data-tab="budget"]');
+	for (let i=0; i<60 && !await evaluate('!!document.querySelector("#content .budget-edit")'); i++) await delay(50);
+	assert.ok(await evaluate('!!document.querySelector("#content .budget-edit")'), 'Budget range did not finish loading');
 	await click('#content .budget-edit');
 	await evaluate('document.querySelector("#perMinute").value=2');
 	await click('#save-budget');
@@ -303,6 +636,355 @@ async function inspect(win) {
 	assert.match(await read(), /单会话 60 秒内/);
 	assert.equal(await evaluate('document.querySelector("#live").hidden'), false);
 	console.log('Live session alert and updated policy verified');
+	await click('#reset');
+	await total('11.44K');
+	const sessionCount = () => evaluate(`Number(document.querySelector('#session-count').textContent)`);
+	const beforeExit = await sessionCount();
+	const sessionFile = path.join(sessions,'burst-0.jsonl');
+	const marker = (id,type) => fs.appendFileSync(sessionFile,JSON.stringify({type,id,timestamp:new Date().toISOString(),message:{role:'user'}})+'\n');
+	marker('closed-session','session_shutdown');
+	for (let i=0;i<80 && await sessionCount() !== beforeExit-1;i++) await delay(100);
+	assert.equal(await sessionCount(),beforeExit-1);
+	await total('11.44K');
+	await click('[data-tab="sessions"]');
+	const matchingSessions = () => evaluate(`document.querySelectorAll('[data-session="burst-0"]').length`);
+	assert.equal(await matchingSessions(),0);
+	await click('#toggle-exited');
+	assert.equal(await matchingSessions(),1);
+	await click('#toggle-exited');
+	assert.equal(await matchingSessions(),0);
+	await click('[data-tab="overview"]');
+	marker('reopened-session','message');
+	for (let i=0;i<80 && await sessionCount() !== beforeExit;i++) await delay(100);
+	assert.equal(await sessionCount(),beforeExit);
+	console.log('Exit, historical visibility and resume verified');
+	const prompts = [['omp','review-a',new Date(now).setHours(0,0,0,0)-1],['omp','review-b',now],['pi','review-c',now]];
+	const promptPath = (tool,id) => path.join(root,`.${tool}`,'agent','sessions',`${id}.jsonl`);
+	for (const [tool,id,timestamp] of prompts) {
+		const question = {type:'message',id:'question',timestamp,message:{role:'assistant',stopReason:'toolUse',
+			content:[{type:'toolCall',name:'ask',id:'q1'},{type:'toolCall',name:'ask',id:'q2'}]}};
+		fs.writeFileSync(promptPath(tool,id),[{type:'session',id,timestamp},question].map(row=>JSON.stringify(row)+'\n').join(''));
+	}
+	await click('#hud-switch');
+	for (let i=0;i<60 && !hud.isVisible();i++) await delay(50);
+	assert.ok(hud.isVisible());
+	assert.notEqual(require('electron').screen.getDisplayMatching(hud.getBounds()).id,require('electron').screen.getPrimaryDisplay().id);
+	async function waitForCounts(omp,pi) {
+		const counts = () => surface(`['queue-omp','queue-pi','waiting'].map(id=>document.getElementById(id)?.textContent).join('/')`);
+		const target = `omp ${omp}/Pi ${pi}/待处理 ${omp+pi}`;
+		for (let i=0;i<90 && await counts()!==target;i++) await delay(100);
+		assert.equal(await counts(),target);
+	}
+	async function ensurePanelVisible() {
+		if (win.isMinimized()) {
+			const restored = once(win,'restore');
+			win.restore();
+			await restored;
+		}
+		const {screen} = require('electron');
+		assert.notEqual(screen.getDisplayMatching(win.getBounds()).id,screen.getPrimaryDisplay().id);
+		assert.ok(win.isVisible() && !win.isMinimized());
+	}
+	async function checkPending(tool,expected,status='待处理') {
+		const matching = () => evaluate(`document.body.dataset.page==='sessions' && document.querySelector('#preset').value==='all' &&
+			document.querySelector('#filter-tool').value==='${tool}' && document.querySelector('#selection').textContent.includes('${status}') &&
+			document.querySelector('#content').getAttribute('aria-busy')==='false' && Array.from(document.querySelectorAll('#content [data-session]'),e=>e.dataset.session).sort().join(',')`);
+		// Unwatched PID and Hook files go through a 3 s sweep and a separate 2 s panel poll.
+		for (let i=0;i<160 && await matching()!==expected;i++) {
+			if (win.isMinimized()) await ensurePanelVisible();
+			await delay(50);
+		}
+		const actual = await matching();
+		if (actual !== expected) console.error('Pending view',tool,status,win.isVisible(),win.isMinimized(),await evaluate(`window.monitor.snapshot().then(s=>[s.status,s.revision,s.uncertain,document.visibilityState,document.body.dataset.state,document.querySelector('#content h2')?.textContent,document.querySelector('#filter-tool').options.length])`),await surface(`document.getElementById('waiting').textContent`));
+		assert.equal(actual,expected);
+	}
+	const checkColumns = async () => {
+		const positions = await surface(`Array.from(document.querySelectorAll('#rows .tool'),row=>Array.from(row.querySelectorAll(':scope > span,:scope > strong'),cell=>cell.getBoundingClientRect().right))`);
+		assert.ok(positions.length>=2 && positions[0].length>=2);
+		for (const row of positions) assert.deepEqual(row,positions[0],'tool columns share the same right edges');
+		return positions[0];
+	};
+	await waitForCounts(2,1);
+	await checkColumns();
+	const queueOrder = () => surface(`Array.from(document.querySelectorAll('#queue button:enabled'),e=>e.id)`);
+	assert.deepEqual(await queueOrder(),['queue-omp','queue-pi']);
+	assert.ok(await surface(`Array.from(document.querySelectorAll('#queue button,.tool,#waiting')).every(e=>e.scrollWidth<=e.clientWidth && e.getBoundingClientRect().bottom<=innerHeight)`));
+	const metricPositions = () => surface(`['today','health','rate','rows'].map(id=>document.getElementById(id).getBoundingClientRect().top)`);
+	const twoToolPositions = await metricPositions();
+	assert.ok(await surface(`document.getElementById('rolling').getBoundingClientRect().bottom<=document.getElementById('metrics').getBoundingClientRect().bottom`),'cross-day rates fully visible');
+	fs.writeFileSync(path.resolve(__dirname,'../.tmp/monitor-attention.png'),(await checkCorners()).toPNG());
+	await press('queue-omp',false);
+	await checkPending('omp','review-a,review-b');
+	await surface(`document.getElementById('queue-pi').click()`);
+	await checkPending('pi','review-c');
+	await surface(`document.getElementById('waiting').click()`);
+	await checkPending('','review-a,review-b,review-c');
+	assert.match(await surface(`document.getElementById('handle').innerText`),/含跨日 1/);
+	const liveDir = path.join(root,'.claude','sessions');
+	fs.mkdirSync(liveDir,{recursive:true});
+	const liveSignal = (status) => fs.writeFileSync(path.join(liveDir,`${process.pid}.json`),JSON.stringify({pid:process.pid,
+		sessionId:'review-d',status,waitingFor:'permission prompt',statusUpdatedAt:Date.now()}));
+	liveSignal('waiting');
+	const {observe} = require('../scripts/monitor-codex-hook.cjs');
+	const hook = hook_event_name=>observe({session_id:'review-e',turn_id:'t',tool_name:'Bash',hook_event_name},root);
+	hook('PermissionRequest');
+	await checkPending('','review-a,review-b,review-c,review-d,review-e');
+	const queueFits = () => surface(`['omp','pi','claude','codex'].every(tool=>{
+		const e=document.getElementById('queue-'+tool); if (!e) return false;
+		const r=e.getBoundingClientRect(); return r.width>0 && r.bottom<=innerHeight && r.right<=innerWidth && e.scrollWidth<=e.clientWidth;
+	})`);
+	for (let i=0;i<80 && !await queueFits();i++) await delay(50);
+	assert.ok(await queueFits(),'all four tools visible');
+	// Check the actual native response using only a synthetic background on the test display.
+	async function checkGlassQueue() {
+		const {screen} = require('electron');
+		const bounds = hud.getBounds();
+		const display = screen.getDisplayMatching(bounds);
+		assert.notEqual(display.id,screen.getPrimaryDisplay().id);
+		const backdrop = new BrowserWindow({...bounds,frame:false,show:false,skipTaskbar:true,alwaysOnTop:true});
+		try {
+			await backdrop.loadURL('data:text/html,'+encodeURIComponent('<style>body{background:#111820}</style>'));
+			assert.equal(screen.getDisplayMatching(backdrop.getBounds()).id,display.id);
+			backdrop.showInactive();
+			hud.moveTop();
+			for (const state of ['dark','bright']) {
+				if (state==='bright') await backdrop.webContents.executeJavaScript(`document.body.style.background='#f5f9ff'`);
+				const glass = () => surface('document.body.dataset.glass');
+				for (let i=0;i<60 && await glass()!==state;i++) await delay(50);
+				assert.equal(await glass(),state);
+				await surface('new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve(true))))');
+				const shot = await checkCorners();
+				const {width,height} = shot.getSize();
+				const pixels = shot.toBitmap();
+				const boxes = await surface(`Array.from(document.querySelectorAll('#queue button:enabled'),button=>{
+					const r=button.getBoundingClientRect();
+					return [r.left/innerWidth,r.top/innerHeight,r.right/innerWidth,r.bottom/innerHeight];
+				})`);
+				assert.equal(boxes.length,4);
+				for (const [left,top,right,bottom] of boxes) {
+					let translucent = 0, count = 0;
+					for (let y=Math.ceil(top*height)+2;y<bottom*height-2;y++) {
+						for (let x=Math.ceil(left*width)+2;x<right*width-2;x++) {
+							const alpha=pixels[4*(y*width+x)+3];
+							if (alpha>0 && alpha<230) translucent++;
+							count++;
+						}
+					}
+					assert.ok(translucent>count/2,`glass visible through shortcuts on ${state} background`);
+				}
+				fs.writeFileSync(path.resolve(__dirname,`../.tmp/monitor-queue-${state}.png`),shot.toPNG());
+			}
+		} finally { backdrop.destroy(); }
+		console.log('Native glass response and translucent pending shortcuts verified on dark and bright backgrounds');
+	}
+	await checkGlassQueue();
+	fs.writeFileSync(path.resolve(__dirname,'../.tmp/monitor-queue.png'),(await checkCorners()).toPNG());
+	assert.equal((await queueOrder()).length,4);
+	assert.deepEqual(await metricPositions(),twoToolPositions,'metrics stay in place as waiting tools change');
+	await checkColumns();
+	const edges = await surface(`Object.fromEntries(['queue','metrics','rate','alerts','rows','tool-omp','tool-pi'].map(id=>[id,document.getElementById(id).getBoundingClientRect().bottom]))`);
+	assert.ok(Math.max(edges['tool-omp'],edges['tool-pi'])<=Math.min(edges.metrics,edges.rows)+1,`full tool buttons under queue ${JSON.stringify(edges)}`);
+	async function chooseMode(index,name) {
+		await surface(`document.getElementById('mode').click();document.getElementById('mode-${index}').click()`);
+		for (let i=0;i<40 && await surface('document.body.className')!==name;i++) await delay(50);
+		assert.equal(await surface('document.body.className'),name);
+		assert.equal(await surface(`document.getElementById('mode').title`),`切换浮窗模式，当前为${['紧凑','简洁','详细','极简','悬停展开'][index]}`);
+	}
+	await chooseMode(4,'strip');
+	assert.match(await surface(`document.getElementById('strip').innerText`),/5/);
+	leaveHud();
+	assert.equal(await surface(`document.documentElement.matches(':hover')`),false);
+	hoverAt(45,18);
+	await waitHudClass('expanded');
+	assert.ok(await queueFits(),'hover opens four pending shortcuts');
+	fs.writeFileSync(path.resolve(__dirname,'../.tmp/monitor-hover-pending.png'),(await checkCorners()).toPNG());
+	await surface(`document.getElementById('queue-omp').click()`);
+	await checkPending('omp','review-a,review-b');
+	await waitHudClass('strip');
+	await chooseMode(0,'tiny');
+	assert.ok(await queueFits(),'four direct links in compact mode');
+	assert.ok(await surface(`document.getElementById('alerts').getBoundingClientRect().bottom<=document.getElementById('metrics').getBoundingClientRect().bottom`),'full compact alert under four shortcuts');
+	fs.writeFileSync(path.resolve(__dirname,'../.tmp/monitor-compact-queue.png'),(await checkCorners()).toPNG());
+	await chooseMode(2,'expanded');
+	const activeTool = await surface(`document.querySelector('.tool-states button[id^="active-"]:enabled').id.slice(7)`);
+	await surface(`document.getElementById('active-${activeTool}').click()`);
+	const activeMatches = () => evaluate(`document.body.dataset.page==='sessions' && document.querySelector('#preset').value==='today' &&
+		document.querySelector('#filter-tool').value==='${activeTool}' && document.querySelector('#selection').textContent.includes('运行中') && document.querySelectorAll('#content [data-session]').length===1`);
+	for (let i=0;i<80 && !await activeMatches();i++) await delay(50);
+	assert.ok(await activeMatches(),'running session shortcut');
+	await chooseMode(3,'strip');
+	assert.ok(await queueFits(),'four direct links in strip');
+	fs.writeFileSync(path.resolve(__dirname,'../.tmp/monitor-strip.png'),(await checkCorners()).toPNG());
+	await surface(`document.getElementById('queue-codex').click()`);
+	await checkPending('codex','review-e');
+	await chooseMode(1,'standard');
+	await surface(`document.getElementById('queue-claude').click()`);
+	await checkPending('claude','review-d');
+	liveSignal('idle'); hook('Stop');
+	await checkPending('claude','');
+	await waitForCounts(2,1);
+	await surface(`document.getElementById('waiting').click()`);
+	await checkPending('','review-a,review-b,review-c');
+	const lost = promptPath('pi','review-c');
+	fs.renameSync(lost,lost+'.away');
+	await checkPending('','review-a,review-b');
+	for (let i=0;i<80 && !await surface(`!!document.getElementById('unverified')`);i++) await delay(50);
+	await surface(`document.getElementById('unverified').click()`);
+	await checkPending('','review-c','待核实');
+	fs.renameSync(lost+'.away',lost);
+	await checkPending('','','待核实');
+	await waitForCounts(2,1);
+	await surface(`document.getElementById('waiting').click()`);
+	await checkPending('','review-a,review-b,review-c');
+	const reply = ([tool,id],call) => fs.appendFileSync(promptPath(tool,id),JSON.stringify({type:'message',id:`reply-${call}`,
+		timestamp:Date.now(),message:{role:'toolResult',toolCallId:call}})+'\n');
+	for (const prompt of prompts) reply(prompt,'q1');
+	reply(prompts[0],'q2');
+	await waitForCounts(1,1);
+	await checkPending('','review-b,review-c');
+	for (const prompt of prompts.slice(1)) reply(prompt,'q2');
+	await waitForCounts(0,0);
+	await checkPending('','');
+	assert.ok(await surface(`document.getElementById('waiting').disabled && !document.querySelector('#queue button:enabled') && !document.getElementById('unverified')`));
+	await ensurePanelVisible();
+	console.log('Per-tool shortcuts, cross-day drilldown and clearance verified');
+	const beforeLarge = await checkColumns();
+	const longName = 'project-'+ 'long-name-'.repeat(18);
+	fs.writeFileSync(path.join(sessions,'long.jsonl'),[{type:'session',timestamp:now,id:longName,cwd:'D:/'+longName},
+		{type:'message',timestamp:now,id:'wide',message:{role:'assistant',model:longName,usage:{input:987654321234567,output:1}}}].map(row=>JSON.stringify(row)+'\n').join(''));
+	for (let i=0;i<80 && !/987.65T/.test(await hudTotal());i++) await delay(100);
+	assert.match(await hudTotal(),/987\.65T/);
+	assert.deepEqual(await checkColumns(),beforeLarge,'numeric columns stay fixed when totals grow');
+	assert.ok(await surface(`Array.from(document.querySelectorAll('#rows strong,#rows span,#total,#rate b')).every(e=>e.scrollWidth<=e.clientWidth+1)`),'large numbers fit');
+	fs.writeFileSync(path.resolve(__dirname,'../.tmp/monitor-large.png'),(await checkCorners()).toPNG());
+	assert.ok(await surface(`['tool-pi','tool-omp'].every(id=>document.getElementById(id).getBoundingClientRect().bottom<=document.getElementById('metrics').getBoundingClientRect().bottom+1)`),'both large-number tool rows visible');
+	// Hiding the topmost HUD can leave the test panel occluded on Windows.
+	// Keep animation frames running only for the remaining zoom captures.
+	win.webContents.setBackgroundThrottling(false);
+	await click('#hud-switch');
+	await click('#reset');
+	await click('[data-tab="sessions"]');
+	await input('search',longName);
+	for (let i=0;i<80 && !await evaluate(`!!document.querySelector('[data-session="${longName}"]')`);i++) await delay(50);
+	assert.ok(await evaluate(`!!document.querySelector('[data-session="${longName}"]')`));
+	try {
+		const baseRatio = await evaluate('devicePixelRatio');
+		// Layout can finish before Chromium paints the newly scaled scroll layer.
+		async function captureSessionRow(scale) {
+			const [x,y,w,h] = await evaluate(`(() => {
+				const r=document.querySelector('[data-session="${longName}"]').getBoundingClientRect();
+				return [r.x/innerWidth,r.y/innerHeight,r.width/innerWidth,r.height/innerHeight];
+			})()`);
+			for (let frame=0;frame<20;frame++) {
+				await evaluate('new Promise(resolve=>requestAnimationFrame(()=>resolve(true)))');
+				const shot=await win.webContents.capturePage();
+				const {width,height}=shot.getSize();
+				const pixels=shot.toBitmap();
+				let linkPixels=0;
+				for (let j=Math.ceil(y*height);j<(y+h)*height;j++) {
+					for (let i=Math.ceil(x*width);i<(x+w)*width;i++) {
+						const offset=4*(j*width+i);
+						if (pixels[offset+1]>140 && pixels[offset+1]-pixels[offset+2]>30) linkPixels++;
+					}
+				}
+				if (linkPixels>30) {
+					fs.writeFileSync(path.resolve(__dirname,`../.tmp/monitor-long-table-${scale}.png`),shot.toPNG());
+					return;
+				}
+			}
+			assert.fail(`Session link remained blank at zoom ${scale}`);
+		}
+		for (const scale of [1.25,1.5]) {
+			await ensurePanelVisible();
+			win.webContents.setZoomFactor(scale);
+			const scaled = `Math.abs(devicePixelRatio-${baseRatio*scale})<0.01`;
+			for (let i=0;i<40 && !await evaluate(scaled);i++) await delay(50);
+			assert.ok(await evaluate(scaled),`renderer applied zoom ${scale}`);
+			await evaluate('window.scrollTo(0,0)');
+			await capture(`long-${scale}`);
+			await checkNavigation();
+			await evaluate(`document.querySelector('[data-session="${longName}"]').scrollIntoView({block:'center'})`);
+			await captureSessionRow(scale);
+			assert.ok(await evaluate(`(() => {
+				const link=document.querySelector('[data-session="${longName}"]'), rect=link.getBoundingClientRect();
+				const target=document.elementFromPoint(rect.x+rect.width/2,rect.y+rect.height/2);
+				if (target!==link || link.title!=='${longName}' || link.scrollWidth<=link.clientWidth || rect.top<document.querySelector('header').getBoundingClientRect().bottom || rect.bottom>innerHeight) return false;
+				target.click();
+				return true;
+			})()`),'clipped session title is clickable below navigation');
+			await checkDialog('session-dialog',`long-details-${scale}`);
+			assert.ok(await evaluate(`document.getElementById('session-dialog').textContent.includes('${longName}')`),'complete session name in dialog');
+			await click('#close-session');
+		}
+	} finally {
+		win.webContents.setZoomFactor(1);
+		win.webContents.setBackgroundThrottling(true);
+	}
+	await ensurePanelVisible();
+	await click('#reset');
+	console.log('Per-tool pending, cross-day drilldown, clearance, stable columns, long names, large totals and panel zoom verified');
+	const codexDir = path.join(root,'.codex','sessions');
+	fs.mkdirSync(codexDir,{recursive:true});
+	const failureFile = path.join(codexDir,'rollout-failure.jsonl');
+	const terminal = error => JSON.stringify({type:'event_msg',timestamp:Date.now(),payload:{type:'task_complete',error}})+'\n';
+	fs.writeFileSync(failureFile,JSON.stringify({type:'session_meta',timestamp:Date.now(),payload:{id:'quota-stop'}})+'\n'+
+		JSON.stringify({type:'event_msg',timestamp:Date.now(),payload:{type:'token_count',info:{last_token_usage:{input_tokens:59,output_tokens:91,total_tokens:150}}}})+'\n'+
+		terminal({message:'private',codex_error_info:'usage_limit_exceeded'}));
+	await click('[data-tab="overview"]');
+	await click('#hud-switch');
+	const hasFailure = () => evaluate(`document.querySelector('#failed-sessions')?.textContent.includes('1')`);
+	for (let i=0;i<100 && !await hasFailure();i++) {
+		if (win.isMinimized()) await ensurePanelVisible();
+		await delay(50);
+	}
+	assert.ok(await hasFailure(),'overview exposes the failed turn');
+	await choose('filter-tool','codex');
+	assert.equal(await evaluate(`document.querySelector('#interval-output').textContent`),'91');
+	assert.match(await evaluate(`document.querySelector('#average-speed').textContent`),/缺少耗时/);
+	await capture('untimed-output');
+	await click('#failed-sessions');
+	await checkPending('codex','quota-stop','异常');
+	assert.match(await read(),/配额/);
+	await capture('failed-sessions');
+	await click('[data-session="quota-stop"]');
+	assert.match(await evaluate(`document.getElementById('session-body').innerText`),/配额/);
+	await click('#close-session');
+	await click('#reset');
+	await click('#failed-sessions');
+	await checkPending('','quota-stop','异常');
+	await click('#reset');
+	await click('[data-tab="errors"]');
+	await click('#failed-sessions');
+	await checkPending('','quota-stop','异常');
+	for (let i=0;i<80 && !await surface(`!!document.getElementById('failed')?.offsetWidth`);i++) await delay(50);
+	await press('failed',false);
+	const failedToday = () => evaluate(`document.querySelector('#preset').value==='today' && document.querySelector('#selection').textContent.includes('异常') && document.querySelector('#content').getAttribute('aria-busy')==='false' && document.querySelector('[data-session]')?.dataset.session==='quota-stop'`);
+	for (let i=0;i<80 && !await failedToday();i++) await delay(50);
+	assert.ok(await failedToday(),'HUD opens today’s failed sessions');
+	fs.appendFileSync(failureFile,terminal(null));
+	for (let i=0;i<100 && await evaluate(`!!document.querySelector('[data-session]')`);i++) await delay(50);
+	assert.equal(await evaluate(`document.querySelectorAll('[data-session]').length`),0);
+	console.log('Failed session evidence, matching filters and recovery verified');
+	if (process.env.OMP_SEE_TEST_PRICES === '1') {
+		await click('[data-tab="settings"]');
+		await click('#update-prices');
+		for (let i=0;i<240 && await evaluate(`document.querySelector('#update-prices').disabled`);i++) await delay(100);
+		const status = await evaluate(`document.querySelector('#price-status').textContent`);
+		assert.match(status,/^models.dev .*项报价/);
+		console.log(status);
+		const prices = require('./monitor-prices.cjs').readCatalog(path.dirname(settingsPath));
+		const model = 'gpt-5.4-nano', provider = 'openai';
+		const charge = () => evaluate(`window.monitor.snapshot().then(s=>s.live?.costs.find(c=>c.currency==='USD')?.amount)`);
+		const expected = (await charge() ?? 0) + prices.prices[JSON.stringify([provider,model])][0].rule[0].input;
+		const timestamp = new Date().toISOString();
+		fs.writeFileSync(path.join(sessions,'public-rate.jsonl'),[{type:'session',id:'public-rate',timestamp},
+			{type:'message',id:'public',timestamp,message:{role:'assistant',provider,model,usage:{input:1000000,output:0,cacheRead:0,cacheWrite:0}}}]
+			.map(row=>JSON.stringify(row)+'\n').join(''));
+		await click('[data-tab="overview"]');
+		for (let i=0;i<80 && await charge() !== expected;i++) await delay(100);
+		assert.equal(await charge(),expected);
+		console.log('Live catalog estimate verified',model,expected);
+	}
 	app.quit();
 }
 app.once("browser-window-created", (_, win) => inspect(win).catch(error => { console.error(error); app.exit(1); }));

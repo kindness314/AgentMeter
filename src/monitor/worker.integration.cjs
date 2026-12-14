@@ -47,7 +47,7 @@ for (const shutdown of [false, true]) {
 	const { sources, revision, ...summary } = messages.pop();
 	assert.equal(new Set(sources.map(source => source.tool)).size, 9);
 	assert.ok(sources.every(source => source.root.startsWith(dir)));
-	assert.deepEqual(summary, { type: "summary", status: "empty", count: 1, known: 1, total: 0 });
+	assert.deepEqual(summary, { type: "summary", status: "empty", count: 1, known: 1, total: 0, uncertain: [] });
 	assert.deepEqual(messages, [{ type: "ready" }, ...invalid.map(() => ({ type: "invalid" }))]);
 }
 const sessions = resolve(dir, '.pi/agent/sessions');
@@ -70,7 +70,7 @@ const requests = [
 	{ type: 'events', cursor: 5, ranges: [current, comparison] },
 	{ type: 'events', cursor: 6, ranges: [current, comparison] },
 	{ type: 'events', cursor: 7, ranges: [{ from: 2, to: timestamp }] },
-	{ type: 'events', cursor: 8 }, {type:'dashboard'}, {type:'rescan',tool:'pi',instance:'default'}, { type: 'shutdown' },
+	{ type: 'events', cursor: 8 }, {type:'dashboard'}, {type:'today'}, {type:'rescan',tool:'pi',instance:'default'}, { type: 'shutdown' },
 ];
 const result = spawnSync(resolve('.tmp/monitor-worker.exe'),[file],{cwd:dir,encoding:'utf8',timeout:10000,maxBuffer:2*1024*1024,
 	input:requests.map(request => JSON.stringify(request)).join('\n') + '\n',
@@ -124,6 +124,10 @@ assert.deepEqual(readEvents(9, false, [512, 512, 2]), events);
 assert.equal(pages[index].type,'summary');
 assert.equal(pages[index].live.hour,null);
 assert.equal(pages[index++].sources.find(s=>s.tool==='pi').filesRead,1);
+const today = pages[index++];
+assert.ok(today.generatedAt >= today.overview.from && today.generatedAt < today.overview.to);
+assert.equal(today.overview.totals.requests,0);
+assert.equal(today.live.hour,null);
 assert.deepEqual(pages[index++],{type:'result',ok:true});
 assert.deepEqual(pages.slice(index), [{ type: 'stopped' }]);
 assert.equal(events.find(row=>row.tool==='fixture').total,0);
@@ -135,6 +139,37 @@ assert.ok(usage.every(row=>row.time===timestamp+row.input && row.output===1 && r
 assert.ok(usage.every(row=>row.model===(row.input%17<8?'模型 A':'模型 B') && row.cacheRead===(row.input<512?0:32)));
 assert.ok(events.filter(row=>row.kind==='session').every(row=>!('input' in row)));
 assert.equal(usage.reduce((sum,row)=>sum+row.total,0),541184);
+
+// The latest usage by time can be in the middle of a run in primary-key order.
+{
+	const home = resolve(dir,'recovery');
+	mkdirSync(resolve(home,'history'),{recursive:true});
+	const database = resolve(home,'history/history.db');
+	execFileSync('bun',['-e',`
+		import { openHistory } from './src/monitor/history';
+		const db = openHistory(${JSON.stringify(database)});
+		for (const tool of ['pi','dsh']) {
+			const events = [[1,'usage'],[2,tool === 'pi' ? 'exited' : 'waiting'],[3,'usage'],[1,'usage'],[4,'tool_error'],
+				[5,tool === 'pi' ? 'exited' : 'waiting'],[6,'usage'],[7,'tool_error']].map(([time,kind],i) =>
+				({session:'s',id:String(i),time,kind,...(kind === 'usage' ? {model:'m',total:1} : {})}));
+			db.appendBatch({tool,instance:'i',stream:'s',generation:1},{from:0,to:1,events});
+		}
+		db.close();
+	`]);
+	const ranges = [{from:7,to:8},{from:4,to:5}];
+	const run = spawnSync(resolve('.tmp/monitor-worker.exe'),[database],{cwd:home,encoding:'utf8',timeout:10000,
+		input:[{type:'events'},{type:'events',ranges},{type:'shutdown'}].map(r=>JSON.stringify(r)).join('\n')+'\n',
+		env:{PATH:home,HOME:home,USERPROFILE:home,TEMP:home,TMP:home,SystemRoot:process.env.SystemRoot}});
+	assert.ifError(run.error);
+	assert.equal(run.status,0,run.stderr);
+	const [full,compressed] = run.stdout.trim().split(/\r?\n/).map(line=>JSON.parse(line)).filter(Array.isArray).map(decodePage);
+	assert.ok(compressed.length < full.length);
+	for (const span of ranges) {
+		const expected = analyze(full,span);
+		assert.deepEqual(expected.sessions.map(s=>s.status),['unknown','unknown']);
+		assert.deepEqual(analyze(compressed,span),expected);
+	}
+}
 
 async function checkWorkerWakeup() {
 	const home = resolve(dir, 'wake');

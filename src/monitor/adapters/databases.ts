@@ -197,6 +197,7 @@ function openEvent(r: Row, context: Context): UsageEvent | null {
 	if (!r.failed && !amounts.total && r.completed == null) return null;
 	const time = timestamp(created), completed = r.completed == null ? null : timestamp(r.completed);
 	return { ...context, id, time, kind: r.failed ? "error" : "usage", request: id,
+		revision: r.failed || completed != null ? 1 : 0,
 		project: context.project ?? label(r.project), model: label(r.model), provider: label(r.provider),
 		durationMs: completed && completed > time ? completed - time : null,
 		errorClass: r.failed ? errorClass(r.error_type, r.status) : null,
@@ -240,19 +241,36 @@ function openCode(db: Database) {
 		}
 	}
 	if (!recognized) fail("unsupported");
+	// A single assistant message can ask several questions in parallel.
+	const questions = new Map<string,{pending:boolean;last?:UsageEvent}>();
 	for (const table of ["part", "session_part"]) {
 		if (!columns(db, table)) continue;
 		const fields = table === "part" ? "coalesce(data ->> '$.callID',id) AS id, data ->> '$.state.time.end' AS ended"
 			: "call_id AS id, data ->> '$.time.completed' AS ended";
-		const sql = `SELECT session_id, message_id, ${fields}, data ->> '$.state.status' AS status FROM ${table}
-			WHERE ${table === "part" ? "data ->> '$.type'" : "type"}='tool' AND data ->> '$.state.status' IN ('completed','error')`;
+		const sql = `SELECT session_id, message_id, ${fields}, data ->> '$.state.status' AS status,
+			CASE WHEN data ->> '$.tool'='question' THEN data ->> '$.state.time.start' END AS asked FROM ${table}
+			WHERE ${table === "part" ? "data ->> '$.type'" : "type"}='tool' AND data ->> '$.state.status' IN ('running','completed','error')`;
 		for (const row of db.query<Row, []>(sql).iterate()) {
-			if (!row.ended || !row.id) continue;
+			if (!row.id || (!row.asked && !row.ended)) continue;
 			const session = key(row.session_id), request = key(row.message_id), failed = row.status === "error";
+			if (row.asked) {
+				const id = `question:${request}:${key(row.id)}`;
+				append({...sessions.get(session),session,id,time:timestamp(row.asked),kind:'waiting'});
+				const group = `${session}\0${request}`;
+				let batch = questions.get(group);
+				if (!batch) questions.set(group,batch = {pending:false});
+				if (!row.ended || row.status === 'running') batch.pending = true;
+				else {
+					const time = timestamp(row.ended);
+					if (!batch.last || time > batch.last.time) batch.last = {...sessions.get(session),session,id:`${id}:end`,time,kind:'active',stateOrder:1};
+				}
+			}
+			if (!row.ended || row.status === 'running') continue;
 			append({ ...sessions.get(session), session, request, id: `tool:${request}:${key(row.id)}`, time: timestamp(row.ended),
 				kind: failed ? "tool_error" : "tool", errorClass: failed ? "工具" : null });
 		}
 	}
+	for (const {pending,last} of questions.values()) if (!pending && last) append(last);
 	return Array.from(events.values());
 }
 
@@ -298,7 +316,7 @@ function dsh(db: Database) {
 				const reason = data.reason?.kind;
 				const kind = reason === "completed" ? "completed" : reason === "error" ? "failed" : reason === "blocked" ? "waiting"
 					: reason === "aborted" || reason === "interrupted" ? "exited" : "unknown";
-				events.push({ ...context, id: `turn:${seq}`, time, kind });
+				events.push({ ...context, id: `turn:${seq}`, time, kind, stateOrder:seq });
 				continue;
 			}
 			row.turn = data.turn;

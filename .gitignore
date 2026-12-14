@@ -1,6 +1,8 @@
 node_modules/
 *.bak-*
 .tmp/
+/*.bun-build
+/Microsoft/Windows/PowerShell/ModuleAnalysisCache
 .mesh/
 .env
 .env.*

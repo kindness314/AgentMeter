@@ -66,7 +66,7 @@ function version(db: Database) {
 function inspect(path: string) {
 	return withDb(path, db => {
 		const v = version(db);
-		check(v >= 1 && v <= 4 && db.query("PRAGMA integrity_check").values()[0]?.[0] === "ok");
+		check(v >= 1 && v <= 5 && db.query("PRAGMA integrity_check").values()[0]?.[0] === "ok");
 		db.query("SELECT tool, instance, stream, generation, offset FROM positions LIMIT 0").get();
 		return db.query<{ n: number }, []>("SELECT count(*) AS n FROM events").get()!.n;
 	});
@@ -157,12 +157,14 @@ export function createBackup(dbPath: string, ui: string, kind: "manual" | "auto"
 	}
 	return info;
 }
-export function protectBeforeUpgrade(dbPath: string, target: string, ui?: string) {
+export function protectBeforeUpgrade(dbPath: string, target: string, ui?: string, onMaintenance?: () => void) {
 	location(dbPath);
 	if (!exists(dbPath)) return null;
 	const v = withDb(dbPath, version);
-	if (v < 1 || v >= Math.min(Number(target), 4)) return null;
-	const root = location(dbPath, true), marker = join(root, `upgrade-${v}-4.json`);
+	const next = Math.min(Number(target), 5);
+	if (v < 1 || v >= next) return null;
+	onMaintenance?.();
+	const root = location(dbPath, true), marker = join(root, `upgrade-${v}-${next}.json`);
 	if (exists(marker)) {
 		const previous = JSON.parse(readFileSync(marker, "utf8"));
 		if (previous.hash === digest(dbPath) && previous.wal === walHash(dbPath)) {
@@ -213,13 +215,14 @@ function rollback(dir: string, active: string) {
 	}
 	removeKnown(active, live.flatMap(name => [`absent-${name}`, `new-${name}`]));
 }
-export function applyPendingRestore(dbPath: string): string | null {
+export function applyPendingRestore(dbPath: string, onMaintenance?: () => void): string | null {
 	const root = location(dbPath), dir = dirname(dbPath);
 	const request = join(root, pending), active = join(root, "switching");
 	if (!exists(request)) {
 		if (exists(active, true) && exists(join(active, pending))) renameSync(active, join(root, `original-${randomUUID()}`));
 		return null;
 	}
+	onMaintenance?.();
 	if (exists(active, true)) rollback(dir, active);
 	let id: string, ui: string | undefined;
 	try {

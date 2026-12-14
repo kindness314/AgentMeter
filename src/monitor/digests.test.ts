@@ -43,6 +43,36 @@ function fixture() {
 	return { db, file, history, reports, add, close };
 }
 
+test('a dsh failure after midnight corrects the archived request without moving billed usage', () => {
+	const {reports,add,history} = fixture();
+	const identity = {request:'1:2',attempt:1};
+	add('dsh',{...identity,id:'usage:1',time:april-1,total:5});
+	reports.update(april,empty);
+	expect(reports.list()[0].requests).toBe(1);
+	add('dsh',{...identity,id:'error:2',time:april+1,kind:'error'});
+	reports.update(april+2,empty);
+	expect(reports.list()[0]).toMatchObject({requests:0,errorCount:0,total:5});
+	expect(history.overview(april,april+2).totals).toMatchObject({requests:1,errorCount:1,total:null});
+});
+
+test('dsh bills failed usage but counts each attempt once, including retained reports', () => {
+	const {reports,add,history,file} = fixture();
+	const row = {time:april-100,request:'1:1',attempt:1};
+	add('dsh',{...row,id:'usage:1',total:5,amount:1,amountType:'actual',currency:'USD'},
+		{...row,id:'error:1',kind:'error'}, {...row,id:'usage:4',attempt:2,total:26});
+	expect(history.overview(april-100,april).totals).toMatchObject({count:2,total:31,requests:2,errorCount:1});
+	expect(history.live(april,{book:empty,perMinute:3,spike:2}).alerts).toEqual([]);
+	reports.update(april,empty);
+	expect(reports.list()[0]).toMatchObject({requests:2,errorCount:1,total:31,costs:[{amount:1}]});
+	reports.close();
+	const archive = JSON.parse(readFileSync(file,'utf8'));
+	archive.format = 2;
+	archive.reports[0].requests = 3;
+	writeFileSync(file,JSON.stringify(archive));
+	reports.update(april+1,empty);
+	expect(reports.list()[0].requests).toBe(2);
+});
+
 test('last complete local periods exclude midnight and keep unknown tokens distinct from zero', () => {
 	const { reports, history, add } = fixture();
 	const key = add('omp', { time: at(3, 1) - 1, total: 90 }, { time: at(3, 1), total: 5 },
@@ -56,6 +86,28 @@ test('last complete local periods exclude midnight and keep unknown tokens disti
 	expect(week).toMatchObject({ kind: 'week', from: at(3, 25), to: april, count: 2, known: 1, total: 0 });
 	expect(month).toMatchObject({ kind: 'month', from: at(3, 1), to: april, count: 3, known: 2, total: 5 });
 	expect(history.position(key)).toBe(7);
+});
+
+test('decimal totals are rebuilt for all retained dates when upgrading old archives', () => {
+	const { reports, file, add } = fixture();
+	add('omp', ...Array.from({ length: 10 }, (_, i) => ({ time: april - 10 + i, amount: 0.01, currency: 'USD', amountType: 'actual' as const })));
+	reports.update(april, empty);
+	reports.update(at(4, 2), empty);
+	const archive = JSON.parse(readFileSync(file, 'utf8'));
+	archive.format = 1;
+	for (const report of archive.reports) {
+		if (!report.count) continue;
+		report.costs[0].amount = report.tools[0].costs[0].amount = 0.09999999999999999;
+	}
+	reports.close();
+	writeFileSync(file, JSON.stringify(archive));
+	reports.update(at(4, 2) + 1, empty);
+	const retained = reports.list().filter(report => report.to === april);
+	expect(retained).toHaveLength(3);
+	for (const report of retained) {
+		expect(report.costs[0].amount).toBe(0.1);
+		expect(report.tools[0].costs[0].amount).toBe(0.1);
+	}
 });
 
 test('per-tool prices preserve source zero, subscription and currency, and rerate previously closed periods', () => {

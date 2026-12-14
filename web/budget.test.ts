@@ -1,5 +1,6 @@
 import { expect, test } from 'bun:test';
-import { defaults, monthlyWatch, projectCosts, validatePolicy, watchSpan } from './budget.js';
+import { defaults, intervalCosts, monthlyWatch, projectCosts, spending, validatePolicy, watchSpan } from './budget.js';
+import { spendText } from './amount.js';
 import { applyPrices, priceBook } from './pricing.js';
 import { prepareHistory, summarizeHistory } from './analytics.js';
 
@@ -29,6 +30,15 @@ test('project spending uses matching sessions, excludes equivalents and separate
 	expect(usd[1].spent).toBe(3);
 });
 
+test('filtered spending reports known zero, tiny charges, currency boundaries and excluded equivalents', () => {
+	const costs = intervalCosts([cost(now,0.1),cost(now,0.2,'estimated'),cost(now,0,'actual','CNY'),
+		cost(now,0.000001,'local','EUR'),cost(now,6,'subscription')]);
+	expect(costs).toEqual([{currency:'USD',spent:0.3,estimated:0.2},{currency:'CNY',spent:0,estimated:0},{currency:'EUR',spent:0.000001,estimated:0.000001}]);
+	expect(spendText(costs,1,true)).toContain('USD 0.3 · CNY 0 · EUR <0.0001');
+	expect(spendText([],0,true)).toBe('仅有订阅等价');
+	expect(spendText([],1,false)).toBe('暂无计价');
+});
+
 test('monthly spending ignores out-of-month, future, subscription, cache and incomplete amounts', () => {
 	const rows = [cost(date(1) - 1, 80), cost(date(1), 4), cost(now, 2, 'estimated'), cost(now + 1, 30),
 		cost(now, 5, 'subscription'), cost(now, 0, 'actual', 'EUR'), usage(now, { amount: 8 }),
@@ -54,6 +64,51 @@ test('budget warnings distinguish threshold, exact exhaustion, overrun and month
 	const fractional = { ...defaults, budgets: [{ currency: 'USD', limit: 0.3 }] };
 	expect(monthlyWatch([cost(now, 0.1), cost(now, 0.2)], fractional, now).costs[0]).toMatchObject({ remaining: 0, status: 'reached' });
 	expect(monthlyWatch([cost(date(29, 23), 10)], policy, date(30)).costs[0].status).toBe('empty');
+});
+
+test('ten thousand cent charges reach the limit exactly for either charge type', () => {
+	for (const type of ['actual', 'estimated']) {
+		const charges = spending([{ currency: 'USD', limit: 100 }]);
+		const cent = cost(now, 0.01, type);
+		for (let i = 0; i < 10_000; i++) charges.add(cent);
+		expect(charges.result(now).costs[0]).toMatchObject({ [type]: 100, spent: 100, remaining: 0, status: 'reached' });
+		charges.add(cost(now, 1e-12, type));
+		expect(charges.result(now).costs[0]).toMatchObject({ spent: 100.000000000001, remaining: -1e-12, status: 'over' });
+	}
+});
+
+test('repeated cents keep their scale after merging a microscopic charge', () => {
+	const charges = spending([{ currency: 'USD', limit: 10_000 }]);
+	const cent = cost(now, 0.01);
+	charges.add(cent);
+	const tiny = spending([]);
+	tiny.add(cost(now, 1e-24));
+	charges.merge(tiny.result(now));
+	for (let i = 1; i < 1_000_000; i++) charges.add(cent);
+	expect(charges.result(now).costs[0]).toMatchObject({ spent: 10_000, remaining: -1e-24, status: 'over' });
+});
+
+test('mixed batches preserve separate totals and sub-cent charges across merges', () => {
+	const budgets = [{ currency: 'USD', limit: 100 }];
+	const batch = spending(budgets);
+	batch.add(cost(now, 0.01));
+	batch.add(cost(now, 0.01, 'estimated'));
+	const page = batch.result(now);
+	page.costs = page.costs.map(item => ({ ...item }));
+	const charges = spending(budgets);
+	for (let i = 0; i < 5000; i++) charges.merge(page);
+	expect(charges.result(now).costs[0]).toEqual({ currency: 'USD', limit: 100, actual: 50, estimated: 50, count: 10_000,
+		spent: 100, daily: 100 / 15, forecast: 193.33333333333, remaining: 0, status: 'reached' });
+	const tiny = spending(budgets);
+	tiny.add(cost(now, 1e-20, 'estimated'));
+	expect(tiny.result(now).costs[0].spent).toBe(1e-20);
+	charges.merge(tiny.result(now));
+	expect(charges.result(now).costs[0]).toMatchObject({ remaining: -1e-20, status: 'over' });
+	const combined = spending(budgets);
+	const snapshot = charges.result(now);
+	charges.add(cost(now, 1));
+	combined.merge(snapshot);
+	expect(combined.result(now).costs[0]).toMatchObject({ count: 10_001, remaining: -1e-20, status: 'over' });
 });
 
 test('late historical prices count once per usage, and a newly reported amount takes precedence', () => {

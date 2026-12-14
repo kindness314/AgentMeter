@@ -5,8 +5,6 @@
  *   bun run src/standalone.ts [--port 7317]
  */
 
-import { readFileSync, unlinkSync, writeFileSync } from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { resolvePaths, settingsSnapshot } from "./collector";
 import { type ModelLite } from "./hub";
@@ -49,17 +47,8 @@ const strictPort = process.argv.includes("--strict-port");
 const server = await startServer(adapter, preferredPort, { strictPort });
 collection = superviseTranscript(paths);
 startStatsSync();
-const pidFile = path.join(os.tmpdir(), `omp-dashboard-${server.port}.pid`);
-writeFileSync(pidFile, String(process.pid));
-function removePidFile(): void {
-	try {
-		if (readFileSync(pidFile, "utf8").trim() === String(process.pid)) unlinkSync(pidFile);
-	} catch {
-		/* already removed */
-	}
-}
-process.on("exit", removePidFile);
-console.log(`omp dashboard: ${server.url}`);
+console.log(`AgentMeter: ${server.url}`);
+console.log(`  login     : viewer / admin · ${path.join(paths.home, '.omp', 'dashboard', `${server.port}.json`)}`);
 console.log(`  agent dir : ${paths.agentDir}`);
 console.log(`  stats.db  : ${paths.statsDb}`);
 console.log(`  models.yml: ${paths.modelsFile}`);
@@ -67,12 +56,10 @@ console.log(`  models.yml: ${paths.modelsFile}`);
 process.on("SIGINT", () => {
 	server.stop();
 	collection?.stop();
-	removePidFile();
 	process.exit(0);
 });
 process.on("SIGTERM", () => {
 	server.stop();
 	collection?.stop();
-	removePidFile();
 	process.exit(0);
 });

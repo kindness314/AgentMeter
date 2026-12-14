@@ -1,4 +1,4 @@
-/* omp dashboard client: SSE live updates + on-demand full snapshots. */
+/* AgentMeter client: SSE live updates + on-demand full snapshots. */
 
 const $ = id => document.getElementById(id);
 const state = { full: null, live: null, tab: "overview", filter: "", kind: "chat" };
@@ -465,7 +465,7 @@ function configuredProvider(id) {
 }
 
 function syncProviderActions(select) {
-	const available = configuredProvider(select.value);
+	const available = !state.full?.readOnly && configuredProvider(select.value);
 	for (const id of modelProviderActions[select.id]) {
 		const button = $(id);
 		button.disabled = !available || button.dataset.saving === "true";
@@ -520,7 +520,7 @@ function renderModels() {
 		}
 		for (const [role, selector] of entries.sort((a, b) => a[0].localeCompare(b[0]))) {
 			const key = "role:" + role;
-			const input = h("input", { class: "input mono", "data-draft-key": key, value: drafts.get(key)?.value ?? (typeof selector === "string" ? selector : JSON.stringify(selector)), list: "model-selectors" });
+			const input = h("input", { class: "input mono", disabled: full.readOnly, "data-draft-key": key, value: drafts.get(key)?.value ?? (typeof selector === "string" ? selector : JSON.stringify(selector)), list: "model-selectors" });
 			rolesBody.append(
 				h(
 					"tr",
@@ -530,13 +530,14 @@ function renderModels() {
 					h(
 						"td",
 						{ class: "num" },
-						h("button", { class: "btn small", "data-role": role }, "保存"),
+						h("button", { class: "btn small", disabled: full.readOnly, "data-role": role }, "保存"),
 						h(
 							"button",
 							{
 								class: "btn small danger",
 								style: "margin-left:6px",
 								"data-role-delete": role,
+								disabled: full.readOnly,
 							},
 							"删除",
 						),
@@ -767,7 +768,9 @@ function renderAgentDefinitions() {
 		if (input !== document.activeElement && input.value !== selector) input.value = selector;
 		disabled.checked = drafts.get(disabled.dataset.draftKey)?.value ?? Boolean(agent.invalid);
 		delete row.dataset.unavailable;
-		button.disabled = button.dataset.saving === "true";
+		input.disabled = disabled.disabled = Boolean(state.full?.readOnly);
+		if (overrideHint) overrideHint.querySelector('button').disabled = Boolean(state.full?.readOnly);
+		button.disabled = state.full?.readOnly || button.dataset.saving === "true";
 		const next = previous ? previous.nextElementSibling : body.firstElementChild;
 		if (row !== focused && row !== next) body.insertBefore(row, next);
 		previous = row;
@@ -834,7 +837,7 @@ function renderProviders() {
 		const key =
 			provider.apiKeyKind === "none"
 				? h("span", { class: "tag" }, "none")
-				: h("span", { class: "tag amber" }, provider.apiKeyKind + (provider.apiKeyName ? " " + provider.apiKeyName : ""));
+				: h("span", { class: "tag amber" }, provider.apiKeyKind);
 		body.append(
 			h(
 				"tr",
@@ -891,6 +894,11 @@ function loadFull() {
 			}
 			if (!response.ok) throw new Error("state " + response.status);
 			const full = await response.json();
+			if (full.readOnly && !state.full?.readOnly) {
+				for (const control of document.querySelectorAll('.form-grid input, .form-grid select, #tab-providers input, .btn')) control.disabled = true;
+				setText('refresh-btn', '只读账号');
+				$('refresh-btn').title = '修改配置需以 admin 登录';
+			}
 			state.full = full;
 			if (!state.live || full.live.now >= state.live.now) state.live = full.live;
 			if (collectionAtRequest === collectionEvent) state.collectionFailed = false;
@@ -1160,6 +1168,7 @@ $("save-provider").addEventListener("click", event => {
 	};
 	if (!provider.id) return toast("provider id 必填", "warn");
 	busy(event.currentTarget, async () => {
+		$("pv-key").value = "";
 		const result = await api("/api/providers/upsert", { provider });
 		toastWrite(result);
 		await loadFull();

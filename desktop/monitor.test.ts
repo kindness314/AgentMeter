@@ -1,6 +1,67 @@
 import { expect, test } from "bun:test";
 import { EventEmitter } from "node:events";
 import { bindLifetime } from "./monitor-lifetime.cjs";
+import { startupGuard, serialPreferences } from "./monitor-app.cjs";
+
+test("maintenance extends startup once and a stopped guard cannot restart", () => {
+	const timers = new Map<() => void, number>();
+	const clock = {
+		setTimeout(fn: () => void, ms: number) { timers.set(fn, ms); return fn; },
+		clearTimeout(fn: () => void) { timers.delete(fn); },
+	};
+	let failures = 0;
+	const guard = startupGuard(() => failures++, clock);
+	expect([...timers.values()]).toEqual([10000]);
+	guard.maintenance();
+	const deadline = timers.keys().next().value!;
+	expect(timers.size).toBe(1);
+	expect(timers.get(deadline)).toBeGreaterThan(10000);
+	expect(timers.get(deadline)).toBeLessThanOrEqual(30 * 60 * 1000);
+	guard.maintenance();
+	expect([...timers.keys()]).toEqual([deadline]);
+	deadline();
+	expect(failures).toBe(1);
+	guard.stop();
+	guard.maintenance();
+	expect(timers.size).toBe(0);
+});
+
+test("preferences wait for acknowledgement before comparing against the last saved value", async () => {
+	const writes: string[] = [];
+	const pending = Promise.withResolvers<boolean>();
+	const started = Promise.withResolvers<void>();
+	const save = serialPreferences(async (text: string) => {
+		writes.push(text);
+		if (text !== 'B') return true;
+		started.resolve();
+		return pending.promise;
+	});
+	expect(await save('A')).toBe(true);
+	const middle = save('B');
+	await started.promise;
+	const last = save('A');
+	await Promise.resolve();
+	expect(writes).toEqual(['A', 'B']);
+	pending.resolve(true);
+	expect(await Promise.all([middle, last])).toEqual([true, true]);
+	expect(writes).toEqual(['A', 'B', 'A']);
+});
+
+test("a rejected preference update invalidates the old cache and leaves the queue usable", async () => {
+	const writes: string[] = [];
+	const save = serialPreferences(async (text: string) => {
+		writes.push(text);
+		if (text === 'C') throw new Error('disk');
+		return text !== 'B';
+	});
+	await save('A');
+	expect(await save('B')).toBe(false);
+	await save('A');
+	await expect(save('C')).rejects.toThrow('disk');
+	await save('A');
+	await save('A');
+	expect(writes).toEqual(['A', 'B', 'A', 'C', 'A']);
+});
 
 test("closing hides, second launch restores and repeated quit drains exactly once", async () => {
 	let visible = true, stops = 0, quits = 0, prevented = 0;

@@ -39,6 +39,15 @@ test('currency attribution separates hosts, counts zero charges and excludes sub
 	for (const format of ['md', 'csv', 'json']) expect(report(filtered, format)).not.toContain('item-');
 });
 
+test('currency changes preserve tiny differences within and across large groups', () => {
+	const charge = (time: number, tool: string, amount: number) => row(time, { tool, amount, currency: 'USD', amountType: 'actual' });
+	const history = prepareHistory([charge(1, 'omp', 1e21), charge(2, 'pi', 1e21), charge(10, 'omp', 1e21),
+		charge(11, 'omp', 1e-20), charge(12, 'codex', 1e21), charge(13, 'codex', 0.01)]);
+	const result = changes(history, summarizeHistory(history, period).metadata, 'tool', 'USD');
+	expect(result.items.map(item => item.delta)).toEqual([1e21, 1e-20, -1e21]);
+	expect(result.net).toBe(0.01);
+});
+
 test('model evidence normalizes missing fields and keeps delimiter-bearing identifiers distinct', () => {
 	const history = prepareHistory([row(1, { provider: null, model: '', total: 2 }), row(10, { provider: '', model: null, total: 4 }),
 		row(11, { provider: 'a,b', model: 'c', total: 6 }), row(12, { provider: 'a', model: 'b,c', total: 3 })]);

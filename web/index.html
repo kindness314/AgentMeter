@@ -4,19 +4,19 @@
 		<meta charset="utf-8" />
 		<meta name="viewport" content="width=device-width, initial-scale=1" />
 		<meta name="color-scheme" content="dark" />
-		<title>omp dashboard</title>
+		<title>AgentMeter</title>
 		<link rel="stylesheet" href="/styles.css" />
 		<link
 			rel="icon"
-			href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%233ddc97'/%3E%3Ctext x='16' y='21' font-family='monospace' font-size='11' font-weight='700' text-anchor='middle' fill='%2306110c'%3Eomp%3C/text%3E%3C/svg%3E"
+			href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%233ddc97'/%3E%3Ctext x='16' y='21' font-family='monospace' font-size='11' font-weight='700' text-anchor='middle' fill='%2306110c'%3EAM%3C/text%3E%3C/svg%3E"
 		/>
 	</head>
 	<body>
 		<header class="topbar">
 			<div class="brand">
-				<div class="mark">omp</div>
+				<div class="mark" aria-hidden="true">AM</div>
 				<div>
-					<h1>Dashboard</h1>
+					<h1>AgentMeter</h1>
 					<p id="session-line">等待 omp 会话…</p>
 				</div>
 			</div>
@@ -395,7 +395,7 @@
 							<thead>
 								<tr>
 									<th>id</th>
-									<th>baseUrl</th>
+									<th>服务来源</th>
 									<th>api</th>
 									<th>discovery</th>
 									<th>key</th>
@@ -415,20 +415,20 @@
 						<label class="field">id<input class="input mono" id="pv-id" placeholder="my-gateway" /></label>
 						<label class="field span-2">baseUrl<input class="input mono" id="pv-base" placeholder="https://api.example.com/v1" /></label>
 						<label class="field">api<input class="input mono" id="pv-api" placeholder="openai-completions" /></label>
-						<label class="field">apiKey / env 名<input class="input mono" id="pv-key" placeholder="留空不修改" /></label>
+						<label class="field">apiKey / env 名<input type="password" autocomplete="off" class="input mono" id="pv-key" placeholder="地址不变时可留空" /></label>
 						<label class="field">auth<input class="input mono" id="pv-auth" placeholder="apiKey / none / oauth" /></label>
 						<label class="field">discovery<input class="input mono" id="pv-discovery" placeholder="openai-models-list / proxy / …" /></label>
 					</div>
 					<div class="toolbar" style="margin-top: 12px">
 						<button class="btn primary" id="save-provider">写入 models.yml</button>
-						<span class="hint">apiKey 留空表示保留原值；直写密钥会以明文保存在 models.yml。</span>
+						<span class="hint">地址不变时，留空会保留原密钥。更换地址时，请填写新的密钥或环境变量名。使用 OAuth 或自定义请求头时，建议新建供应商。直接填写的密钥会以明文保存在 models.yml。</span>
 					</div>
 				</div>
 			</section>
 		</main>
 
 		<footer>
-			omp dashboard · loopback only · <span id="foot-version">—</span>
+			AgentMeter · loopback only · <span id="foot-version">—</span>
 		</footer>
 
 		<div class="toasts" id="toasts"></div>

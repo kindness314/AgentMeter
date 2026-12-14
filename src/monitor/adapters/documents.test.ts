@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { matches, read } from "./documents";
+import { openHistory } from '../history';
 
 const modified = 1750000000000;
 const uuid = "abbc1234-aaaa-4567-8123-0123456789ab";
@@ -86,12 +87,33 @@ test("Antigravity cache excludes internal conversations and private fields", asy
 		.toMatchObject([{kind: "session", session: uuid, time: modified}]);
 });
 
+test('DSH records a blocked turn and a later resolution without exposing the prompt', async () => {
+	const turn = (seq:number,kind:string) => ({seq,type:'turn/end',time:modified+seq,data:{reason:{kind,text:'PRIVATE'}}});
+	const rows = await collect('dsh','p/s/session.v4.jsonl',lines({type:'session',id:'s',version:4,createdAt:modified},turn(1,'blocked'),turn(2,'completed')));
+	expect(rows.map(row=>row.kind)).toEqual(['session','waiting','completed']);
+	expect(JSON.stringify(rows)).not.toContain('PRIVATE');
+});
+
 test("DSH lineage alone does not make a conversation a subagent", async () => {
 	for (const origin of ["rewind", "side", undefined, "subagent"]) {
 		const data = lines({type: "session", id: "fork", version: 4, parentSession: "source", createdAt: modified, origin});
 		const rows = await collect("dsh", "p/fork/session.v4.jsonl", data);
 		expect(rows).toMatchObject([{parent: "source", origin: origin === "subagent" ? "child" : "main"}]);
 	}
+});
+
+test('DSH compaction is a separate request when an ordinary attempt fails on the same step', async () => {
+	const event = (seq:number,type:string,stream:unknown[]=[]) => ({seq,type,time:modified+seq,
+		data:{turn:1,step:2,usage:{inputTokens:3,outputTokens:2},stream}});
+	const events = await collect('dsh','p/s/session.v4.jsonl',lines({type:'session',id:'s',version:4,createdAt:modified},
+		event(1,'assistant/attempt',[{type:'chunk',chunk:{type:'finish',reason:{kind:'error'}}}]),event(2,'compaction/summary')));
+	const db = openHistory(':memory:');
+	const key = {tool:'dsh',instance:'local',stream:'session.v4.jsonl',generation:1};
+	try {
+		db.appendBatch(key,{from:0,to:3,events:events.map(row=>({...row,request:row.id==='usage:2'?'1:2':row.request}))});
+		for (const generation of [2,3]) db.record({...key,generation},{from:0,to:3,events},'stamp','anchor');
+		expect(db.overview(modified,modified+5).totals).toMatchObject({requests:2,errorCount:1,total:10});
+	} finally {db.close();}
 });
 
 test("DSH v0 keeps own calls across empty seed markers and settles each stream attempt once", async () => {

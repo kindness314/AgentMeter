@@ -29,7 +29,13 @@ function startGlass() {
 		uniform vec2 size;
 		uniform vec4 area;
 		void main() {
-			vec2 pos = vec2(uv.x, 1.0-uv.y) * size;
+			vec2 localUV = vec2(uv.x, 1.0-uv.y);
+			vec2 screenUV = area.xy + localUV * area.zw;
+			if (any(lessThan(screenUV, vec2(0.0))) || any(greaterThan(screenUV, vec2(1.0)))) {
+				gl_FragColor = vec4(0.0);
+				return;
+			}
+			vec2 pos = localUV * size;
 			float radius = 20.0;
 			vec2 q = abs(pos-size*0.5) - (size*0.5-vec2(radius));
 			float distance = length(max(q,0.0)) + min(max(q.x,q.y),0.0) - radius;

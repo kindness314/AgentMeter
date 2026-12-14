@@ -1,6 +1,8 @@
-// Transparent always-on-top HUD window for the omp dashboard backend.
+// Transparent always-on-top HUD window for the AgentMeter backend.
 const { app, BrowserWindow, ipcMain, shell, screen, desktopCapturer } = require("electron");
 const path = require("node:path");
+const glassMaterial = require("./glass-material.cjs");
+const { readAccess } = require('../src/dashboard-access.cjs');
 
 const baseUrl = process.env.OMP_DASHBOARD_URL || "http://127.0.0.1:7317/";
 if (process.env.OMP_HUD_DEBUG_PORT) {
@@ -18,7 +20,7 @@ try {
 	/* fall back to the default port */
 }
 app.setPath("userData", path.join(app.getPath("appData"), "omp-hud", String(port)));
-app.setName("omp-hud");
+app.setName("AgentMeter");
 app.commandLine.appendSwitch("enable-transparent-visuals");
 
 let win = null;
@@ -97,7 +99,7 @@ function dock() {
 	});
 	positionDock();
 	dockWindow.setAlwaysOnTop(pinned, "floating");
-	dockWindow.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(`<!doctype html><html lang="zh-CN"><meta charset="utf-8"><style>*{box-sizing:border-box}body{margin:0;background:transparent}button{width:32px;height:76px;border:1px solid rgba(255,255,255,.65);border-radius:10px;background:rgba(31,64,54,.9);color:#fff;font:600 12px system-ui;cursor:pointer;writing-mode:vertical-rl;letter-spacing:2px}button:hover{background:#315e4e}button:focus-visible{outline:2px solid white;outline-offset:-3px}</style><button type="button" title="恢复浮窗" aria-label="恢复浮窗" onclick="window.ompHud.restore()">OMP</button></html>`));
+	dockWindow.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(`<!doctype html><html lang="zh-CN"><meta charset="utf-8"><style>*{box-sizing:border-box}body{margin:0;background:transparent}button{width:32px;height:76px;border:1px solid rgba(255,255,255,.65);border-radius:10px;background:rgba(31,64,54,.9);color:#fff;font:600 12px system-ui;cursor:pointer;writing-mode:vertical-rl;letter-spacing:2px}button:hover{background:#315e4e}button:focus-visible{outline:2px solid white;outline-offset:-3px}</style><button type="button" title="恢复 AgentMeter" aria-label="恢复浮窗" onclick="window.ompHud.restore()">AM</button></html>`));
 	tab.once("ready-to-show", () => {
 		if (dockWindow === tab) tab.showInactive();
 	});
@@ -130,22 +132,45 @@ function glassGeometry() {
 	return { bounds, display };
 }
 
-function syncGlassBounds(show = false) {
-	if (!win || !glassPanel || dragging) return;
+function nativeGlassGeometry() {
 	const geometry = glassGeometry();
-	if (geometry.display.scale !== glassScale) {
+	const { bounds, display } = geometry;
+	if (glassDisplays.length === 1) return geometry;
+	// The native capturer keeps its previous output while the panel touches it.
+	// Clip the glass layer only, leaving the HUD and its drag handle intact.
+	const rect = display.bounds;
+	const x = Math.max(bounds.x, rect.x);
+	const y = Math.max(bounds.y, rect.y);
+	let right = Math.min(bounds.x + bounds.width, rect.x + rect.width);
+	let bottom = Math.min(bounds.y + bounds.height, rect.y + rect.height);
+	// Rounded DIP sizes can extend a physical display past the next origin.
+	for (const { bounds: other } of glassDisplays) {
+		if (other === rect) continue;
+		const overlapX = Math.min(right, other.x + other.width) - Math.max(x, other.x);
+		const overlapY = Math.min(bottom, other.y + other.height) - Math.max(y, other.y);
+		if (overlapX <= 0 || overlapY <= 0) continue;
+		if (overlapX <= overlapY && other.x > x) right = other.x;
+		else if (overlapY < overlapX && other.y > y) bottom = other.y;
+	}
+	if (right <= x || bottom <= y) return geometry;
+	geometry.bounds = { x, y, width: right - x, height: bottom - y };
+	return geometry;
+}
+
+function syncGlassBounds() {
+	if (!win || !glassPanel) return;
+	const geometry = nativeGlassGeometry();
+	// Follow the window continuously, but rebuild for a new DPI only after drop.
+	if (!dragging && geometry.display.scale !== glassScale) {
 		const previous = glassPanel;
 		if (createGlassPanel(geometry)) {
+			if (hudVisible()) glassPanel.show(0);
 			previous.destroy();
-			show = true;
-		} else {
-			glassPanel = previous;
-			glassPanel.setBounds(geometry.bounds);
+			return;
 		}
-	} else {
-		glassPanel.setBounds(geometry.bounds);
+		glassPanel = previous;
 	}
-	if (show && hudVisible()) glassPanel.show(0);
+	glassPanel.setBounds(geometry.bounds);
 }
 
 function createGlassPanel(geometry) {
@@ -158,12 +183,9 @@ function createGlassPanel(geometry) {
 			capturePolicy = "all";
 			if (!nativeGlass.setWindowCapturePolicy(win, capturePolicy)) return false;
 		}
-		const { bounds, display: { scale } } = geometry ?? glassGeometry();
+		const { bounds, display: { scale } } = geometry ?? nativeGlassGeometry();
 		glassPanel = nativeGlass.createPanel({
-			...bounds, dpr: scale,
-			cornerRadius: 20 * scale, blurSigma: 4 * scale,
-			displacementScale: 46 * scale, aberrationIntensity: 0.55,
-			saturation: 1.1, capturePolicy, anchorWindow: win,
+			...bounds, ...glassMaterial(scale), capturePolicy, anchorWindow: win,
 		});
 		if (glassPanel) glassScale = scale;
 		return Boolean(glassPanel);
@@ -175,6 +197,17 @@ function createGlassPanel(geometry) {
 
 const COMPACT = { width: 412, height: 280 };
 
+app.on('login', (event, contents, details, auth, callback) => {
+	if (!win || contents !== win.webContents || auth.isProxy || auth.scheme !== 'basic' || !details.firstAuthAttempt) return;
+	const url = new URL(details.url);
+	if (url.origin !== new URL(baseUrl).origin || url.protocol !== 'http:' || !['127.0.0.1','localhost'].includes(url.hostname)) return;
+	let access;
+	try { access = readAccess(Number(url.port || 80)); } catch { return; }
+	if (auth.realm !== `omp-${access.realm}`) return;
+	event.preventDefault();
+	callback('admin', access.admin);
+});
+
 function loadHudPage() {
 	pageFailed = false;
 	// A failed navigation can also emit did-finish-load for Chromium's error page.
@@ -182,7 +215,11 @@ function loadHudPage() {
 }
 
 function createWindow() {
-	const work = screen.getPrimaryDisplay().workArea;
+	const display = process.env.OMP_SEE_TEST_SECONDARY === '1'
+		? screen.getAllDisplays().find(d => d.id !== screen.getPrimaryDisplay().id && d.workArea.width >= 800 && d.workArea.height >= 600)
+		: screen.getPrimaryDisplay();
+	if (!display) throw new Error('Secondary display required');
+	const work = display.workArea;
 	const bounds = {
 		x: work.x + work.width - COMPACT.width - 28,
 		y: work.y + 44,
@@ -210,15 +247,14 @@ function createWindow() {
 			zoomFactor: 1,
 		},
 	});
+	win.webContents.setWindowOpenHandler(() => ({action:'deny'}));
+	win.webContents.on('will-navigate', event => event.preventDefault());
 	const hasNativeGlass = createGlassPanel();
 	if (!hasNativeGlass && process.platform === "win32") win.setContentProtection(true);
 	win.on("will-move", () => {
 		clearImmediate(finishMove);
 		finishMove = null;
-		if (!dragging) {
-			dragging = true;
-			glassPanel?.hide(0);
-		}
+		dragging = true;
 	});
 	win.on("moved", () => {
 		if (!dragging || finishMove) return;
@@ -232,7 +268,7 @@ function createWindow() {
 				resizeHud(resize, true);
 			}
 			dragging = false;
-			syncGlassBounds(true);
+			syncGlassBounds();
 		});
 	});
 	if (hasNativeGlass) {
@@ -244,7 +280,7 @@ function createWindow() {
 		const next = hudVisible();
 		if (next === visible) return;
 		visible = next;
-		if (visible && !dragging) glassPanel?.show(0);
+		if (visible) glassPanel?.show(0);
 		else glassPanel?.hide(0);
 		win.webContents.send("hud:visibility", visible);
 	};
@@ -396,8 +432,8 @@ ipcMain.handle("hud:toggle-pin", () => {
 ipcMain.on("hud:open-full", (_event, url) => {
 	try {
 		const target = new URL(String(url || baseUrl));
-		if (target.hostname !== "127.0.0.1" && target.hostname !== "localhost") return;
-		void shell.openExternal(target.toString());
+		if (target.origin !== new URL(baseUrl).origin || target.protocol !== 'http:' || !['127.0.0.1','localhost'].includes(target.hostname)) return;
+		void shell.openExternal(target.origin + '/');
 	} catch {
 		/* ignore malformed URLs */
 	}

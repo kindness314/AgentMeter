@@ -1,15 +1,16 @@
 ﻿$ErrorActionPreference = 'Stop'
 Import-Module "$PSHOME\Modules\Microsoft.PowerShell.Utility\Microsoft.PowerShell.Utility.psd1"
+Import-Module "$PSHOME\Modules\CimCmdlets\CimCmdlets.psd1"
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $project = Split-Path $PSScriptRoot
 $version = (Get-Content "$project\package.json" -Raw | ConvertFrom-Json).version
-$zip = "$project\.tmp\release\OmpSeeMonitor-$version-win-x64.zip"
+$zip = "$project\.tmp\release\AgentMeter-$version-win-x64.zip"
 if ((Get-FileHash $zip).Hash -ne ((Get-Content "$zip.sha256" -Raw) -split ' ')[0]) { throw 'Archive hash mismatch' }
 $root = Join-Path $project ('.tmp\release-check-' + [guid]::NewGuid())
 $target = "$root\install"
 $data = "$root\data"
 $inputDir = "$root\.pi\agent\sessions"
-$exe = "$target\current\OmpSeeMonitor.exe"
+$exe = "$target\current\AgentMeter.exe"
 $bun = (Get-Command bun.exe).Source
 function Install-LocalPackage {
     & "$root\package\monitor-install.ps1" -InstallRoot $target -ShortcutDirectory "$root\Desktop"
@@ -21,6 +22,8 @@ function Test-Launch([int] $expected) {
     $options.WorkingDirectory = $target
     $options.UseShellExecute = $false
     [void]$options.EnvironmentVariables.Remove('NODE_OPTIONS')
+    [void]$options.EnvironmentVariables.Remove('OMP_SEE_BOTHEART_TOKEN')
+    [void]$options.EnvironmentVariables.Remove('OMP_SEE_BOTHEART_PORT')
     $options.EnvironmentVariables['OMP_SEE_TEST_SECONDARY'] = '1'
     foreach ($name in @('APPDATA','LOCALAPPDATA','USERPROFILE','HOME','PATH','TEMP','TMP')) { $options.EnvironmentVariables[$name] = $root }
     $watch = [Diagnostics.Stopwatch]::StartNew()
@@ -44,7 +47,7 @@ function Test-Launch([int] $expected) {
         & $bun "$PSScriptRoot\monitor-check-history.ts" "$data\history\history.db" $expected
         if ($LASTEXITCODE -ne 0) { throw 'Unexpected persisted counts' }
     } finally {
-        $children = Get-Process -Name OmpSeeMonitor -ErrorAction SilentlyContinue | Where-Object { $_.Id -ne $p.Id -and $_.Path -eq $exe }
+        $children = Get-Process -Name AgentMeter -ErrorAction SilentlyContinue | Where-Object { $_.Id -ne $p.Id -and $_.Path -eq $exe }
         if (!$p.HasExited) { $p.Kill(); $p.WaitForExit() }
         $p.Dispose()
         if ($process) {

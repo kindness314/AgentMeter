@@ -1,10 +1,29 @@
 import { expect, test } from 'bun:test';
+import { decodeHistoryPage } from './analytics.js';
+import { applyPrices, priceBook } from './pricing.js';
 import { activityHistory, analyze, decodePage, efficiency, efficiencyRows, inputSize, prepareHistory, range, report, summarizeHistory } from './analytics.js';
 
 const at = (month: number, day: number, hour = 0, year = 2024) => new Date(year, month - 1, day, hour).getTime();
 function row(time: number, data: Record<string, unknown> = {}) {
 	return { tool: 'omp', instance: 'a', session: 's', origin: 'main', kind: 'usage', id: String(time), time, ...data };
 }
+
+test('compact history preserves time offsets, errors, sparse columns and repricing across page boundaries', () => {
+	const page = [4,{tool:'omp',instance:'a',session:'s',id:['a','b','c','d'],kind:['error',[3,'usage']],
+		request:[[2,'r'],null,'d'],model:'m',time:[0,1,2,3],input:2,cacheRead:0,cacheWrite:0,output:1,total:3,
+		amount:[null,null,0,null],amountType:[null,null,'actual',null],currency:[null,null,'USD',null]},1700000000000];
+	const rows = decodeHistoryPage(page);
+	const plain = decodePage(page);
+	const book = priceBook([{tool:'omp',model:'m',provider:'',currency:'USD',input:1,output:2,cacheRead:0,cacheWrite:0}]);
+	for (const prices of [new Map(), book, new Map()]) {
+		applyPrices(rows,prices);
+		applyPrices(plain,prices);
+		expect(JSON.parse(JSON.stringify(rows))).toEqual(plain);
+		const result = analyze(rows);
+		expect(result.totals).toEqual(analyze(plain).totals);
+		expect(result.errors[0]).toMatchObject({id:'a',request:'r',recovered:true});
+	}
+});
 
 test('packed pages preserve sparse fields, repeated strings and measured zeroes across row shapes', () => {
 	const common = {tool:'omp', instance:'work', session:'s', kind:'usage', project:'repo', origin:'main',
@@ -37,6 +56,62 @@ test('packed runs keep zero, missing amounts and literal identifiers aligned acr
 	expect(analyze(rows).totals).toMatchObject({count:512,known:8,total:6});
 });
 
+test('exit hides a single session until new activity while preserving its historical charge and tokens', () => {
+	const history = prepareHistory([row(1,{total:10,amount:2,amountType:'actual',currency:'USD'}),
+		row(2,{instance:'b',kind:'completed'}),row(3,{session:'c',kind:'waiting',origin:'child'})]);
+	const before = summarizeHistory(history);
+	history.append([row(4,{kind:'exited'}),row(5,{session:'c',kind:'exited',origin:'child'})]);
+	const after = summarizeHistory(history);
+	expect(before.totals.exited).toBe(0);
+	expect(after.totals).toMatchObject({sessionCount:3,exited:2,exitedMain:1,exitedChildren:1,total:10,costs:[{amount:2}]});
+	expect(analyze(history,{filters:{status:'exited'}}).sessions).toHaveLength(2);
+	history.append([row(6,{kind:'active'}),row(7,{origin:'child',session:'c',total:3})]);
+	expect(summarizeHistory(history).totals).toMatchObject({exited:0,active:1,total:13});
+	expect(analyze(history,{to:6}).totals.exited).toBe(2);
+});
+
+test('waiting drilldown keeps one row per tool, instance and session until answered or closed', () => {
+	const history = prepareHistory([row(1,{kind:'waiting'}),row(2,{kind:'waiting'}),row(3,{kind:'waiting',instance:'b'}),
+		row(4,{tool:'pi',kind:'waiting'}),row(5,{session:'failed',kind:'failed'}),row(6,{session:'user',kind:'active'})]);
+	const waiting = () => analyze(history,{filters:{status:'waiting',tool:'omp'}});
+	expect(summarizeHistory(history).totals.waiting).toBe(3);
+	expect(waiting().sessions.map(e=>e.instance)).toEqual(['b','a']);
+	history.append([row(7,{kind:'active'}),row(8,{instance:'b',kind:'exited'})]);
+	expect(summarizeHistory(history).totals.waiting).toBe(1);
+	expect(waiting().sessions).toEqual([]);
+});
+
+test('delayed rolling views use current health only for the primary period, including appended rows', () => {
+	const span = range('24h', at(5, 8));
+	const history = prepareHistory([row(span.from - 1,{kind:'waiting'}),row(span.from,{kind:'waiting'})], [['omp','a','s']]);
+	const rolling = {...span,preset:'24h',compare:'previous'};
+	expect(analyze(history,span).totals.waiting).toBe(1);
+	const result = summarizeHistory(history,rolling);
+	expect(result.totals.waiting).toBe(0);
+	expect(result.comparison.waiting).toBe(1);
+	history.append([row(span.to - 1,{kind:'waiting'})]);
+	expect(analyze(history,rolling).sessions[0].status).toBe('unverified');
+	expect(analyze(history,span).sessions[0].status).toBe('waiting');
+});
+
+test('uncertain attention is isolated by session and instance without losing historical amounts', () => {
+	const history=prepareHistory([row(1,{kind:'waiting'}),row(2,{instance:'b',kind:'waiting'}),row(3,{total:42})],[['omp','a','s']]);
+	expect(analyze(history,{filters:{status:'waiting'}}).sessions.map(r=>r.instance)).toEqual(['b']);
+	expect(analyze(history,{filters:{status:'unverified'}}).totals.total).toBe(42);
+	expect(analyze(history).totals.total).toBe(42);
+});
+
+test('failed turn keeps its evidence under a usage filter and clears on recovery', () => {
+	const history = prepareHistory([row(1,{kind:'failed',errorClass:'配额'}),row(2,{total:7}),
+		row(3,{instance:'other',kind:'tool_error'}),row(4,{instance:'other',total:5})]);
+	const selected = () => analyze(history,{from:2,filters:{kind:'usage',status:'failed'}});
+	expect(selected().sessions).toMatchObject([{instance:'a',statusTime:1,failureClass:'配额'}]);
+	expect(selected().totals).toMatchObject({failed:1,errorCount:0});
+	history.append([row(5,{kind:'completed'})]);
+	expect(selected().sessions).toEqual([]);
+	expect(analyze(history).totals.failed).toBe(0);
+});
+
 test('time-interleaved sessions with the same id keep tool, instance and status evidence separate', () => {
 	const history = prepareHistory([row(1,{kind:'active'}),row(4,{total:3}),
 		row(2,{instance:'b',kind:'failed'}),row(5,{instance:'b',total:7}),row(3,{tool:'pi',total:11})]);
@@ -48,6 +123,17 @@ test('time-interleaved sessions with the same id keep tool, instance and status 
 	expect(analyze(history,{filters:{status:'failed'}}).totals.total).toBe(11);
 	expect(analyze(history,{to:6,filters:{status:'failed'}}).totals.total).toBe(7);
 	expect(before.events.map(event => event.time)).toEqual([1,2,3,4,5]);
+});
+
+test('rolling 24 hours includes now, excludes its lower endpoint and compares the preceding 24 hours', () => {
+	const now = at(3,1,13)+12345, day = 86400000;
+	const span = range('24h',now);
+	const rows = [-2*day,-day,-day+1,0,1].map((ms,i)=>row(now+ms,{total:2**i}));
+	const result = analyze(rows,{...span,preset:'24h',compare:'previous',bucket:'hour'});
+	expect(result.totals.total).toBe(12);
+	expect(result.comparison?.total).toBe(2);
+	expect(result.metadata.comparisonRange).toEqual({from:span.from-day,to:span.from});
+	expect(result.trend).toHaveLength(2);
 });
 
 test('local calendar presets cross leap days, Mondays and year boundaries', () => {
@@ -70,6 +156,33 @@ test('previous calendar month and previous year preserve filters and exclusive e
 	expect(result.comparison?.total).toBe(4);
 	expect(analyze(rows, { ...options, compare: 'year' }).comparison?.total).toBe(3);
 	expect(analyze(rows, { ...range('all'), bucket: 'week' }).trend.map(x => x.total)).toEqual([3, 9, 9, 6]);
+});
+
+test('year comparisons retain February 28, whole months and isolated local days', () => {
+	const feb28 = at(2, 28, 0, 2023), march = at(3, 1, 0, 2023);
+	const history = prepareHistory([row(feb28 - 1, { total: 2 }), row(march - 1, { total: 3 }), row(march, { total: 7 }),
+		row(at(2, 28), { total: 11 }), row(at(2, 29), { total: 13 }), row(at(3, 1), { total: 17 })]);
+	const prior = (from: number, to: number) => summarizeHistory(history, { from, to, compare: 'year' });
+	expect(prior(at(2, 1), at(2, 29)).comparison.total).toBe(5);
+	for (const day of [28, 29]) {
+		expect(prior(at(2, day), at(2, day + 1)).metadata.comparisonRange).toEqual({ from: feb28, to: march });
+	}
+	const end = at(3, 1, 0, 2025);
+	expect(prior(at(2, 1, 0, 2025), end).comparison.total).toBe(24);
+	expect(prior(at(2, 28, 0, 2025), end).comparison.total).toBe(11);
+});
+
+test('switching between April and rolling 30 days updates comparison totals and attribution', () => {
+	const history = prepareHistory([row(at(3, 1), { total: 2 }), row(at(3, 2), { total: 3 }), row(at(4, 1), { total: 7 })]);
+	for (const preset of ['month', '30d', 'month']) {
+		const result = summarizeHistory(history, { ...range(preset, at(4, 30)), preset, compare: 'previous' });
+		const start = at(3, preset === '30d' ? 2 : 1);
+		expect(result.metadata.comparisonRange).toEqual({ from: start, to: at(4, 1) });
+		expect(result.comparison.total).toBe(preset === '30d' ? 3 : 5);
+		const previous: number[] = [];
+		history.visitUsage(result.metadata, () => {}, (event: { time: number }) => previous.push(event.time));
+		expect(previous).toEqual(preset === '30d' ? [at(3, 2)] : [at(3, 1), at(3, 2)]);
+	}
 });
 
 test('repeated queries retain evidence without sharing filtered state or looking past the end date', () => {
@@ -158,6 +271,23 @@ test('successive appends update hourly metrics and leave earlier results intact'
 	append(row(next + 2, { kind: 'active' }), row(next + 3, { input: 0 }));
 	check(options);
 	for (const { result, expected } of [before, retry, failed]) expect(result).toEqual(expected);
+});
+
+test('cent charges and fractional cache estimates survive live snapshots and export', () => {
+	const start = at(3, 1, 8);
+	const sample = (i: number) => row(start + i, { total: 100, currency: 'USD', amountType: 'actual', amount: 0.01,
+		cacheEstimate: { currency: 'USD', count: 1, withoutCache: 0.3, withCache: 0.2, readSavings: 0.1, writePremium: 0 } });
+	const history = prepareHistory(Array.from({ length: 10 }, (_, i) => sample(i)));
+	const before = analyze(history);
+	history.append([sample(10)]);
+	const after = analyze(history);
+	for (const stats of [before.totals, before.groups[0], before.trend[0], before.sessions[0]]) {
+		expect(stats.costs[0].amount).toBe(0.1);
+		expect(stats.cacheCosts[0]).toMatchObject({ withoutCache: 3e-6, withCache: 2e-6, readSavings: 1e-6 });
+	}
+	expect(efficiency(before.events).models[0].costs.get('USD').amount).toBe(0.1);
+	expect(JSON.parse(report(after, 'json')).totals.costs[0].amount).toBe(0.11);
+	expect(report(before, 'csv')).toContain('实际 USD 0.1');
 });
 
 test('comparison totals isolate returned prices and refresh for filters and earlier arrivals', () => {
@@ -486,6 +616,10 @@ test('activity separates local years and counts leap-day streaks without treatin
 	expect(year.days.get(62)).toMatchObject({ total: null, count: 1, known: 0 });
 	expect(year.hours[9]).toMatchObject({ total: 12, count: 2 });
 	expect(year.weekdays[3]).toMatchObject({ total: 4, known: 1, count: 2 });
+	expect(year.weekdays[3].hours[9]).toEqual({ total: 4, known: 1, count: 1 });
+	expect(year.weekdays[3].hours[0]).toEqual({ total: null, known: 0, count: 1 });
+	expect(year.weekdays[2].hours[23]).toEqual({ total: 0, known: 1, count: 1 });
+	expect(year.weekdays[5].hours[0].count).toBe(0);
 });
 
 test('activity reuses filtered evidence and stays isolated from later arrivals and ordinary searches', () => {

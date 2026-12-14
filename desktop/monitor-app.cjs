@@ -1,8 +1,8 @@
-const { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, Tray } = require("electron");
 const { existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } = require("node:fs");
 const { randomUUID } = require('node:crypto');
 const { writeFile } = require("node:fs/promises");
 const { createSurfaces } = require("./monitor-hud.cjs");
+const { readCatalog, updateCatalog } = require('./monitor-prices.cjs');
 const { spawn } = require("node:child_process");
 const { createInterface } = require("node:readline");
 const path = require("node:path");
@@ -12,6 +12,39 @@ const { createWatchHost } = require("./monitor-watch.cjs");
 
 const page = path.resolve(__dirname, "../web/monitor.html");
 const worker = path.resolve(__dirname, "../.tmp/monitor-worker.exe");
+
+function startupGuard(fail, clock) {
+	let timer = clock.setTimeout(fail, 10000);
+	let extended = false;
+	return {
+		maintenance() {
+			if (extended || timer === undefined) return;
+			extended = true;
+			clock.clearTimeout(timer);
+			timer = clock.setTimeout(fail, 30 * 60 * 1000);
+		},
+		stop() {
+			clock.clearTimeout(timer);
+			timer = undefined;
+		},
+	};
+}
+
+function serialPreferences(save) {
+	let confirmed, tail = Promise.resolve();
+	return text => {
+		async function apply() {
+			if (text === confirmed) return true;
+			// A failed acknowledgement may still leave the new file on disk.
+			confirmed = undefined;
+			if (!await save(text)) return false;
+			confirmed = text;
+			return true;
+		}
+		tail = tail.then(apply, apply);
+		return tail;
+	};
+}
 
 function connect(command, notify) {
 	const [executable, ...args] = command;
@@ -41,19 +74,20 @@ function connect(command, notify) {
 	child.on('error', () => fail());
 	child.stdin.on('error', () => fail());
 	child.on('close', () => fail());
-	const timer = setTimeout(fail, 10000);
+	const guard = startupGuard(fail, globalThis);
 	const lines = createInterface({ input: child.stdout });
 	lines.on("line", line => {
 		if (failed) return;
 		// Forward full history pages unchanged. Consume the smaller billing projection as it arrives.
 		const pending = queue[0];
 		if (line[0] === '[' && (pending?.type === 'events' || pending?.type === 'charges')) {
-			if (pending.type === 'events') pending.pages.push(line);
-			else pending.receive(line);
+			if (pending.receive) pending.receive(line);
+			else pending.pages.push(line);
 			return;
 		}
 		let message;
 		try { message = JSON.parse(line); } catch { fail(); return; }
+		if (message.type === 'maintenance') return guard.maintenance();
 		if (message.type === "ready") return ready.resolve();
 		// Unsolicited changes do not consume a queued snapshot or event-page response.
 		if (message.type === "changed") return notify();
@@ -62,7 +96,7 @@ function connect(command, notify) {
 		if (!pending) return;
 		queue.shift();
 		if (message.type === "summary" || message.type === "overview") pending.resolve(message);
-		else if (message.type === 'end' && pending.type === 'charges') pending.resolve(message);
+		else if (message.type === 'end' && pending.receive) pending.resolve(message);
 		else if (message.type === "end") pending.resolve({pages:pending.pages,append:message.append,cursor:message.cursor});
 		else pending.resolve(message.ok ?? pending.fallback);
 	});
@@ -72,23 +106,23 @@ function connect(command, notify) {
 		const current = type === 'dashboard' && queue.find(item => item.type === type);
 		if (current) return current.promise;
 		const item = { ...Promise.withResolvers(), type, fallback, receive };
-		if (type === "events") item.pages = [];
+		if (type === "events" && !receive) item.pages = [];
 		queue.push(item);
 		child.stdin.write(JSON.stringify({ type, ...fields }) + "\n");
 		return item.promise;
 	}
 	async function stop() {
-		clearTimeout(timer);
+		guard.stop();
 		fail(true);
 		if (child.stdin.writable) child.stdin.end('{"type":"shutdown"}\n');
 		const limit = setTimeout(() => child.kill(), 3000);
 		await closed;
 		clearTimeout(limit);
 	}
-	return { child, request, stop, startup: startup.finally(() => clearTimeout(timer)) };
+	return { child, request, stop, startup: startup.finally(guard.stop) };
 }
 
-function trayImage() {
+function trayImage(nativeImage) {
 	const pixels = Buffer.alloc(16 * 16 * 4);
 	const green = Buffer.from([151, 220, 61, 255]);
 	for (const [x, height] of [[1, 6], [6, 13], [11, 9]]) {
@@ -98,7 +132,10 @@ function trayImage() {
 }
 
 async function startDesktop(directory, command = file => [worker, file, '--desktop-watch']) {
-	let tray, win, lifetime, surfaces;
+	const { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, Tray } = require("electron");
+	const botHeartToken = process.env.OMP_SEE_BOTHEART_TOKEN;
+	delete process.env.OMP_SEE_BOTHEART_TOKEN;
+	let tray, win, lifetime, surfaces, botHeart;
 	let testDisplay, bounds = { width: 1180, height: 820 };
 	if (process.env.OMP_SEE_TEST_SECONDARY === '1') {
 		const {screen} = require('electron');
@@ -117,8 +154,7 @@ async function startDesktop(directory, command = file => [worker, file, '--deskt
 	const settingsPath = path.join(directory, "desktop.json");
 	const preferences = path.join(directory, 'renderer.json');
 	const restored = path.join(directory, 'renderer.restore.json');
-	let previousPreferences;
-	const settings = { hud: false, quick: false };
+	const settings = { hud: true, quick: false };
 	function save() {
 		writeFileSync(settingsPath + ".new", JSON.stringify(settings));
 		renameSync(settingsPath + ".new", settingsPath);
@@ -141,6 +177,8 @@ async function startDesktop(directory, command = file => [worker, file, '--deskt
 		});
 	}
 	async function cleanup() {
+		botHeart?.close();
+		botHeart?.closeAllConnections();
 		surfaces?.destroy();
 		surfaces = undefined;
 		tray?.destroy();
@@ -165,8 +203,9 @@ async function startDesktop(directory, command = file => [worker, file, '--deskt
 		win.removeMenu();
 		win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
 		win.webContents.on("will-navigate", event => event.preventDefault());
-		function events(cursor, ranges) {
-			if (arguments.length > 2 || (cursor !== undefined && (!Number.isSafeInteger(cursor) || cursor < 1))) return false;
+		async function events(id, cursor, ranges) {
+			if (arguments.length !== 3 || !Number.isSafeInteger(id) || id < 1 ||
+				(cursor !== undefined && (!Number.isSafeInteger(cursor) || cursor < 1))) return false;
 			if (ranges !== undefined) {
 				if (!Array.isArray(ranges) || ranges.length < 1 || ranges.length > 2 || Object.keys(ranges).length !== ranges.length) return false;
 				for (const range of ranges) {
@@ -174,32 +213,61 @@ async function startDesktop(directory, command = file => [worker, file, '--deskt
 						|| !Number.isSafeInteger(range.from) || !Number.isSafeInteger(range.to) || range.from >= range.to) return false;
 				}
 			}
-			return connection.request("events", { cursor, ranges });
+			let count = 0;
+			const end = await connection.request('events', { cursor, ranges }, line => {
+				if (!win.isDestroyed()) win.webContents.send('monitor:page', id, count++, line);
+			});
+			// Send the final count on the same ordered channel as its pages. The invoke
+			// reply alone does not establish that the renderer has consumed the stream.
+			if (end && !win.isDestroyed()) win.webContents.send('monitor:page', id, count, null);
+			return end && {append:end.append, cursor:end.cursor};
 		}
-		surfaces = createSurfaces({ snapshot, overview: period => connection.request('overview', period),
+		surfaces = createSurfaces({ snapshot: () => connection.request('today'),
 			charges: (period, receive) => connection.request('charges', period, receive), settings, save, testDisplay, open(tool) {
 			lifetime.show();
 			win.webContents.send("monitor:filter", tool);
 		} });
+		if (botHeartToken) {
+			const { createBotHeartServer } = require('./monitor-botheart.cjs');
+			const port = Number(process.env.OMP_SEE_BOTHEART_PORT ?? 7318);
+			if (Number.isInteger(port) && port > 0 && port <= 65535) {
+				botHeart = createBotHeartServer(surfaces.readToday,botHeartToken);
+				botHeart?.on('error', error => console.warn('BotHeart 接口不可用',error.code));
+				botHeart?.listen(port,'127.0.0.1');
+			} else console.warn('BotHeart 接口端口无效');
+		}
 		handle("snapshot", snapshot);
+		let catalog, downloading;
+		try { catalog = readCatalog(directory); } catch { catalog = false; }
+		handle('catalog', () => catalog);
+		handle('updateCatalog', async () => {
+			if (!downloading) downloading = updateCatalog(directory,catalog || null).then(async next => {
+				catalog = next;
+				const synced = await connection.request('preferences');
+				surfaces?.changed();
+				return {catalog,synced};
+			}).catch(() => false).finally(() => { downloading = undefined; });
+			return downloading;
+		});
 		handle('restored', () => existsSync(restored) ? JSON.parse(readFileSync(restored, 'utf8')) : null);
-		handle('preferences', async value => {
-			const keys = ['monitorPeriod', 'monitorBudget', 'monitorPrices', 'monitorDashboard'];
-			if (!value || !keys.every(key => value[key] === null || typeof value[key] === 'string')) return false;
-			const text = JSON.stringify(value, keys);
+		const keys = ['monitorPeriod', 'monitorBudget', 'monitorPrices', 'monitorDashboard'];
+		const savePreferences = serialPreferences(async text => {
 			if (existsSync(restored)) {
+				const value = JSON.parse(text);
 				const expected = JSON.parse(readFileSync(restored, 'utf8'));
 				if (keys.some(key => Object.hasOwn(expected,key) && expected[key] !== value[key])) return false;
 			}
-			if (text === previousPreferences) return true;
 			const temp = `${preferences}.${randomUUID()}`;
 			writeFileSync(temp, text, {flag:'wx'});
 			renameSync(temp, preferences);
 			if (!await connection.request('preferences')) return false;
-			previousPreferences = text;
 			if (existsSync(restored)) unlinkSync(restored);
 			surfaces?.changed();
 			return true;
+		});
+		handle('preferences', value => {
+			if (!value || !keys.every(key => value[key] === null || typeof value[key] === 'string')) return false;
+			return savePreferences(JSON.stringify(value, keys));
 		});
 		handle('digests', () => connection.request('digests'));
 		handle('backups', () => connection.request('backups'));
@@ -214,7 +282,7 @@ async function startDesktop(directory, command = file => [worker, file, '--deskt
 			if (session.length !== 3 || !session.every(value => typeof value === 'string')) return false;
 			return connection.request('events', { session });
 		});
-		handle('budget', surfaces.configureBudget);
+		handle('budget', (policy,rules) => surfaces.configureBudget(policy,rules,catalog));
 		handle("hud", surfaces.toggleHud);
 		handle("quick", surfaces.toggleQuick);
 		handle("rebuild", () => connection.request("rebuild"));
@@ -239,8 +307,8 @@ async function startDesktop(directory, command = file => [worker, file, '--deskt
 			await writeFile(result.filePath, text, { encoding: "utf8", flag: "wx" });
 			return true;
 		});
-		tray = new Tray(trayImage());
-		tray.setToolTip("本地用量监控");
+		tray = new Tray(trayImage(nativeImage));
+		tray.setToolTip("AgentMeter");
 		const openTab = name => { lifetime.show(); win.webContents.send('monitor:filter', name); };
 		const menu = Menu.buildFromTemplate([{ label: '打开监控', click: lifetime.show },
 			{ label: '实时用量', click: () => openTab('overview') }, { label: '本月预算', click: () => openTab('budget') },
@@ -257,4 +325,4 @@ async function startDesktop(directory, command = file => [worker, file, '--deskt
 		throw error;
 	}
 }
-module.exports = { startDesktop };
+module.exports = { startDesktop, startupGuard, serialPreferences };

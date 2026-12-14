@@ -36,8 +36,11 @@ test("online snapshot includes committed WAL only and recovery preserves newer h
 	writeFileSync(desktop, '{"x":2}');
 	scheduleRestore(db, id, current);
 	expect(readRoots(db)).toEqual(["first", "later"]);
-	expect(applyPendingRestore(db)).toBe(settings);
-	expect(applyPendingRestore(db)).toBeNull();
+	const beforeRestore: unknown[] = [];
+	const starting = () => beforeRestore.push(readRoots(db));
+	expect(applyPendingRestore(db, starting)).toBe(settings);
+	expect(applyPendingRestore(db, starting)).toBeNull();
+	expect(beforeRestore).toEqual([["first", "later"]]);
 	expect(readRoots(db)).toEqual(["first"]);
 	expect(JSON.parse(readFileSync(join(db, "..", "renderer.restore.json"), "utf8")).monitorPeriod).toBe("week");
 	expect(verifyBackup(db, id).count).toBe(0);
@@ -65,11 +68,15 @@ for (const file of ["history.db", "desktop.json", "renderer.json", "manifest.jso
 test("rotation preserves manual, upgrade, and unknown content", () => {
 	const { db, root } = fixture();
 	const manual = createBackup(db, settings);
-	expect(protectBeforeUpgrade(db, "4")).toBeNull();
+	let starts = 0;
+	const starting = () => starts++;
+	expect(protectBeforeUpgrade(db, "4", undefined, starting)).toBeNull();
+	expect(starts).toBe(0);
 	const old = new Database(db);
 	old.exec("PRAGMA user_version=3");
 	old.close(true);
-	const upgrade = protectBeforeUpgrade(db, "4")!;
+	const upgrade = protectBeforeUpgrade(db, "4", undefined, starting)!;
+	expect(starts).toBe(1);
 	expect(protectBeforeUpgrade(db, "4")).toBeNull();
 	const first = createBackup(db, settings, "auto");
 	const extra = join(root, first.id, "mine.txt");

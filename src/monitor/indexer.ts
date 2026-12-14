@@ -131,7 +131,7 @@ async function databaseStamp(file: string, base: string) {
 }
 
 // A changed index needs the normal transcript-first scan before any historical backfill.
-const ompVersion = 'v3/';
+const ompVersion = 'v6/';
 export async function unchangedOmpIndex(history: History, entry: Registration, file: string, info: Stats) {
 	if (entry.tool !== 'omp' || !info.isFile() || basename(file).toLowerCase() !== 'stats.db') return false;
 	const previous = history.checkpoint({tool:entry.tool, instance:entry.instance, stream:file, generation:0});
@@ -161,11 +161,12 @@ async function ingest(history: History, source: Report, item: Candidate, force: 
 	const previous = item.checkpoint ?? history.checkpoint(key);
 	const incremental = reader.incremental && /\.jsonl$/i.test(relative);
 	// Revisit old checkpoints once when the decoding rules change.
-	const version = tool === 'claude' ? 'v5/' :
-		tool === 'codex' || (tool === 'gemini' && relative.endsWith('.jsonl')) || (tool === 'antigravity' && /\.db$/i.test(file)) ||
-		(tool === 'dsh' && /(?:^|\/)session(?:\.v1)?\.jsonl(?:\.zstd)?$/.test(relative)) ? 'v4/' :
+	const version = tool === 'claude' ? 'v8/' : tool === 'opencode' ? 'v3/' :
+		tool === 'codex' ? 'v9/' : tool === 'pi' ? 'v4/' :
+		tool === 'dsh' ? 'v7/' :
+		(tool === 'gemini' && relative.endsWith('.jsonl')) || (tool === 'antigravity' && /\.db$/i.test(file)) ? 'v4/' :
 		tool === 'omp' ? ompVersion :
-		tool === 'dsh' || tool === 'gemini' ? 'v3/' :
+		tool === 'gemini' ? 'v3/' :
 		incremental ? 'v2/' : '';
 	let stamp = version + fileStamp(info);
 	if (/\.(?:sqlite3?|db)$/i.test(file)) stamp = await databaseStamp(file,stamp);
@@ -255,7 +256,7 @@ export async function scan(history: History, catalog: Catalog, directory: string
 		progress?.(done,files.length);
 	}
 	if (files.length) progress?.(0,files.length);
-	const isTranscript = /\.jsonl(?:\.gz|\.zstd)?$/i;
+	const isTranscript = /\.jsonl(?:\.gz|\.zstd?)?$/i;
 	async function consume(item: Candidate, transcript: boolean, result: PromiseSettledResult<Stats | null>) {
 		try {
 			if (result.status === 'rejected') throw result.reason;

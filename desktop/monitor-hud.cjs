@@ -2,7 +2,8 @@ const path = require('node:path');
 const { attachGlass } = require('./monitor-glass.cjs');
 const { pathToFileURL } = require('node:url');
 const tools = ['omp','codex','claude','opencode','gemini','cursor','antigravity','pi','dsh'];
-const modes = [{width: 286,height: 134}, {width: 330,height: 318}, {width: 378,height: 476}, {width: 248,height: 44}];
+const hoverMode = 4;
+const modes = [{width: 286,height: 134}, {width: 330,height: 248}, {width: 378,height: 368}, {width: 248,height: 44}, {width:330,height:44}];
 const validMode = mode => Number.isInteger(mode) && mode >= 0 && mode < modes.length;
 const tab = {width: 56,height: 64};
 const quickSize = {width: 374,height: 520};
@@ -48,40 +49,66 @@ function place(work, size, state) {
 		y: work.y + Math.round((work.height - height) * state.y)};
 }
 
-function stats(group) {
-	return {total: group?.total ?? null, sessions: group?.sessions ?? 0, children: group?.children ?? 0,
-		unknown: group?.unknownSessions ?? 0, active: group?.active ?? 0, failed: group?.failed ?? 0,
-		errors: group?.errorCount ?? 0, count: group?.count ?? 0, known: group?.known ?? 0,
-		input: group?.input ?? null, output: group?.output ?? null};
+function dropdownBounds(work, bar) {
+	const height = Math.min(work.height,modes[2].height);
+	const bottom = work.y + work.height;
+	const y = bar.y + height <= bottom ? bar.y : Math.max(work.y,bar.y + bar.height - height);
+	return {...bar,y,height};
 }
 
-const priority = {missing:0, empty:1, scanning:2, active:3, failed:4};
+function stats(group) {
+	const sessions = (group?.sessions ?? 0) - (group?.exitedMain ?? 0);
+	const children = (group?.children ?? 0) - (group?.exitedChildren ?? 0);
+	const unknown = (group?.unknownSessions ?? 0) - (group?.exited ?? 0) + (group?.exitedMain ?? 0) + (group?.exitedChildren ?? 0);
+	return {total: group?.total ?? null, sessions, children, unknown, sessionCount:sessions+children+unknown,
+		active: group?.active ?? 0, waiting: group?.waiting ?? 0, unverified:0, failed: group?.failed ?? 0,
+		errors: group?.errorCount ?? 0, count: group?.count ?? 0, known: group?.known ?? 0,
+		requests: group?.requests ?? 0,
+		input: group?.input ?? null, output: group?.output ?? null,
+		cacheRead: group?.cacheRead ?? null, cacheWrite: group?.cacheWrite ?? null};
+}
+
+const priority = {missing:0, empty:1, scanning:2, failed:3, active:4};
 function summarize(snapshot, result, now = Date.now()) {
-	const rows = new Map(result.groups.map(group => [group.key, {tool:group.key, ...stats(group), status:'missing'}]));
+	const rows = new Map();
+	for (const group of result.groups) {
+		const row = stats(group);
+		if (row.waiting || row.sessionCount || row.count || row.errors || row.total > 0) rows.set(group.key,{tool:group.key,...row,status:'missing'});
+	}
 	for (const {tool,status,lastSuccess} of snapshot.sources) {
-		if (status === 'missing' && !rows.has(tool)) continue;
-		const row = rows.get(tool) ?? {tool,...stats(),status};
+		const row = rows.get(tool);
+		if (!row) continue;
 		if (priority[status] > priority[row.status]) row.status = status;
 		if (lastSuccess) row.stale = (row.stale ?? true) && now - lastSuccess > 300000;
-		rows.set(tool,row);
 	}
 	const summary = {status:snapshot.status, ...stats(result.totals), tools:[...rows.values()]};
+	summary.carried = result.carried?.length ?? 0;
+	if (snapshot.uncertain?.length && result.pending?.length) {
+		const offline = new Set(snapshot.uncertain.map(key=>JSON.stringify(key)));
+		for (const index of result.carried ?? []) if (offline.has(JSON.stringify(result.pending[index]))) summary.carried--;
+		for (const key of result.pending) {
+			if (!offline.has(JSON.stringify(key))) continue;
+			const row = rows.get(key[0]);
+			row.waiting--; row.unverified++;
+			summary.waiting--; summary.unverified++;
+		}
+	}
 	if (snapshot.live) {
-		const {five,hour,perMinute,alerts,top,known,count,costs} = snapshot.live;
-		summary.live = {five,hour,perMinute,alerts,top:tools.includes(top) ? top : null,known,count,
+		const {five,fiveOutput,hour,day,speed,perMinute,alerts,top,known,count,costs} = snapshot.live;
+		summary.live = {five,fiveOutput,hour,day,speed,perMinute,alerts,top:tools.includes(top) ? top : null,known,count,
 			costs:costs.map(({currency,amount}) => ({currency,amount}))};
 	}
 	return summary;
 }
 
-// Only the active currency and totals reach the HUD. Discard metering rows page by page.
+// A single pricing cursor serves both today's spend and the optional monthly limit.
 function createBudgetReader(charges) {
 	let config, cache;
-	async function configure(policy, rules) {
+	async function configure(policy, rules, catalog) {
 		const budget = await import('../web/budget.js');
 		const pricing = await import('../web/pricing.js');
 		budget.validatePolicy(policy);
-		config = policy.budgets.length ? { budgets: policy.budgets, book: pricing.priceBook(rules), budget, pricing } : null;
+		config = { budgets: policy.budgets, book: pricing.priceBook(rules,catalog), budget, pricing };
 		cache = undefined;
 	}
 	async function read(revision, now = Date.now()) {
@@ -89,45 +116,58 @@ function createBudgetReader(charges) {
 		const active = config;
 		const { range, decodePage } = await import('../web/analytics.js');
 		const { budget, pricing, budgets, book } = active;
-		const { from } = range('month', now);
+		const day = range('today',now);
+		const from = budgets.length ? range('month',now).from : day.from;
 		const prior = cache?.from === from && now >= cache.asOf ? cache : null;
 		if (prior && prior.revision === revision && now < prior.nextAt) return prior.summary;
-		const batch = budget.spending([]);
+		const batch = budgets.length ? budget.spending([]) : null;
+		const today = budget.spending([]);
 		const reply = await charges({ from, to: now + 1, cursor: prior?.cursor }, page => {
 			const rows = decodePage(JSON.parse(page));
 			if (book.size) pricing.applyPrices(rows, book);
-			for (const row of rows) batch.add(row);
+			for (const row of rows) {
+				batch?.add(row);
+				if (row.time >= day.from) today.add(row);
+			}
 		});
 		if (!reply || config !== active) return;
-		const totals = reply.append ? prior.totals : budget.spending(budgets);
-		totals.merge(batch.result(now));
-		const { costs, unpriced } = totals.result(now);
+		const daily = reply.append && prior.day === day.from ? prior.daily : today;
+		if (daily !== today) daily.merge(today.result(now));
+		const {costs,unpriced,subscriptions} = daily.result(now);
+		const summary = {daily:{unpriced,subscriptions,costs:costs.map(({currency,spent,estimated})=>({currency,spent,estimated}))}};
+		let totals;
+		if (batch) {
+			totals = reply.append ? prior.totals : budget.spending(budgets);
+			totals.merge(batch.result(now));
+			summary.budget = limitSummary(totals.result(now),budget);
+		}
+		cache = { from, day:day.from, revision, asOf:now, cursor:reply.cursor, totals, daily, summary,
+			nextAt:Math.min(day.to,reply.nextAt ?? Infinity) };
+		return summary;
+	}
+	function limitSummary({costs,unpriced},budget) {
 		// Thresholds are shared by all currencies, so the highest usage fraction is the most urgent.
 		const fraction = cost => cost.count ? cost.spent / cost.limit : -1;
 		const top = costs.reduce((a,b) => fraction(b) > fraction(a) ? b : a);
-		const summary = { currency: top.currency, remaining: top.remaining, spent: top.spent, limit: top.limit,
+		return { currency: top.currency, remaining: top.remaining, spent: top.spent, limit: top.limit,
 			status: top.status, label: budget.budgetStatus[top.status], warnings: costs.filter(budget.budgetWarning).length,
 			unpriced, estimated: top.estimated };
-		cache = { from, revision, asOf: now, cursor: reply.cursor, totals, summary,
-			nextAt: Math.min(range('today', now).to, reply.nextAt ?? Infinity) };
-		return summary;
 	}
 	return { configure, read };
 }
 
-function createTodayReader(snapshot, overview, notify, budget) {
-	let cache, pending, queued = false;
+function createTodayReader(snapshot, notify, budget) {
+	let pending, queued = false;
 	async function today() {
 		const current = await snapshot();
-		const {range} = await import('../web/analytics.js');
-		const period = range('today');
-		if (!cache || cache.revision !== current.revision || cache.from !== period.from || cache.to !== period.to) {
-			const result = await overview(period);
-			if (!result) return summarize({...current,status:'stopped'}, {groups:[]});
-			cache = {revision:current.revision, ...period, totals:result.totals, groups:result.groups};
-		}
-		const summary = summarize(current,cache);
-		if (budget && !current.progress && current.status !== 'stopped') summary.budget = await budget.read(current.revision);
+		if (!current) return summarize({status:'stopped',sources:[]},{groups:[]});
+		const {overview,generatedAt} = current;
+		const summary = summarize(current,overview,generatedAt);
+		summary.from = overview.from;
+		summary.to = overview.to;
+		// HTTP uses the measurement time. Identical HUD reads must not invalidate the renderer.
+		Object.defineProperty(summary,'generatedAt',{value:generatedAt});
+		if (budget && !current.progress && current.status !== 'stopped') Object.assign(summary,await budget.read(overview.revision,generatedAt));
 		return summary;
 	}
 	return {
@@ -148,12 +188,13 @@ function createTodayReader(snapshot, overview, notify, budget) {
 	};
 }
 
-function createSurfaces({snapshot,overview,charges,open,settings,save,testDisplay}) {
+function createSurfaces({snapshot,charges,open,settings,save,testDisplay}) {
 	const {BrowserWindow,ipcMain,screen} = require('electron');
 	const file = path.join(__dirname,'../web/monitor-hud.html');
 	const url = pathToFileURL(file).href;
 	let hud, quick, drag, lens;
-	let mode = validMode(settings.hudMode) ? settings.hudMode : 1;
+	let mode = validMode(settings.hudMode) ? settings.hudMode : hoverMode;
+	let dropdown = false;
 	function available() {
 		const all = screen.getAllDisplays();
 		if (testDisplay) return all.filter(d => d.id === testDisplay.id && (d.bounds.x !== 0 || d.bounds.y !== 0));
@@ -169,6 +210,15 @@ function createSurfaces({snapshot,overview,charges,open,settings,save,testDispla
 	}
 	const display = () => displays.find(d => d.id === position?.display);
 	const bounds = () => place(display().workArea,position.side ? tab : modes[mode],position);
+	// Only the bar is persisted. Hover never changes the saved display, position or mode.
+	function setDropdown(expand) {
+		if (dropdown === expand) return;
+		dropdown = expand;
+		const bar = bounds();
+		const rect = expand ? dropdownBounds(display().workArea,bar) : bar;
+		hud.setBounds(rect);
+		hud.webContents.send('surface:dropdown',expand ? (rect.y < bar.y ? 'up' : 'down') : '');
+	}
 	function remember(next) {
 		const positions = settings.hudPositions ??= {};
 		const old = settings.hudPosition;
@@ -183,6 +233,7 @@ function createSurfaces({snapshot,overview,charges,open,settings,save,testDispla
 	}
 	function configureLayout(value) {
 		const {mode:nextMode = mode,...next} = validateLayout(value,displays);
+		setDropdown(false);
 		settings.hudMode = mode = nextMode;
 		drag = null;
 		remember(displayState(settings,displays,next.display));
@@ -198,17 +249,18 @@ function createSurfaces({snapshot,overview,charges,open,settings,save,testDispla
 		return place(work,quickSize,drop(work,quickSize,{x:cursor.x-quickSize.width/2,y:cursor.y-quickSize.height-8}));
 	}
 	const budget = createBudgetReader(charges);
-	const today = createTodayReader(snapshot, overview, () => {
+	const today = createTodayReader(snapshot, () => {
 		for (const win of [hud,quick]) {
 			if (win && !win.isDestroyed() && win.isVisible()) win.webContents.send('surface:refresh');
 		}
 	}, budget);
-	async function configureBudget(policy, rules) {
-		await budget.configure(policy, rules);
+	async function configureBudget(policy, rules, catalog) {
+		await budget.configure(policy, rules, catalog);
 		today.changed();
 	}
 	function make(rect) {
 		const win = new BrowserWindow({...rect,frame:false,transparent:true,alwaysOnTop:true,skipTaskbar:true,
+			useContentSize:true,backgroundColor:'#00000000',
 			resizable:false,maximizable:false,fullscreenable:false,show:false,hasShadow:false,
 			webPreferences:{sandbox:true,contextIsolation:true,nodeIntegration:false,preload:path.join(__dirname,'monitor-hud-preload.cjs')}});
 		win.webContents.setWindowOpenHandler(() => ({action:'deny'}));
@@ -234,13 +286,13 @@ function createSurfaces({snapshot,overview,charges,open,settings,save,testDispla
 			hud = make(bounds());
 			const glassScreen = testDisplay ? {getAllDisplays:available,dipToScreenRect:(win,rect) => screen.dipToScreenRect(win,rect)} : screen;
 			lens = attachGlass(hud,glassScreen,() => !!drag,() => mode === 3 || !!position?.side);
-			if (!lens && process.platform === 'win32') hud.setBackgroundMaterial('acrylic');
 		}
 		hud.setBounds(bounds());
 		hud.showInactive();
 		lens?.sync();
 	}
 	function toggleHud() {
+		setDropdown(false);
 		settings.hud = !settings.hud;
 		drag = null;
 		if (settings.hud) showHud(); else hud?.hide();
@@ -258,7 +310,6 @@ function createSurfaces({snapshot,overview,charges,open,settings,save,testDispla
 		if (!position) return true;
 		if (!quick) {
 			quick = make(quickBounds());
-			if (process.platform === 'win32') quick.setBackgroundMaterial('acrylic');
 			quick.on('blur', () => quick?.hide());
 		} else {
 			quick.setBounds(quickBounds());
@@ -270,56 +321,76 @@ function createSurfaces({snapshot,overview,charges,open,settings,save,testDispla
 	}
 	function sender(event) {
 		if (event.senderFrame?.url !== url || event.senderFrame !== event.sender.mainFrame) return;
-		return [hud,quick].find(win => win?.webContents === event.sender);
+		return [hud,quick].find(win => win && !win.isDestroyed() && win.webContents === event.sender);
+	}
+	function surfaceLayout(win) {
+		return {mode,docked:!!position?.side,layout:win === hud ? style : defaults,glass:win === hud ? lens?.state() : null};
 	}
 	ipcMain.handle('surface:read', async event => {
 		const win = sender(event);
 		if (!win) return;
-		return {...await today.read(),quick:win === quick,mode,docked:!!position?.side,layout:win === hud ? style : defaults,glass:win === hud ? lens?.state() : null};
+		return {...await today.read(),quick:win === quick,...surfaceLayout(win)};
 	});
 	function command(event,action,value) {
 		const win = sender(event);
 		if (!position || !win?.isVisible()) return;
-		if (action === 'open' && (value === '' || value === 'budget' || tools.includes(value))) {
+		if (action === 'open' && typeof value === 'string' && (['','budget','sessions','24h','waiting','unverified','failed'].includes(value) || tools.includes(value)
+			|| (/^(waiting|unverified|active|failed):[^:]+$/.test(value) && tools.includes(value.split(':')[1])))) {
 			quick?.hide();
+			setDropdown(false);
 			open(value);
 		} else if (action === 'hide') {
 			if (win === hud) toggleHud(); else quick.hide();
 		} else if (win === hud) {
+			if (action === 'dropdown') {
+				if (!drag && mode === hoverMode && !position.side && typeof value === 'boolean') setDropdown(value);
+				return;
+			}
 			if (action === 'start') {
 				if (style.locked || position.side) return;
 				const cursor = screen.getCursorScreenPoint();
 				const rect = hud.getBounds();
-				drag = {x:cursor.x-rect.x,y:cursor.y-rect.y};
+				drag = {x:cursor.x-rect.x,y:cursor.y-rect.y,moved:false,barOffset:dropdown ? bounds().y-rect.y : 0,
+					size:dropdown ? {width:modes[mode].width,height:Math.min(display().workArea.height,modes[2].height)} : modes[mode]};
 				return;
 			}
 			if (drag && (action === 'move' || action === 'end')) {
+				if (action === 'end' && !drag.moved) {
+					drag = null;
+					return;
+				}
 				const cursor = screen.getCursorScreenPoint();
 				const raw = {x:cursor.x-drag.x,y:cursor.y-drag.y};
-				const point = testDisplay ? confinedPoint(display().workArea,modes[mode],raw) : raw;
-				if (action === 'move') return hud.setPosition(point.x,point.y);
+				const {size} = drag;
+				const point = testDisplay ? confinedPoint(display().workArea,size,raw) : raw;
+				if (action === 'move') {
+					drag.moved = true;
+					// At fractional DPI, reusing the rounded frame size can add a DIP on every move.
+					return hud.setBounds({...point,...size});
+				}
 				const target = testDisplay ? display() : screen.getDisplayNearestPoint(cursor);
-				remember({...drop(target.workArea,modes[mode],point),display:target.id});
+				remember({...drop(target.workArea,modes[mode],{x:point.x,y:point.y+drag.barOffset}),display:target.id});
 				drag = null;
-			} else if (action === 'mode') settings.hudMode = mode = (mode+1)%modes.length;
+			} else if (action === 'mode' && validMode(value) && mode !== value) settings.hudMode = mode = value;
 			else if (action === 'restore') remember({...position,side:null});
 			else if (action === 'dock') {
 				const x = Math.round(position.x);
 				remember({...position,x,side:x ? 'right' : 'left'});
 			} else return;
+			setDropdown(false);
 			refreshHud();
 			save();
 		}
 	}
 	ipcMain.on('surface:command',command);
 	function refreshHud(reset = false) {
-		if (hud?.isVisible()) {
-			hud.setBounds(bounds());
-			hud.webContents.send('surface:refresh');
-		}
+		const visible = hud?.isVisible();
+		if (visible) hud.setBounds(bounds());
 		lens?.sync(reset);
+		if (visible) hud.webContents.send('surface:layout',surfaceLayout(hud));
 	}
 	function reposition() {
+		setDropdown(false);
 		drag = null;
 		displays = available();
 		position = displayState(settings,displays);
@@ -336,7 +407,7 @@ function createSurfaces({snapshot,overview,charges,open,settings,save,testDispla
 	const changes = ['display-added','display-removed','display-metrics-changed'];
 	for (const name of changes) screen.on(name,reposition);
 	if (settings.hud) showHud();
-	return {toggleHud,toggleQuick,trayClick,configureBudget,layout,configureLayout,changed:today.changed,destroy() {
+	return {toggleHud,toggleQuick,trayClick,configureBudget,layout,configureLayout,readToday:today.read,changed:today.changed,destroy() {
 		for (const name of changes) screen.off(name,reposition);
 		ipcMain.removeHandler('surface:read');
 		ipcMain.off('surface:command',command);
@@ -346,4 +417,4 @@ function createSurfaces({snapshot,overview,charges,open,settings,save,testDispla
 		quick?.destroy();
 	}};
 }
-module.exports = {createSurfaces,createTodayReader,createBudgetReader,place,drop,summarize,validateLayout,displayState,confinedPoint};
+module.exports = {createSurfaces,createTodayReader,createBudgetReader,place,drop,dropdownBounds,summarize,validateLayout,displayState,confinedPoint,tools};

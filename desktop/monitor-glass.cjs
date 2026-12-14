@@ -1,3 +1,5 @@
+const glassMaterial = require('./glass-material.cjs');
+
 // Only clip the lens. The draggable Electron window can span two displays.
 function glassRect(rect, displays) {
 	let best = 0, lens;
@@ -35,7 +37,10 @@ function attachGlass(win, screen, dragging, suspended) {
 		if (reset) displays = null;
 		if (!win.isVisible() || suspended()) return release();
 		displays ??= screen.getAllDisplays().map(d => ({id:d.id,scale:d.scaleFactor, bounds:screen.dipToScreenRect(null,d.bounds)}));
-		const rect = glassRect(screen.dipToScreenRect(win, win.getContentBounds()), displays);
+		// Keep the native layer inside the 1 DIP rim even when Windows rounds
+		// the reported content size up at fractional display scales.
+		const {x,y,width:w,height:h} = win.getContentBounds();
+		const rect = glassRect(screen.dipToScreenRect(win, {x:x+1,y:y+1,width:w-2,height:h-2}), displays);
 		if (!rect) return release();
 		const {dpr, id, ...bounds} = rect;
 		const resized = width !== bounds.width || height !== bounds.height;
@@ -50,8 +55,7 @@ function attachGlass(win, screen, dragging, suspended) {
 		release();
 		scale = dpr;
 		output = id;
-		panel = glass.createPanel({...bounds, dpr, anchorWindow:win, capturePolicy,
-			cornerRadius:16*dpr, blurSigma:4*dpr, displacementScale:46*dpr, aberrationIntensity:0.55, saturation:1.1,
+		panel = glass.createPanel({...bounds, ...glassMaterial(dpr), anchorWindow:win, capturePolicy,
 			lumaBands:bands(),
 			onLuma(bands) {
 				const sample = bands[0];

@@ -2,16 +2,16 @@
 Import-Module "$PSHOME\Modules\Microsoft.PowerShell.Utility\Microsoft.PowerShell.Utility.psd1"
 $root = Join-Path (Split-Path $PSScriptRoot) ('.tmp\monitor install ' + [guid]::NewGuid())
 $payload = Join-Path $root 'payload'
-$target = Join-Path $root 'Local\Programs\OmpSeeMonitor'
+$target = Join-Path $root 'Local\Programs\AgentMeter'
 $desktop = Join-Path $root 'Desktop'
 $history = Join-Path $root 'Roaming\omp-see-monitor\history\history.db'
 $installer = Join-Path $root 'monitor-install.ps1'
-$exe = Join-Path $target 'current\OmpSeeMonitor.exe'
+$exe = Join-Path $target 'current\AgentMeter.exe'
 function Install-Fixture {
     & $installer -InstallRoot $target -ShortcutDirectory $desktop
 }
 function Publish-Fixture($version) {
-    Set-Content -LiteralPath "$payload\OmpSeeMonitor.exe" -Value $version
+    Set-Content -LiteralPath "$payload\AgentMeter.exe" -Value $version
     $hashes = @{}
     Get-ChildItem -LiteralPath $payload -Recurse -File | ForEach-Object {
         $hashes[$_.FullName.Substring($payload.Length + 1)] = (Get-FileHash -LiteralPath $_.FullName).Hash
@@ -27,15 +27,19 @@ try {
     Set-Content "$payload\obsolete.dll" 'v1'
     Publish-Fixture 'v1'
     Install-Fixture
-    $link = (New-Object -ComObject WScript.Shell).CreateShortcut("$desktop\本地用量监控.lnk")
+    $link = (New-Object -ComObject WScript.Shell).CreateShortcut("$desktop\AgentMeter.lnk")
     if ($link.TargetPath -ne $exe -or (Get-Content $exe) -ne 'v1') { throw 'Broken installation' }
     Set-Content $history 'synthetic history'
     Remove-Item "$payload\obsolete.dll"
     Publish-Fixture 'v2'
-    Set-Content "$payload\OmpSeeMonitor.exe" 'corrupt'
+    Set-Content "$payload\AgentMeter.exe" 'corrupt'
+    # Interrupted immediately after moving the working version out of current.
+    $previous = Join-Path $target 'previous'
+    [IO.Directory]::Move("$target\current", $previous)
     $rejected = $false
     try { Install-Fixture } catch { $rejected = $true }
     if (!$rejected -or (Get-Content $exe) -ne 'v1') { throw 'Corrupt upgrade replaced working version' }
+    if (Test-Path $previous) { throw 'Interrupted upgrade was not rolled back' }
     Publish-Fixture 'v2'
     $rejected = $false
     try { & $installer -InstallRoot $target -ShortcutDirectory "$root\missing" } catch { $rejected = $true }
@@ -53,8 +57,68 @@ try {
         $release.Dispose()
     }
     if ((Get-Content $exe) -ne 'v2' -or (Test-Path "$target\current\obsolete.dll")) { throw 'Upgrade failed' }
+    [void][IO.Directory]::CreateDirectory($previous)
+    Set-Content "$previous\keep.txt" 'unrelated'
+    [IO.Directory]::Move("$target\current", "$target\saved")
+    $rejected = $false
+    try { Install-Fixture } catch { $rejected = $true }
+    if (!$rejected -or (Test-Path "$target\current") -or (Get-Content "$previous\keep.txt") -ne 'unrelated') {
+        throw 'Unmarked directory was mistaken for a recoverable installation'
+    }
+    [IO.Directory]::Move("$target\saved", "$target\current")
+    Set-Content "$previous\.omp-see-install" 'other application'
+    $rejected = $false
+    try { Install-Fixture } catch { $rejected = $true }
+    if (!$rejected -or (Get-Content "$previous\keep.txt") -ne 'unrelated' -or (Get-Content $exe) -ne 'v2') {
+        throw 'Unowned previous directory was not protected'
+    }
+    # A partial cleanup may leave only a locked file and the ownership marker.
+    Set-Content "$previous\.omp-see-install" 'OmpSeeMonitor'
+    Publish-Fixture 'v3'
+    $locked = [IO.File]::OpenRead("$previous\keep.txt")
+    try {
+        $rejected = $false
+        try { Install-Fixture } catch { $rejected = $true }
+        if (!$rejected -or (Get-Content $exe) -ne 'v2' -or (Get-Content "$previous\.omp-see-install") -ne 'OmpSeeMonitor') {
+            throw 'Failed cleanup lost the active installation or ownership marker'
+        }
+    } finally { $locked.Dispose() }
+    Remove-Item "$desktop\AgentMeter.lnk"
+    Install-Fixture
+    $link = (New-Object -ComObject WScript.Shell).CreateShortcut("$desktop\AgentMeter.lnk")
+    if ((Test-Path $previous) -or (Get-Content $exe) -ne 'v3' -or $link.TargetPath -ne $exe) {
+        throw 'Retry failed to install the new version and restore its shortcut'
+    }
     if ((Get-Content $history) -ne 'synthetic history') { throw 'History changed' }
-    Write-Output 'Sandbox installation, shortcut, rejected upgrade and history retention passed.'
+    # Upgrade an existing installation without leaving a dead link or clobbering another shortcut.
+    $legacy = Join-Path $root 'Local\Programs\OmpSeeMonitor'
+    [IO.Directory]::Move($target, $legacy)
+    [IO.File]::Move("$legacy\current\AgentMeter.exe", "$legacy\current\OmpSeeMonitor.exe")
+    $shell = New-Object -ComObject WScript.Shell
+    $oldLink = "$desktop\本地用量监控.lnk"
+    $link = $shell.CreateShortcut($oldLink)
+    $link.TargetPath = "$legacy\current\OmpSeeMonitor.exe"
+    $link.Save()
+    $savedLocal = $env:LOCALAPPDATA
+    try {
+        $env:LOCALAPPDATA = Join-Path $root 'Local'
+        $rejected = $false
+        try { & $installer -ShortcutDirectory $desktop } catch { $rejected = $true }
+        if (!$rejected -or !(Test-Path "$legacy\current\OmpSeeMonitor.exe") -or !(Test-Path $oldLink)) {
+            throw 'Conflicting AgentMeter shortcut was not protected'
+        }
+        Remove-Item "$desktop\AgentMeter.lnk"
+        & $installer -ShortcutDirectory $desktop
+        $link = $shell.CreateShortcut("$desktop\AgentMeter.lnk")
+        if ($link.TargetPath -ne "$legacy\current\AgentMeter.exe" -or !(Test-Path $link.TargetPath) -or
+            (Test-Path $oldLink) -or (Test-Path $target)) { throw 'Legacy upgrade did not switch the shortcut in place' }
+        $unrelated = $shell.CreateShortcut($oldLink)
+        $unrelated.TargetPath = "$root\another.exe"
+        $unrelated.Save()
+        & $installer -ShortcutDirectory $desktop
+        if ($shell.CreateShortcut($oldLink).TargetPath -ne "$root\another.exe") { throw 'Unrelated link changed' }
+    } finally { $env:LOCALAPPDATA = $savedLocal }
+    Write-Output 'Sandbox installation, shortcut conflict, rollback, legacy upgrade and history retention passed.'
 } finally {
     Remove-Item -LiteralPath $root -Recurse -Force
 }

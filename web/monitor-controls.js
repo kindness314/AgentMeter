@@ -1,12 +1,13 @@
-import { button, display, el, time } from './monitor-panel.js';
+import { button, display, el, outputSpeed, time } from './monitor-panel.js';
+import { tokenValue } from './token-format.js';
 
 const {monitor} = window;
 const byId = id => document.getElementById(id);
 const keys = ['monitorPeriod', 'monitorBudget', 'monitorPrices', 'monitorDashboard'];
 const dashboardKey = 'monitorDashboard';
 const widgets = { live:'实时用量', summary:'用量总计', activity:'会话状态', budget:'预算与提醒', trend:'Token 趋势', groups:'分组明细', costs:'用量与费用' };
-const standard = ['live','summary','activity','budget','trend','groups'];
-const metrics = {total:'今日 Token',health:'会话状态',rate:'实时速率',alerts:'实时提醒',budget:'月度预算',tools:'工具明细'};
+const standard = ['summary','live','activity','budget','trend','groups'];
+const metrics = {total:'今日 Token 与费用',health:'请求与会话状态',rate:'实时速率',alerts:'实时提醒',budget:'月度预算',tools:'工具明细'};
 const types = {auto:'自动', manual:'手动', upgrade:'升级前', restore:'恢复前'};
 const size = bytes => `${(bytes / 1048576).toLocaleString('zh-CN',{maximumFractionDigits:3})} MiB`;
 
@@ -80,13 +81,27 @@ export function showLive(live, active) {
 	const signature = JSON.stringify(live);
 	if (signature === lastLive) return;
 	lastLive = signature;
-	const value = (label, n) => el('div','',el('dt','',label),el('dd','',n?.toLocaleString('zh-CN') ?? '—'));
-	const line = el('dl','live-values',value('近 5 分钟 Token',live.five),value('平均 Token / 分',live.perMinute),
-		value('近 1 小时 Token',live.hour),value('近 5 分钟用量最高的工具',live.top ? display('tool',live.top) : null));
-	const costs = live.costs.map(c => `${c.currency} ${c.amount.toLocaleString('zh-CN',{maximumFractionDigits:12})}`).join(' · ');
-	section.replaceChildren(el('div','line',el('h2','','实时用量'),el('span','muted','全部工具 · 按最近 5 分钟取平均')),line,
-		el('p','muted',`近 1 小时已知 Token ${live.known} / ${live.count} 条`,
-		costs ? ` · 费用含估算 ${costs}（${live.priced} / ${live.count} 条）` : ' · 无可计费用量'));
+	if (!live.count && live.day == null && !live.alerts.length) {
+		section.replaceChildren(el('div','line',el('h2','','实时用量'),el('span','muted','全部工具 · 近 24 小时暂无已知用量')));
+		return;
+	}
+	const value = (label, content) => el('div','',el('dt','',label),el('dd','',content));
+	const day = el('button','live-day',tokenValue(live.day));
+	day.dataset.period = '24h';
+	day.title = '查看近 24 小时用量趋势';
+	day.setAttribute('aria-label', `查看近 24 小时用量趋势，${live.day == null ? '暂无已知用量' : live.day.toLocaleString('zh-CN') + ' Token'}`);
+	const output = value('近 5 分钟已知输出',live.fiveOutput == null ? '未记录' : tokenValue(live.fiveOutput));
+	output.querySelector('dd').id = 'live-output';
+	const rate = value('近 5 分钟输出/秒',outputSpeed(live.speed,live.fiveOutput));
+	rate.querySelector('dd').id = 'live-speed';
+	rate.title = live.speed == null ? '近 5 分钟缺少有效输出耗时' : '近 5 分钟有耗时的请求，按输出总量除以对应总秒数计算';
+	const line = el('dl','live-values',value('近 5 分钟',tokenValue(live.five)),value('近 5 分钟用量最高',live.top ? display('tool',live.top) : '—'),
+		output,rate,value('近 1 小时',tokenValue(live.hour)),value('近 24 小时',day));
+	const costs = live.costs.map(c => `${c.currency}\u00a0${c.amount.toLocaleString('zh-CN',{maximumSignificantDigits:12})}`).join(' · ');
+	section.replaceChildren(el('div','line',el('h2','','实时用量'),el('span','muted','全部工具 · Token')),line,
+		el('p','muted','近 5 分钟平均消耗 ',tokenValue(live.five == null ? null : live.five/300),' Token/秒'),
+		el('p','muted',`近 1 小时用量 ${live.known} / ${live.count} 条`,el('span','live-priced',`已计价 ${live.priced} / ${live.count} 条`)),
+		el('p','muted',costs ? `近 1 小时${live.priced < live.count ? '部分' : ''}费用 ${costs}（含估算）` : '近 1 小时暂无计价'));
 	if (live.alerts.length) section.append(el('p','warning',live.alerts.join(' · ')));
 }
 

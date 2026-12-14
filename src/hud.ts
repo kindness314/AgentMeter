@@ -27,7 +27,7 @@ export function launchHud(baseUrl: string): HudLaunch {
 	if (!binary) {
 		return {
 			ok: false,
-			message: "Electron is not installed; run `bun install` in the omp-dashboard plugin directory",
+			message: "Electron is not installed; run `bun install` in the AgentMeter plugin directory",
 		};
 	}
 	const main = path.join(ROOT, "desktop", "main.cjs");

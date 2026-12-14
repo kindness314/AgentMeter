@@ -1,9 +1,10 @@
 {
-	"name": "omp-dashboard",
-	"version": "0.1.0",
+	"name": "agentmeter",
+	"productName": "AgentMeter",
+	"version": "0.1.1",
 	"private": true,
 	"type": "module",
-	"description": "Floating omp HUD: live usage, models, subagents and provider catalog.",
+	"description": "AgentMeter tracks local AI agent usage, costs and session status.",
 	"omp": {
 		"extensions": ["./src/extension.ts"]
 	},

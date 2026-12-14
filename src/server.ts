@@ -27,6 +27,7 @@ import { hub, type LiveAgent, type ModelLite } from "./hub";
 import type { CollectionStatus } from "./transcript-supervisor";
 import type { TranscriptWorkerSnapshot } from "./transcript-worker";
 import { SessionRefreshBroker } from "./session-refresh-broker";
+import { issueAccess } from './dashboard-access.cjs';
 import {
 	applyAgentDisabled,
 	applyAgentModel,
@@ -252,7 +253,7 @@ function providerRows(paths: Paths) {
 	return { rows, error: config.error, file: config.file };
 }
 
-function buildFull(adapter: DashboardAdapter, paths: Paths) {
+function buildFull(adapter: DashboardAdapter, paths: Paths, readOnly: boolean) {
 	const settings = settingsSnapshot(paths);
 	const catalog = catalogSnapshot(paths);
 	const liveModels = adapter.availableModels();
@@ -275,7 +276,8 @@ function buildFull(adapter: DashboardAdapter, paths: Paths) {
 	const { sessions } = snapshot;
 	return {
 		live: liveSnapshot(adapter, paths, snapshot),
-		controls: Boolean(hub.mainId),
+		readOnly,
+		controls: !readOnly && Boolean(hub.mainId),
 		sessions,
 		byModel: sessions.byModel,
 		models: {
@@ -413,11 +415,13 @@ export async function startServer(
 	};
 
 	let server: ReturnType<typeof Bun.serve> | null = null;
+	let access: ReturnType<typeof issueAccess>;
 	let lastError: unknown = null;
 	const lastPort = options.strictPort ? base : base + 24;
 	for (let port = base; port <= lastPort; port += 1) {
 		try {
 			server = Bun.serve({
+				maxRequestBodySize: 256_000,
 				hostname: "127.0.0.1",
 				port,
 				development: false,
@@ -427,14 +431,26 @@ export async function startServer(
 					const url = new URL(req.url);
 					const portNow = self.port ?? port;
 					if (!isLoopbackHost(req, portNow)) return new Response("forbidden", { status: 403 });
-					const mutating = req.method !== "GET" && req.method !== "HEAD";
-					if (mutating && !isOwnOrigin(req, portNow)) return new Response("forbidden", { status: 403 });
+					if (!isOwnOrigin(req, portNow) || req.headers.get('sec-fetch-site') === 'cross-site') return json({ok:false},403);
+					const role = access.role(req.headers.get('authorization'));
+					if (url.pathname !== '/api/health') {
+						if (!role) return new Response('Authentication required', { status: 401, headers: {
+							'WWW-Authenticate': `Basic realm="omp-${access.realm}"`, 'Cache-Control': 'no-store',
+						} });
+						const session = url.pathname.startsWith('/api/session-refresh/');
+						if (session !== (role === 'refresh')) return json({ok:false},403);
+						if (!session && req.method !== 'GET' && req.method !== 'HEAD' &&
+							(role !== 'admin' || !req.headers.get('origin') || req.headers.get('content-type')?.split(';')[0] !== 'application/json')) {
+							return json({ok:false, message: role === 'viewer' ? '只读账号无法修改配置，请以 admin 登录' : '请求来源或格式无效'},403);
+						}
+					}
 
 					try {
 						if (url.pathname === "/api/session-refresh/events") {
-							if (req.method !== "GET") return json({ ok: false, message: "method not allowed" }, 405);
-							if (!isOwnOrigin(req, portNow)) return new Response("forbidden", { status: 403 });
-							return refreshBroker.connect(url.searchParams.get("id") ?? "", url.searchParams.get("secret") ?? "", url.searchParams.get("profile") ?? "", url.searchParams.get("label") ?? "", req.signal);
+							if (req.method !== 'POST') return json({ok:false},405);
+							const {id,secret,profile,label} = await readBody(req);
+							if (typeof id !== 'string' || typeof secret !== 'string' || typeof profile !== 'string' || typeof label !== 'string') return json({ok:false},400);
+							return refreshBroker.connect(id,secret,profile,label,req.signal);
 						}
 						if (url.pathname === "/api/session-refresh/result") {
 							if (req.method !== "POST") return json({ ok: false, message: "method not allowed" }, 405);
@@ -442,20 +458,21 @@ export async function startServer(
 							return json({ ok: accepted }, accepted ? 200 : 409);
 						}
 						if (url.pathname === "/api/health") {
+							if (req.method !== 'GET') return json({ok:false},405);
 							const current = active?.adapter ?? adapter;
 							const snapshot = current.snapshots?.();
 							const collection = current.collectionStatus?.();
 							const ageMs = snapshot ? Date.now() - snapshot.collectedAt : null;
 							const ready = !current.snapshots || (ageMs !== null && ageMs <= 15_000 && !collection?.recovering);
-							return json({ ok: true, service: "omp-dashboard", pid: process.pid, port: portNow, mode: current.mode,
-								ready, collection: { ...collection, ageMs } });
+							return json({ ok: true, service: 'omp-dashboard', pid: process.pid, port: portNow,
+								proof: access.proof(req.headers.get('x-omp-challenge')), ready, collection: { ageMs } });
 						}
 						const current = active?.adapter ?? adapter;
 						if ((url.pathname === "/api/state" || url.pathname === "/api/live") && current.snapshots && !current.snapshots()) {
 							const collection = current.collectionStatus?.();
 							return json({ ok: false, message: collection?.error ? "用量采集失败，正在恢复" : "正在汇总会话", collection }, 503);
 						}
-						if (url.pathname === "/api/state") return json(buildFull(current, paths));
+						if (url.pathname === "/api/state") return json(buildFull(current, paths, role === 'viewer'));
 						if (url.pathname === "/api/live") return json(liveSnapshot(current, paths));
 						if (url.pathname === "/api/open-sessions" && req.method === "GET") return json(await openSessionsSummary(paths));
 						if (url.pathname === "/api/session-tasks" && req.method === "GET") {
@@ -490,8 +507,8 @@ export async function startServer(
 									if (!current.snapshots || current.snapshots()) {
 										try {
 											c.enqueue(encoder.encode(`data: ${JSON.stringify({ type: "live", data: liveSnapshot(current, paths) })}\n\n`));
-										} catch (error) {
-											c.enqueue(encoder.encode(`data: ${JSON.stringify({ type: "error", message: String(error) })}\n\n`));
+										} catch {
+											c.enqueue(encoder.encode(`data: ${JSON.stringify({ type: "error", message: '无法读取用量快照' })}\n\n`));
 										}
 									}
 								},
@@ -529,6 +546,8 @@ export async function startServer(
 						if (!(await file.exists())) return new Response("not found", { status: 404 });
 						return new Response(file, {
 							headers: {
+								"Content-Security-Policy": "frame-ancestors 'none'; base-uri 'none'; object-src 'none'",
+								"X-Content-Type-Options": "nosniff",
 								"content-type": asset.endsWith(".html")
 									? "text/html; charset=utf-8"
 									: asset.endsWith(".css")
@@ -537,8 +556,8 @@ export async function startServer(
 								"cache-control": "no-store",
 							},
 						});
-					} catch (error) {
-						return json({ ok: false, message: error instanceof Error ? error.message : String(error) }, 500);
+					} catch {
+						return json({ ok: false, message: 'Dashboard request failed' }, 500);
 					}
 				},
 			});
@@ -556,6 +575,8 @@ export async function startServer(
 	}
 
 	const actualPort = server.port ?? base;
+	try { access = issueAccess(actualPort, paths.home); }
+	catch (error) { server.stop(true); throw error; }
 	void catalogSnapshot(paths);
 	void settingsSnapshot(paths);
 	const ticker = setInterval(() => {
@@ -568,18 +589,8 @@ export async function startServer(
 		}
 		try {
 			send({ type: "live", data: liveSnapshot(currentAdapter, paths) });
-		} catch (error) {
-			for (const client of clients) {
-				try {
-					client.enqueue(
-						encoder.encode(
-							`data: ${JSON.stringify({ type: "error", message: error instanceof Error ? error.message : String(error) })}\n\n`,
-						),
-					);
-				} catch {
-					clients.delete(client);
-				}
-			}
+		} catch {
+			send({ type: 'error', message: '无法读取用量快照' });
 		}
 	}, 1000);
 	ticker.unref?.();
@@ -589,6 +600,7 @@ export async function startServer(
 		url: `http://127.0.0.1:${actualPort}/`,
 		stop() {
 			clearInterval(ticker);
+			access.close();
 			refreshBroker.stop();
 			for (const client of clients) {
 				try {

@@ -1,26 +1,54 @@
 ﻿[CmdletBinding()]
 param(
-    [string]$InstallRoot = (Join-Path $env:LOCALAPPDATA 'Programs\OmpSeeMonitor'),
+    [string]$InstallRoot = (Join-Path $env:LOCALAPPDATA 'Programs\AgentMeter'),
     [string]$ShortcutDirectory = [Environment]::GetFolderPath('DesktopDirectory')
 )
 $ErrorActionPreference = 'Stop'
 Import-Module "$PSHOME\Modules\Microsoft.PowerShell.Utility\Microsoft.PowerShell.Utility.psd1"
 $payload = Join-Path $PSScriptRoot 'payload'
-$files = Get-Content -LiteralPath "$PSScriptRoot\files.json" -Raw -Encoding UTF8 | ConvertFrom-Json
+# Keep the original on-disk ownership marker across product renames.
+$marker = '.omp-see-install'
+if (!$PSBoundParameters.ContainsKey('InstallRoot') -and !(Test-Path -LiteralPath $InstallRoot)) {
+    $legacy = Join-Path $env:LOCALAPPDATA 'Programs\OmpSeeMonitor'
+    if ((Test-Path -LiteralPath "$legacy\current\$marker") -or (Test-Path -LiteralPath "$legacy\previous\$marker")) {
+        if ([IO.File]::GetAttributes($legacy) -band [IO.FileAttributes]::ReparsePoint) { throw '旧版安装目录是链接，请检查安装位置。' }
+        $InstallRoot = $legacy
+    }
+}
 $current = Join-Path $InstallRoot 'current'
 $previous = Join-Path $InstallRoot 'previous'
 $stage = Join-Path $InstallRoot ('stage-' + [guid]::NewGuid())
-$marker = '.omp-see-install'
-$upgrade = Test-Path -LiteralPath $current
-if ($upgrade -and !(Test-Path -LiteralPath "$current\$marker" -PathType Leaf)) {
-    throw "安装目录已被其他文件占用，请检查 $current"
+function Assert-InstallDirectory([string]$Directory) {
+    $stamp = Join-Path $Directory $marker
+    if (!(Test-Path -LiteralPath $Directory -PathType Container) -or
+        ([IO.File]::GetAttributes($Directory) -band [IO.FileAttributes]::ReparsePoint) -or
+        !(Test-Path -LiteralPath $stamp -PathType Leaf) -or
+        ([IO.File]::GetAttributes($stamp) -band [IO.FileAttributes]::ReparsePoint) -or
+        [IO.File]::ReadAllText($stamp).TrimEnd("`r`n".ToCharArray()) -cne 'OmpSeeMonitor') {
+        throw "安装目录已被其他文件占用，请检查 $Directory"
+    }
 }
-if (Test-Path -LiteralPath $previous) { throw "发现未清理的旧版，请先检查 $previous" }
-if ($upgrade -and (Get-Process -Name OmpSeeMonitor -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq "$current\OmpSeeMonitor.exe" })) {
-    throw '请先从系统托盘退出本地用量监控，再重新安装。'
+function Remove-InstallContents([string]$Directory) {
+    foreach ($item in (Get-ChildItem -LiteralPath $Directory -Force)) {
+        if ($Directory -eq $previous -and $item.Name -eq $marker) { continue }
+        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "旧版目录包含链接，请检查 $($item.FullName)" }
+        if ($item.PSIsContainer) {
+            Remove-InstallContents $item.FullName
+            [IO.Directory]::Delete($item.FullName)
+        } else {
+            Remove-Item -LiteralPath $item.FullName -Force
+        }
+    }
 }
-if (!$files.'OmpSeeMonitor.exe' -or !$files.'resources\app\.tmp\monitor-worker.exe') {
-    throw '安装清单不完整，请重新解压安装包。'
+function Remove-PreviousInstall {
+    Assert-InstallDirectory $previous
+    # Keep ownership verifiable if a locked file interrupts cleanup.
+    Remove-InstallContents $previous
+    Remove-Item -LiteralPath "$previous\$marker" -Force
+    try { [IO.Directory]::Delete($previous) } catch {
+        if ([IO.Directory]::Exists($previous)) { Set-Content -LiteralPath "$previous\$marker" -Value 'OmpSeeMonitor' }
+        throw
+    }
 }
 function Move-InstallDirectory([string]$Source, [string]$Destination) {
     # A recently closed Windows process may still hold an image or file mapping.
@@ -37,6 +65,37 @@ function Move-InstallDirectory([string]$Source, [string]$Destination) {
         }
     }
 }
+$upgrade = Test-Path -LiteralPath $current
+if ($upgrade) { Assert-InstallDirectory $current }
+$pendingCleanup = Test-Path -LiteralPath $previous
+if ($pendingCleanup) {
+    Assert-InstallDirectory $previous
+    if (!$upgrade) {
+        Move-InstallDirectory $previous $current
+        $upgrade = $true
+        $pendingCleanup = $false
+    }
+}
+$exe = Join-Path $current 'AgentMeter.exe'
+$legacyExe = Join-Path $current 'OmpSeeMonitor.exe'
+if ($upgrade -and (Get-Process -Name AgentMeter,OmpSeeMonitor -ErrorAction SilentlyContinue | Where-Object { $_.Path -in @($exe, $legacyExe) })) {
+    throw '请先从系统托盘退出 AgentMeter，再重新安装。'
+}
+$shell = New-Object -ComObject WScript.Shell
+$link = Join-Path $ShortcutDirectory 'AgentMeter.lnk'
+$oldLink = Join-Path $ShortcutDirectory '本地用量监控.lnk'
+if ((Test-Path -LiteralPath $link) -and (!$upgrade -or
+    ([IO.File]::GetAttributes($link) -band [IO.FileAttributes]::ReparsePoint) -or
+    $shell.CreateShortcut($link).TargetPath -notin @($exe, $legacyExe))) {
+    throw 'AgentMeter 快捷方式已被其他程序使用，请先改名。'
+}
+$replaceOldLink = $upgrade -and (Test-Path -LiteralPath $oldLink -PathType Leaf) -and
+    !([IO.File]::GetAttributes($oldLink) -band [IO.FileAttributes]::ReparsePoint) -and
+    $shell.CreateShortcut($oldLink).TargetPath -eq $legacyExe
+$files = Get-Content -LiteralPath "$PSScriptRoot\files.json" -Raw -Encoding UTF8 | ConvertFrom-Json
+if (!$files.'AgentMeter.exe' -or !$files.'resources\app\.tmp\monitor-worker.exe') {
+    throw '安装清单不完整，请重新解压安装包。'
+}
 [void][IO.Directory]::CreateDirectory($stage)
 try {
     foreach ($entry in $files.PSObject.Properties) {
@@ -48,13 +107,20 @@ try {
         if ((Get-FileHash -LiteralPath $dest).Hash -ne $entry.Value) { throw "安装文件校验失败 $name" }
     }
     Set-Content -LiteralPath "$stage\$marker" -Value 'OmpSeeMonitor'
+    if ($pendingCleanup) {
+        if ((!(Test-Path -LiteralPath $exe -PathType Leaf) -and !(Test-Path -LiteralPath $legacyExe -PathType Leaf)) -or
+            !(Test-Path -LiteralPath "$current\resources\app\.tmp\monitor-worker.exe" -PathType Leaf)) {
+            throw "当前版本不完整，已保留旧版，请检查 $previous"
+        }
+        Remove-PreviousInstall
+    }
     if ($upgrade) { Move-InstallDirectory $current $previous }
     $activated = $false
     try {
         Move-InstallDirectory $stage $current
         $activated = $true
-        $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path $ShortcutDirectory '本地用量监控.lnk'))
-        $shortcut.TargetPath = Join-Path $current 'OmpSeeMonitor.exe'
+        $shortcut = $shell.CreateShortcut($link)
+        $shortcut.TargetPath = $exe
         $shortcut.WorkingDirectory = $InstallRoot
         $shortcut.Arguments = ''
         $shortcut.Save()
@@ -63,8 +129,13 @@ try {
         if ($upgrade) { Move-InstallDirectory $previous $current }
         throw
     }
-    if ($upgrade) { Remove-Item -LiteralPath $previous -Recurse -Force }
-    Write-Host '安装成功。请双击桌面的“本地用量监控”启动。'
+    if ($upgrade) {
+        try { Remove-PreviousInstall } catch {
+            Write-Warning "新版已安装，旧版暂时无法清理。请关闭占用文件的程序后重新安装以重试清理。$($_.Exception.Message)"
+        }
+    }
+    if ($replaceOldLink) { Remove-Item -LiteralPath $oldLink -ErrorAction Continue }
+    Write-Host '安装成功。请双击桌面的 AgentMeter 启动。'
 } finally {
     if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
 }

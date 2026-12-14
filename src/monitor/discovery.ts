@@ -16,6 +16,7 @@ export interface Reader {
 }
 
 export interface Catalog {
+	home?: string;
 	readers: Reader[];
 	defaults(): Promise<Registration[]>;
 }
@@ -33,6 +34,7 @@ export function discover(home: string): Catalog {
 		}
 	}
 	return {
+		home,
 		readers: [{ ...lines, incremental: true }, documents, databases],
 		async defaults() {
 			const profiles = join(home, ".omp", "profiles");

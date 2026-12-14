@@ -2,13 +2,15 @@ import { Database, type SQLQueryBindings, type Statement } from "bun:sqlite";
 import { dimensions, measures, type Batch, type StreamKey, type UsageEvent } from "./events";
 import { win32 } from "node:path";
 import { liveUsage, type LiveConfig } from './live';
+import { failedUsage } from './attempts';
+import { range } from '../../web/analytics.js';
 
 const fields = ["time", "kind", ...dimensions, ...measures] as const;
 const streamArgs = (s: StreamKey) => [s.tool, s.instance, s.stream, s.generation] as const;
 
 export type Checkpoint = { stamp: string; offset: number; generation: number; anchor: string };
 export type Registration = { tool: string; instance: string; root: string };
-export type HistoryRow = UsageEvent & Pick<StreamKey, "tool" | "instance">;
+export type HistoryRow = UsageEvent & Pick<StreamKey, "tool" | "instance"> & {failedUsage?:number};
 type TimeRange = { from: number; to: number };
 
 function sameRanges(a?: TimeRange[], b?: TimeRange[]) {
@@ -25,6 +27,9 @@ export interface History {
 	recordMany(files: Parameters<History['record']>[], fail: (error: unknown) => void): boolean;
 	markSuccess(source: Registration, time: number): void;
 }
+
+const stateKinds = "'active','waiting','completed','exited','failed','unknown'";
+const newestState = 'time DESC,coalesce(stateOrder,0) DESC,id DESC';
 
 // Derived v4 data. Triggers also cover corrections, savepoint rollbacks and older writers.
 // Keep zero separate from unknown and discard the saved day on any event change.
@@ -57,31 +62,45 @@ function prepareSummary(db: Database) {
 
 // The HUD needs per-tool totals and prior state for today's sessions, never the full event stream.
 function prepareOverview(prepare: <T, P extends SQLQueryBindings[]>(sql: string) => Statement<T, P>) {
-	const counts = ['count','known','errorCount','sessions','children','unknownSessions','active','failed'] as const;
-	const usage = ['total','input','output'] as const;
+	const counts = ['count','known','requests','errorCount','sessions','children','unknownSessions','active','waiting','failed','exited','exitedMain','exitedChildren'] as const;
+	const usage = ['total','input','output','cacheRead','cacheWrite'] as const;
 	type Metrics = Record<typeof counts[number], number> & Record<typeof usage[number], number | null>;
 	type Key = [string,string,string];
-	type Daily = Pick<Metrics,'count'|'known'|'errorCount'|typeof usage[number]> & {
+	type Daily = Pick<Metrics,'count'|'known'|'requests'|'errorCount'|typeof usage[number]> & {
 		tool:string; instance:string; session:string; first:number; role:number; state:string|null;
 	};
 	const query = (scope: string) => `
-		WITH daily AS (
+		WITH prior AS (
+			SELECT tool,instance,session,max(time) AS lastWait FROM events INDEXED BY pending_sessions
+			WHERE kind='waiting' AND time<?1 ${scope} GROUP BY tool,instance,session
+		), daily AS (
 			SELECT tool, instance, session, min(time) AS first,
 				count(*) FILTER (WHERE kind='usage') AS count,
 				count(total) FILTER (WHERE kind='usage') AS known,
 				count(*) FILTER (WHERE kind='error') AS errorCount,
+				count(*) FILTER (WHERE kind IN ('usage','error') AND NOT (${failedUsage})) AS requests,
 				sum(total) FILTER (WHERE kind='usage') AS total,
 				sum(input) FILTER (WHERE kind='usage') AS input,
-				sum(output) FILTER (WHERE kind='usage') AS output
+				sum(output) FILTER (WHERE kind='usage') AS output,
+				sum(cacheRead) FILTER (WHERE kind='usage') AS cacheRead,
+				sum(cacheWrite) FILTER (WHERE kind='usage') AS cacheWrite
 			FROM events WHERE time>=?1 AND time<?2 ${scope} GROUP BY tool,instance,session
+			UNION ALL
+			-- Carry a pending decision past midnight without importing yesterday's metrics.
+			SELECT tool,instance,session,lastWait,0,0,0,0,NULL,NULL,NULL,NULL,NULL FROM prior w
+			WHERE NOT EXISTS (SELECT 1 FROM events e WHERE e.tool=w.tool AND e.instance=w.instance AND e.session=w.session
+				AND e.time>w.lastWait AND e.time<?2 AND (e.time>=?1 OR e.kind IN ('active','completed','exited','failed','unknown')))
 		)
 		SELECT d.*,
 				(SELECT max(CASE WHEN origin='child' THEN 3 WHEN origin='main' THEN 2
 					WHEN parent IS NOT NULL THEN 1 ELSE 0 END) FROM events e
 					WHERE e.tool=d.tool AND e.instance=d.instance AND e.session=d.session AND e.time<?2) AS role,
-				(SELECT kind FROM events e WHERE e.tool=d.tool AND e.instance=d.instance AND e.session=d.session
-					AND e.time<?2 AND kind IN ('active','waiting','completed','exited','failed','unknown')
-					ORDER BY time DESC,id DESC LIMIT 1) AS state
+				(SELECT CASE WHEN (kind='exited' OR (kind='waiting' AND e.tool='dsh')) AND EXISTS (SELECT 1 FROM events u
+						WHERE u.tool=e.tool AND u.instance=e.instance AND u.session=e.session AND u.kind='usage' AND u.time>e.time AND u.time<?2)
+					THEN 'unknown' ELSE kind END
+					FROM events e WHERE e.tool=d.tool AND e.instance=d.instance AND e.session=d.session
+					AND e.time<?2 AND kind IN (${stateKinds})
+					ORDER BY ${newestState} LIMIT 1) AS state
 		FROM daily d`;
 	const all = prepare<Daily,[number,number]>(query(''));
 	const one = prepare<Daily,[number,number,...Key]>(query('AND tool=?3 AND instance=?4 AND session=?5'));
@@ -101,16 +120,20 @@ function prepareOverview(prepare: <T, P extends SQLQueryBindings[]>(sql: string)
 		for (const [id,key] of cache.dirty) {
 			const row = one.get(from,to,...key);
 			if (row) cache.sessions.set(id,row);
+			else cache.sessions.delete(id);
 		}
 		cache.dirty.clear();
 		yield* cache.sessions.values();
 		if (cache.sessions.size > limit) cache = undefined;
 	}
-	const empty = (): Metrics => ({count:0,known:0,errorCount:0,sessions:0,children:0,unknownSessions:0,active:0,failed:0,
-		total:null,input:null,output:null});
+	const empty = (): Metrics => ({count:0,known:0,requests:0,errorCount:0,sessions:0,children:0,unknownSessions:0,active:0,failed:0,
+		waiting:0,exited:0,exitedMain:0,exitedChildren:0,total:null,input:null,output:null,cacheRead:null,cacheWrite:null});
 	function read(from:number,to:number) {
 		const tools = new Map<string,{first:number; stats:Metrics & {key:string}}>();
+		const pending: Key[] = [];
+		const carried: number[] = [];
 		for (const row of sessions(from,to)) {
+			if (row.first < from && row.state !== 'waiting') continue;
 			let group = tools.get(row.tool);
 			if (!group) {
 				group = {first:row.first,stats:{key:row.tool,...empty()}};
@@ -118,11 +141,23 @@ function prepareOverview(prepare: <T, P extends SQLQueryBindings[]>(sql: string)
 			}
 			group.first = Math.min(group.first,row.first);
 			const stats = group.stats;
+			if (row.state === 'waiting') {
+				stats.waiting++;
+				if (row.first < from) carried.push(pending.length);
+				pending.push([row.tool,row.instance,row.session]);
+			}
+			if (row.first < from) continue;
 			stats.count += row.count;
+			stats.requests += row.requests;
 			stats.known += row.known;
 			stats.errorCount += row.errorCount;
 			stats[row.role === 2 ? 'sessions' : row.role === 0 ? 'unknownSessions' : 'children']++;
 			if (row.state === 'active' || row.state === 'failed') stats[row.state]++;
+			if (row.state === 'exited') {
+				stats.exited++;
+				if (row.role === 2) stats.exitedMain++;
+				else if (row.role !== 0) stats.exitedChildren++;
+			}
 			for (const key of usage) if (row[key] != null) stats[key] = (stats[key] ?? 0) + row[key];
 		}
 		const groups = [...tools.values()].sort((a,b) => a.first-b.first || (a.stats.key < b.stats.key ? -1 : 1)).map(g => g.stats);
@@ -131,16 +166,16 @@ function prepareOverview(prepare: <T, P extends SQLQueryBindings[]>(sql: string)
 			for (const key of counts) totals[key] += group[key];
 			for (const key of usage) if (group[key] != null) totals[key] = (totals[key] ?? 0) + group[key];
 		}
-		return {groups,totals};
+		return {groups,totals,pending,carried};
 	}
 	return {
 		read,
-		insert({tool,instance}: StreamKey, {session,time}: UsageEvent) {
+		insert({tool,instance}: StreamKey, {session,time,kind}: UsageEvent) {
 			if (!cache || time >= cache.to) return;
 			const key: Key = [tool,instance,session];
 			const id = JSON.stringify(key);
 			// Late pre-period evidence can change a visible session's role and status.
-			if (time < cache.from && !cache.sessions.has(id)) return;
+			if (time < cache.from && kind !== 'waiting' && !cache.sessions.has(id)) return;
 			cache.dirty.set(id,key);
 			if (cache.dirty.size > 256) cache = undefined;
 		},
@@ -166,7 +201,7 @@ export function openHistory(path: string) {
 	}
 	try {
 		const version = prepare<{ user_version: number }, []>("PRAGMA user_version").get()!.user_version;
-		if (version > 4) throw new Error("Unsupported history version");
+		if (version > 5) throw new Error("Unsupported history version");
 		if (version === 0) db.transaction(() => db.exec(`
 			CREATE TABLE events (
 				tool TEXT NOT NULL, instance TEXT NOT NULL, session TEXT NOT NULL, id TEXT NOT NULL,
@@ -202,6 +237,30 @@ export function openHistory(path: string) {
 		`))();
 		// Summary triggers inside file savepoints use temporary statement journals.
 		// Keep those in memory on this connection, while commits still use durable WAL.
+		if (version < 5) db.transaction(() => {
+			if (!db.query("SELECT 1 FROM pragma_table_info('events') WHERE name='stateOrder'").get())
+				db.exec('ALTER TABLE events ADD COLUMN stateOrder INTEGER');
+			db.exec('PRAGMA user_version=5');
+		})();
+		const createWaiting = `CREATE TABLE IF NOT EXISTS waiting_files (
+			tool TEXT,instance TEXT,session TEXT,id TEXT,stream TEXT NOT NULL,
+			PRIMARY KEY(tool,instance,session,id,stream)) STRICT, WITHOUT ROWID`;
+		if (db.query("SELECT 1 FROM pragma_table_info('waiting_files') WHERE name='stream' AND pk=0").get()) {
+			db.transaction(() => db.exec(`ALTER TABLE waiting_files RENAME TO old_waiting_files;
+				${createWaiting};
+				INSERT INTO waiting_files SELECT * FROM old_waiting_files;
+				DROP TABLE old_waiting_files`))();
+		} else db.exec(createWaiting);
+		db.exec("CREATE INDEX IF NOT EXISTS dsh_failures ON events(instance,session,request,attempt) WHERE tool='dsh' AND kind='error'");
+		const rememberWait = prepare(`INSERT OR IGNORE INTO waiting_files VALUES (?,?,?,?,?)`);
+		db.exec("CREATE INDEX IF NOT EXISTS pending_sessions ON events(tool,instance,session,time) WHERE kind='waiting'");
+		const waitingFiles = prepare<{tool:string;instance:string;session:string;stream:string;time:number},[]>(`
+			SELECT e.tool,e.instance,e.session,coalesce(w.stream,'') AS stream,e.time FROM events e INDEXED BY pending_sessions
+			LEFT JOIN waiting_files w USING(tool,instance,session,id) WHERE e.kind='waiting' AND e.id=(
+				SELECT id FROM events s WHERE s.tool=e.tool AND s.instance=e.instance AND s.session=e.session
+				AND kind IN (${stateKinds}) ORDER BY ${newestState} LIMIT 1)
+			AND (e.tool<>'dsh' OR NOT EXISTS (SELECT 1 FROM events u WHERE u.tool=e.tool AND u.instance=e.instance
+				AND u.session=e.session AND u.kind='usage' AND u.time>e.time))`);
 		db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA temp_store=MEMORY;");
 		db.exec("CREATE INDEX IF NOT EXISTS events_by_time ON events(time)");
 		prepareSummary(db);
@@ -210,6 +269,12 @@ export function openHistory(path: string) {
 			PRIMARY KEY(instance,stream)) STRICT, WITHOUT ROWID`);
 		const logSessions = prepare<{stream:string,session:string},[string]>("SELECT stream,session FROM omp_log_sessions WHERE instance=?");
 		const rememberLog = prepare("INSERT OR REPLACE INTO omp_log_sessions VALUES (?,?,?)");
+		// Only transcript batches contribute. A header-only log has no cutoff yet.
+		db.exec(`CREATE TABLE IF NOT EXISTS omp_log_bounds (instance TEXT, session TEXT, first_time INTEGER,
+			PRIMARY KEY(instance,session)) STRICT, WITHOUT ROWID`);
+		const bound = prepare(`INSERT INTO omp_log_bounds VALUES (?,?,?) ON CONFLICT DO UPDATE
+			SET first_time=excluded.first_time WHERE excluded.first_time IS NOT NULL
+			AND (first_time IS NULL OR excluded.first_time<first_time)`);
 		// Only explicitly superseded usage has a marker. Older copies can reappear after restart.
 		const superseded = prepare<{revision:number}, [string,string,string,string]>(
 			"SELECT revision FROM superseded_usage WHERE tool=? AND instance=? AND session=? AND id=?");
@@ -233,6 +298,8 @@ export function openHistory(path: string) {
 		const advance = prepare("INSERT OR REPLACE INTO positions VALUES (?,?,?,?,?)");
 		type SessionKey = [tool: string, instance: string, session: string];
 		type EventKey = [...SessionKey, id: string];
+		const projection = `SELECT *,nullif(${failedUsage},0) AS failedUsage FROM events`;
+		const projectedEvent = prepare<HistoryRow, EventKey>(projection + ' WHERE tool=? AND instance=? AND session=? AND id=?');
 		const lookup = prepare<HistoryRow, EventKey>(
 			"SELECT * FROM events WHERE tool=? AND instance=? AND session=? AND id=?");
 		const event = (s: StreamKey, session: string, id: string) => lookup.get(s.tool, s.instance, session, id);
@@ -323,15 +390,44 @@ export function openHistory(path: string) {
 			return { cursor: ++billingSequence, append: !!prior, nextAt: nextCharge.get(to)!.time,
 				rows: chargeRows(prior?.to ?? from, to, prior?.late) };
 		}
-		const recent = prepare<Omit<HistoryRow,'id'>,[number,number]>(`SELECT ${chargeColumns},instance,session,total
+		const recent = prepare<Omit<HistoryRow,'id'>,[number,number]>(`SELECT ${chargeColumns},instance,session,total,durationMs,${failedUsage} AS failedUsage
 			FROM events INDEXED BY events_by_time WHERE time>? AND time<=? AND kind IN ('usage','error')`);
 		const upcoming = prepare<{time:number|null},[number]>(`SELECT min(time) AS time FROM events INDEXED BY events_by_time
 			WHERE time>? AND kind IN ('usage','error')`);
-		let pulse: (ReturnType<typeof liveUsage> & {asOf:number; config:LiveConfig}) | undefined;
+		// Slide the day window using only rows entering and leaving it. Keep the
+		// hourly pricing and alert calculations independent of this token total.
+		const dayMs = 86400000;
+		const dayUsage = prepare<{known:number; tokens:number},[number,number]>(`SELECT count(*) AS known,coalesce(sum(total),0) AS tokens
+			FROM events INDEXED BY events_by_time WHERE time>? AND time<=? AND kind='usage' AND total IS NOT NULL`);
+		const oldestUsage = prepare<{time:number},[number,number]>(`SELECT time FROM events INDEXED BY events_by_time
+			WHERE time>? AND time<=? AND kind='usage' AND total IS NOT NULL ORDER BY time LIMIT 1`);
+		let windowDay: {at:number; known:number; tokens:number; expires:number} | undefined;
+		function rollingDay(now:number) {
+			const start = now - dayMs;
+			if (!windowDay || now < windowDay.at || windowDay.at <= start) {
+				windowDay = {at:now,...dayUsage.get(start,now)!,expires:Infinity};
+			} else if (now > windowDay.at) {
+				const arrivals = dayUsage.get(windowDay.at,now)!;
+				windowDay.known += arrivals.known;
+				windowDay.tokens += arrivals.tokens;
+				if (now >= windowDay.expires) {
+					const expired = dayUsage.get(windowDay.at-dayMs,start)!;
+					windowDay.known -= expired.known;
+					windowDay.tokens -= expired.tokens;
+					windowDay.expires = Infinity;
+				}
+				windowDay.at = now;
+			}
+			if (windowDay.known && windowDay.expires === Infinity) windowDay.expires = oldestUsage.get(start,now)!.time + dayMs;
+			return windowDay;
+		}
+		let pulse: {data:ReturnType<typeof liveUsage>['data'] & {day:number|null}; next:number; asOf:number; config:LiveConfig} | undefined;
 		function live(now: number, config: LiveConfig) {
 			if (pulse && pulse.config === config && now >= pulse.asOf && now < pulse.next) return pulse.data;
 			const reading = liveUsage(recent.iterate(now - 3600000, now), now, config);
-			pulse = { ...reading, asOf:now, config, next:Math.min(reading.next, upcoming.get(now)!.time ?? Infinity) };
+			const day = rollingDay(now);
+			pulse = { data:{...reading.data, day:day.known ? day.tokens : null}, asOf:now, config,
+				next:Math.min(reading.next, day.expires, upcoming.get(now)!.time ?? Infinity) };
 			return pulse.data;
 		}
 		const overview = prepareOverview(prepare);
@@ -339,7 +435,7 @@ export function openHistory(path: string) {
 		const savedDay = prepare<{revision:number;day:string|null;data_version:number},[number,number]>(
 			`SELECT revision, CASE WHEN day_from=? AND day_to=? THEN day END AS day, data_version
 			 FROM usage_summary, pragma_data_version`);
-		const saveDay = prepare('UPDATE usage_summary SET day_from=?, day_to=?, day=? WHERE id=1 AND revision=?');
+		const saveDay = prepare("UPDATE usage_summary SET day_from=?, day_to=?, day=json_set(?, '$.recoveryVersion', 1) WHERE id=1 AND revision=?");
 		let pendingDay: (TimeRange & {revision:number; day:string}) | undefined;
 		let dataVersion: number | undefined;
 		function readOverview(from:number,to:number): ReturnType<typeof overview.read> {
@@ -350,8 +446,12 @@ export function openHistory(path: string) {
 				dataVersion = data_version;
 			}
 			if (day) {
-				pendingDay = undefined;
-				return JSON.parse(day);
+				const saved = JSON.parse(day);
+				if (saved.recoveryVersion === 1 && saved.pending !== undefined && saved.totals.cacheWrite !== undefined && saved.totals.requests !== undefined) {
+					delete saved.recoveryVersion;
+					pendingDay = undefined;
+					return saved;
+				}
 			}
 			if (pendingDay?.revision === revision && pendingDay.from === from && pendingDay.to === to) {
 				return JSON.parse(pendingDay.day);
@@ -364,11 +464,21 @@ export function openHistory(path: string) {
 		function invalidate() {
 			overview.clear();
 			pulse = undefined;
+			windowDay = undefined;
 			billing = undefined;
 			additions = undefined;
 			selection = undefined;
 			pendingDay = undefined;
 		}
+		const discardCodexDuplicate = prepare("DELETE FROM events WHERE tool='codex' AND instance=? AND session=? AND id=? AND kind='usage'");
+		const correctCompaction = prepare("UPDATE events SET request=? WHERE tool='dsh' AND instance=? AND session=? AND id=?");
+		// A failure can reclassify a usage that was already included in an archived day.
+		// Advance revision without advancing count so digest readers detect the correction.
+		const reclassify = prepare(`UPDATE usage_summary SET revision=revision+1 WHERE id=1 AND EXISTS (
+			SELECT 1 FROM events WHERE tool='dsh' AND instance=? AND session=? AND kind='usage' AND time<?
+			AND ((request=? AND attempt=?) OR ((request IS NULL OR attempt IS NULL) AND id=?)))`);
+		const correctCodex = prepare(`UPDATE events SET input=?,output=?,cacheRead=?,cacheWrite=?,total=?
+			WHERE tool='codex' AND instance=? AND session=? AND id=?`);
 		function writeEvents(s: StreamKey, batch: Batch, allowEnrichment = false) {
 			// Both cursor advances and stamp-only replacements pass here. A rollback leaves a cache miss.
 			checkpoints.delete(s.stream);
@@ -383,6 +493,9 @@ export function openHistory(path: string) {
 			for (const row of batch.events) {
 				if (index && row.kind === 'usage' && inherited(s.instance,row,event(s,row.session,'session'))) continue;
 				let revised = false;
+				const openMessage = allowEnrichment && s.tool === 'opencode' && row.revision != null;
+				if (openMessage && !row.revision && superseded.get(s.tool,s.instance,row.session,row.id)) continue;
+				if (openMessage && row.revision) revised = !!retire.run(s.tool,s.instance,row.session,row.id,0).changes;
 				if (allowEnrichment && row.kind === 'usage' && (s.tool === 'gemini' || s.tool === 'dsh')) {
 					const prior = superseded.get(s.tool,s.instance,row.session,row.id);
 					if (prior && (row.revision ?? 0) <= prior.revision) continue;
@@ -390,7 +503,20 @@ export function openHistory(path: string) {
 						revised = !!retire.run(s.tool,s.instance,row.session,row.id,row.revision-1).changes;
 					}
 				}
+				if (row.kind === 'waiting' && rememberWait.run(s.tool,s.instance,row.session,row.id,s.stream).changes) changed = true;
 				const values = fields.map(k => row[k] ?? null);
+				// A later explicit confirmation was a distinct usage in v4. Remove only
+				// the verified old row when the replacement is already in this session.
+				if (s.tool === 'codex' && row.codexDuplicateOf) {
+					const old = event(s,row.session,row.id);
+					if (allowEnrichment && old && row.id !== row.codexDuplicateOf &&
+						fields.every((key,i) => old[key] === values[i]) && event(s,row.session,row.codexDuplicateOf)?.kind === 'usage') {
+						discardCodexDuplicate.run(s.instance,row.session,row.id);
+						invalidate();
+						changed = true;
+					}
+					continue;
+				}
 				// A final dsh message may follow a provisional attempt in a later scan. Only retire
 				// IDs the same source explicitly folded into this request and attempt, in this transaction.
 				if (allowEnrichment && s.tool === 'dsh' && row.replaces && row.request && row.attempt != null) {
@@ -420,7 +546,20 @@ export function openHistory(path: string) {
 				}
 				if (batch.from === current && insert.run(s.tool, s.instance, row.session, row.id, ...values).changes) {
 					if (index && row.kind === "usage") remember.run(s.instance,row.session,row.time,row.id);
-					queueAddition(s,row);
+					// Late failure evidence changes the classification of an earlier usage.
+					if (s.tool === 'dsh' && row.kind === 'error') {
+						reclassify.run(s.instance,row.session,row.time,row.request ?? null,row.attempt ?? null,row.id.replace(/^error:/,'usage:'));
+						additions = undefined;
+						selection = undefined;
+						pulse = undefined;
+						overview.clear();
+					} else queueAddition(s,row);
+					if (windowDay && row.kind === 'usage' && row.total != null && row.time <= windowDay.at && row.time > windowDay.at-dayMs) {
+						windowDay.known++;
+						windowDay.tokens += row.total;
+						windowDay.expires = Math.min(windowDay.expires,row.time+dayMs);
+						pulse = undefined;
+					}
 					if (pulse && row.time > pulse.asOf - 3600000 && (row.kind === 'usage' || row.kind === 'error')) {
 						if (row.time <= pulse.asOf) pulse = undefined;
 						else pulse.next = Math.min(pulse.next, row.time);
@@ -435,12 +574,44 @@ export function openHistory(path: string) {
 					continue;
 				}
 				const old = event(s, row.session, row.id);
-				if (revised && old?.kind === 'usage' && old.request === row.request) {
+				if (allowEnrichment && s.tool === 'dsh' && old?.request && row.request === `compaction:${row.id.split(':')[1]}:${old.request}` &&
+					fields.every((key,i) => key === 'request' || old[key] === values[i])) {
+					correctCompaction.run(row.request,s.instance,row.session,row.id);
+					invalidate();
+					changed = true;
+					continue;
+				}
+				if (allowEnrichment && old && row.stateOrder != null) {
+					// Replaying a copied archive can change offsets but not the original relative order.
+					if (old.stateOrder != null) values[fields.indexOf('stateOrder')] = old.stateOrder;
+					if (old.kind === 'active' && old.stateOrder == null && row.kind === 'waiting' && row.time === old.time) {
+						settle.run(...values,s.tool,s.instance,row.session,row.id);
+						invalidate();
+						changed = true;
+						continue;
+					}
+				}
+				// A legacy record without a completion time can still carry useful token counts.
+				// Accept changes only for the same in-flight request. A terminal snapshot locks it.
+				const update = openMessage ? old?.time === row.time && old.durationMs == null && (!row.revision || revised) : revised;
+				if (update && old?.kind === 'usage' && old.request === row.request) {
 					if (fields.some((k,i) => values[i] != null && old[k] !== values[i])) {
 						settle.run(...values,s.tool,s.instance,row.session,row.id);
 						invalidate();
 						changed = true;
 					}
+					continue;
+				}
+				// A v4 step can span several v7 steps. Require the exact old snapshot,
+				// including dimensions, before replacing any measured values (even with NULL).
+				const legacy = row.codexLegacy;
+				if (allowEnrichment && s.tool === 'codex' && row.kind === 'usage' && old && legacy &&
+					fields.every((k,i) => old[k] === (k === 'input' || k === 'output' || k === 'cacheRead' || k === 'cacheWrite' || k === 'total'
+						? legacy[k] ?? null : values[i])) && fields.some((k,i) => old[k] !== values[i])) {
+					correctCodex.run(row.input ?? null,row.output ?? null,row.cacheRead ?? null,row.cacheWrite ?? null,row.total ?? null,
+						s.instance,row.session,row.id);
+					invalidate();
+					changed = true;
 					continue;
 				}
 				// Earlier Codex readers treated every turn completion as successful.
@@ -497,9 +668,17 @@ export function openHistory(path: string) {
 		const save = prepare("INSERT OR REPLACE INTO checkpoints VALUES (?,?,?,?,?,?)");
 		const saveBatch = db.transaction((s: StreamKey, batch: Batch, stamp: string, anchor: string) => {
 			const changed = writeEvents(s, batch, true);
-			if (s.tool === 'omp' && batch.from === 0 && /\.jsonl(?:\.gz)?$/i.test(s.stream)) {
-				const header = batch.events.find(row => row.kind === 'session' && row.id === 'session');
-				if (header) rememberLog.run(s.instance,win32.normalize(s.stream).toLowerCase(),header.session);
+			if (s.tool === 'omp' && /\.jsonl(?:\.gz)?$/i.test(s.stream)) {
+				const times = new Map<string,number|null>();
+				for (const row of batch.events) {
+					if (row.kind === 'session' && row.id === 'session') {
+						if (!batch.from) rememberLog.run(s.instance,win32.normalize(s.stream).toLowerCase(),row.session);
+						if (!times.has(row.session)) times.set(row.session,null);
+					} else if (row.kind === 'usage' || row.kind === 'error') {
+						if (row.time < (times.get(row.session) ?? Infinity)) times.set(row.session,row.time);
+					}
+				}
+				for (const [session,time] of times) bound.run(s.instance,session,time);
 			}
 			save.run(...streamArgs(s), stamp, anchor);
 			db.run("DELETE FROM positions WHERE tool=? AND instance=? AND stream=? AND generation<>?", streamArgs(s));
@@ -517,9 +696,11 @@ export function openHistory(path: string) {
 			}
 			return changed;
 		});
-		const earliest = prepare<{ time: number | null }, [string, string, string]>(
-			"SELECT min(time) AS time FROM events WHERE tool=? AND instance=? AND session=? AND kind IN ('usage','error')");
-		const rows = prepare<HistoryRow, []>("SELECT * FROM events ORDER BY tool,instance,session,id");
+		// Older installations may no longer have the transcript to replay. Keep their conservative boundary.
+		const earliest = prepare<{ time: number | null }, [string, string, string]>(`
+			SELECT first_time AS time FROM omp_log_bounds WHERE instance=?2 AND session=?3
+			UNION ALL SELECT min(time) FROM events WHERE tool=?1 AND instance=?2 AND session=?3 AND kind IN ('usage','error') LIMIT 1`);
+		const rows = prepare<HistoryRow, []>(projection + " ORDER BY tool,instance,session,id");
 		// Scan each time span separately, sorting only the session keys. The primary key
 		// then streams all evidence and detail rows for a session in their original order.
 		type Session = Pick<HistoryRow, "tool" | "instance" | "session">;
@@ -529,7 +710,7 @@ export function openHistory(path: string) {
 			SELECT tool,instance,session FROM events INDEXED BY events_by_time WHERE time>=? AND time<?
 			ORDER BY tool,instance,session`);
 		const sessionRows = prepare<HistoryRow, SessionKey>(
-			"SELECT * FROM events WHERE tool=? AND instance=? AND session=? ORDER BY id");
+			projection + " WHERE tool=? AND instance=? AND session=? ORDER BY id");
 		function selectSessions(ranges: TimeRange[]) {
 			const [current,compare] = ranges;
 			const firstCursor = new Map<string,number>();
@@ -546,9 +727,20 @@ export function openHistory(path: string) {
 		function* readKeys(keys: (EventKey | SessionKey)[]) {
 			for (const key of keys) {
 				if (key.length === 3) yield* sessionRows.iterate(...key);
-				else yield lookup.get(...key)!;
+				else yield projectedEvent.get(...key)!;
 			}
 		}
+		// Pin both views to the same SQLite read transaction and local day. No renderer or billing cursor moves.
+		const usageVersion = prepare<{revision:number},[]>('SELECT revision FROM usage_summary WHERE id=1');
+		let cached: (TimeRange & {revision:number} & ReturnType<typeof readOverview>) | undefined;
+		const today = db.transaction((generatedAt:number, config:LiveConfig, importing:boolean) => {
+			const {from,to} = range('today',generatedAt);
+			const {revision} = usageVersion.get()!;
+			if (!cached || cached.revision !== revision || cached.from !== from || cached.to !== to) {
+				cached = {from,to,revision,...readOverview(from,to)};
+			}
+			return {generatedAt, overview:cached, live:importing ? undefined : live(generatedAt,config)};
+		});
 		const roots = prepare<Registration, []>("SELECT * FROM roots");
 		const success = prepare<{ time: number }, [string, string]>("SELECT time FROM successes WHERE tool=? AND instance=?");
 		return {
@@ -581,7 +773,8 @@ export function openHistory(path: string) {
 				selection = undefined;
 				return {cursor,append:false,rows:ranges ? readKeys(selectSessions(ranges)) : rows.iterate()};
 			},
-			overview: readOverview, charges, live,
+			overview: readOverview, charges, live, today,
+			waitingFiles: () => waitingFiles.all(),
 			firstUsage: (s: StreamKey, session: string) => earliest.get(s.tool, s.instance, session)!.time,
 			checkpoint({tool,instance,stream}: StreamKey) {
 				const cached = checkpoints.get(stream);

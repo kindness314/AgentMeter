@@ -6,7 +6,7 @@ $release = Join-Path $root '.tmp\release'
 $dist = Join-Path $root 'node_modules\electron\dist'
 $version = (Get-Content -LiteralPath "$root\package.json" -Raw -Encoding UTF8 | ConvertFrom-Json).version
 if ($version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+([-+][a-zA-Z0-9.+-]+)?$') { throw 'Invalid release version' }
-$archive = Join-Path $release "OmpSeeMonitor-$version-win-x64.zip"
+$archive = Join-Path $release "AgentMeter-$version-win-x64.zip"
 $stage = Join-Path $release ('package-' + [guid]::NewGuid())
 $payload = Join-Path $stage 'payload'
 $app = Join-Path $payload 'resources\app'
@@ -16,11 +16,11 @@ $runtime = @(
     'snapshot_blob.bin', 'v8_context_snapshot.bin', 'version', 'vk_swiftshader.dll',
     'vk_swiftshader_icd.json', 'vulkan-1.dll'
 )
-$desktop = @('monitor.cjs', 'monitor-app.cjs', 'monitor-lifetime.cjs', 'monitor-preload.cjs',
-    'monitor-hud.cjs', 'monitor-hud-preload.cjs', 'monitor-glass.cjs', 'monitor-watch.cjs')
-$web = @('monitor.html', 'monitor.css', 'monitor.js', 'analytics.js', 'monitor-panel.js', 'pricing.js', 'budget.js', 'insights.js',
+$desktop = @('monitor.cjs', 'monitor-app.cjs', 'monitor-botheart.cjs', 'monitor-lifetime.cjs', 'monitor-preload.cjs',
+    'monitor-hud.cjs', 'monitor-hud-preload.cjs', 'monitor-glass.cjs', 'glass-material.cjs', 'monitor-watch.cjs', 'monitor-prices.cjs')
+$web = @('monitor.html', 'monitor.css', 'monitor.js', 'analytics.js', 'monitor-panel.js', 'pricing.js', 'budget.js', 'amount.js', 'insights.js',
     'monitor-controls.js', 'monitor-hud.html', 'monitor-hud.css', 'monitor-hud.js',
-    'scenarios.js', 'scenario-panel.js', 'session-flow.js', 'session-flow.css', 'digest-panel.js')
+    'scenarios.js', 'scenario-panel.js', 'session-flow.js', 'session-flow.css', 'digest-panel.js', 'token-format.js')
 Push-Location -LiteralPath $root
 try {
     & bun run build:monitor-worker
@@ -41,13 +41,13 @@ try {
     [void][IO.Directory]::CreateDirectory("$app\node_modules\$native")
     Copy-Item -LiteralPath "$root\node_modules\$native\@hicccc77+electron-liquid-glass.node" "$app\node_modules\$native"
     foreach ($file in $runtime) { Copy-Item -LiteralPath "$dist\$file" $payload }
-    Copy-Item -LiteralPath "$dist\electron.exe" "$payload\OmpSeeMonitor.exe"
-    Copy-Item -LiteralPath "$dist\electron_wer.dll" "$payload\OmpSeeMonitor_wer.dll"
+    Copy-Item -LiteralPath "$dist\electron.exe" "$payload\AgentMeter.exe"
+    Copy-Item -LiteralPath "$dist\electron_wer.dll" "$payload\AgentMeter_wer.dll"
     Copy-Item "$dist\locales\*.pak" "$payload\locales"
     foreach ($file in $desktop) { Copy-Item -LiteralPath "$root\desktop\$file" "$app\desktop" }
     foreach ($file in $web) { Copy-Item -LiteralPath "$root\web\$file" "$app\web" }
     Copy-Item -LiteralPath "$root\.tmp\monitor-worker.exe" "$app\.tmp"
-    @{ name = 'omp-see-monitor'; version = $version; main = 'desktop/monitor.cjs'; type = 'module' } |
+    @{ name = 'agentmeter'; productName = 'AgentMeter'; version = $version; main = 'desktop/monitor.cjs'; type = 'module' } |
         ConvertTo-Json | Set-Content -LiteralPath "$app\package.json" -Encoding ASCII
     $hashes = @{}
     Get-ChildItem -LiteralPath $payload -File -Recurse -Force | ForEach-Object {

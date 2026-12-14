@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { applyPendingRestore, backupStatus, cancelRestore, createBackup, listBackups, protectBeforeUpgrade, scheduleRestore, verifyBackup } from './backups';
 import { defaults, validatePolicy } from '../../web/budget.js';
 import { priceBook } from '../../web/pricing.js';
+import { readCatalog } from '../../desktop/monitor-prices.cjs';
 import { createDigests } from './digests';
 import { discover, type Catalog } from "./discovery";
 import { startMonitor } from "./service";
@@ -10,7 +11,7 @@ import { desktopWatches } from "./watch";
 import { dimensions, measures } from "./events";
 import type { HistoryRow } from "./history";
 
-const fields = ['tool','instance','session','id','time','kind', ...dimensions, ...measures] as const;
+const fields = ['tool','instance','session','id','time','kind', ...dimensions, ...measures, 'failedUsage'] as const;
 const rangeFields = [...fields, 'partial'] as const;
 const evidence = dimensions.filter(key => key !== 'request');
 type PageRow = Partial<HistoryRow> & { time: number; partial?: 1 };
@@ -21,14 +22,21 @@ const lineLimit = 4096;
 // event per session on each page for startTime, plus the first evidence in ID order
 // for each period. Only usage outside every requested period is eligible for omission.
 function compactPage(rows: PageRow[], ranges: Period[]) {
+	// A usage after an exit or a blocked dsh turn proves recovery at that cutoff.
+	const latestUsage = new Array<number>(ranges.length);
 	let kept = 0;
 	for (let start = 0; start < rows.length;) {
 		const {tool,instance,session} = rows[start];
-		let end = start + 1, earliest = start;
+		let end = start, earliest = start;
+		latestUsage.fill(-1);
 		while (end < rows.length) {
 			const row = rows[end];
 			if (row.tool !== tool || row.instance !== instance || row.session !== session) break;
 			if (row.time < rows[earliest].time) earliest = end;
+			if (row.kind === 'usage') for (let r = 0; r < ranges.length; r++) {
+				const last = latestUsage[r];
+				if (row.time < ranges[r].to && (last < 0 || row.time > rows[last].time)) latestUsage[r] = end;
+			}
 			end++;
 		}
 		let anchor: PageRow | undefined, canExpand: boolean | undefined;
@@ -36,7 +44,7 @@ function compactPage(rows: PageRow[], ranges: Period[]) {
 			const row = rows[i];
 			if (row.kind === 'usage' && !ranges.some(({from,to}) => row.time >= from && row.time < to)) {
 				const prior = anchor;
-				if (i !== earliest && prior && ranges.every(({to}) => prior.time < to || row.time >= to)
+				if (i !== earliest && !latestUsage.includes(i) && prior && ranges.every(({to}) => prior.time < to || row.time >= to)
 					&& evidence.every(key => prior[key] === row[key])) {
 					// A session key that cannot fit in a follow-up command must stay local.
 					canExpand ??= JSON.stringify({type:'events',session:[tool,instance,session]}).length <= lineLimit;
@@ -105,7 +113,7 @@ function parse(line: string, desktop: boolean) {
 			(Array.isArray(input.files) && input.files.length > 0 && input.files.length <= 64 &&
 			input.files.every((file:unknown) => typeof file === 'string')))) return input;
 	}
-	if (count === 1 && ['snapshot', 'dashboard', 'shutdown', 'rebuild', 'preferences', 'backups', 'backup', 'cancelRestore', 'digests'].includes(input.type)) return input;
+	if (count === 1 && ['snapshot', 'dashboard', 'today', 'shutdown', 'rebuild', 'preferences', 'backups', 'backup', 'cancelRestore', 'digests'].includes(input.type)) return input;
 	if (count === 2 && ['restore', 'verify'].includes(input.type) && typeof input.id === 'string') return input;
 	if (input.type === "events") {
 		if (input.session !== undefined) {
@@ -137,8 +145,9 @@ function parse(line: string, desktop: boolean) {
 
 export async function serve(path: string, catalog: Catalog, useDesktopWatch = false) {
 	if (!path || !isAbsolute(path)) throw new Error("Invalid storage path");
-	applyPendingRestore(path);
-	protectBeforeUpgrade(path, '4');
+	const maintenance = useDesktopWatch ? () => console.log('{"type":"maintenance"}') : undefined;
+	applyPendingRestore(path, maintenance);
+	protectBeforeUpgrade(path, '5', undefined, maintenance);
 	const importing = Promise.withResolvers<void>();
 	const desktop = useDesktopWatch ? desktopWatches(message => console.log(JSON.stringify(message))) : undefined;
 	const digests = createDigests(path);
@@ -192,7 +201,10 @@ export async function serve(path: string, catalog: Catalog, useDesktopWatch = fa
 					continue;
 				}
 				await readable;
-				if (request.type === 'snapshot' || request.type === 'dashboard') {
+				if (request.type === 'today') {
+					const summary = monitor.snapshot();
+					console.log(JSON.stringify({ type:'summary', ...summary, ...monitor.today(Date.now(),config,!!summary.progress) }));
+				} else if (request.type === 'snapshot' || request.type === 'dashboard') {
 					const summary = monitor.snapshot();
 					const live = request.type === 'dashboard' && !summary.progress ? monitor.live(Date.now(), config) : undefined;
 					console.log(JSON.stringify({ type: 'summary', ...summary, live }));
@@ -203,7 +215,9 @@ export async function serve(path: string, catalog: Catalog, useDesktopWatch = fa
 						const settings = JSON.parse(text);
 						const policy = JSON.parse(settings.monitorBudget ?? 'null') ?? defaults;
 						validatePolicy(policy);
-						config = { ...policy, book: priceBook(JSON.parse(settings.monitorPrices ?? '[]')) };
+						let prices;
+						try { prices = readCatalog(dirname(path)); } catch { /* The panel reports damaged downloads. */ }
+						config = { ...policy, book: priceBook(JSON.parse(settings.monitorPrices ?? '[]'),prices) };
 						renderer = text;
 						if (scheduled) scheduleRestore(path, scheduled, renderer);
 						if (!autoTimer) {

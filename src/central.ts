@@ -1,7 +1,8 @@
 /** Ensures the single shared dashboard process for every omp session on this machine. */
 
 import { tryAcquireFileLock } from "@oh-my-pi/pi-utils/file-lock";
-import { readFileSync } from "node:fs";
+import { randomUUID } from 'node:crypto';
+import { readAccess, proof } from './dashboard-access.cjs';
 import os from "node:os";
 import path from "node:path";
 import { spawnDetached } from "./proc";
@@ -13,30 +14,26 @@ export function dashboardPort(): number {
 	return Number.isFinite(value) && value > 0 ? value : 7317;
 }
 
-export async function dashboardHealthy(port = dashboardPort()): Promise<boolean> {
-	return await dashboardHealth(port) === "healthy";
+export async function dashboardHealthy(port = dashboardPort(), home = os.homedir()): Promise<boolean> {
+	return await dashboardHealth(port, home) === "healthy";
 }
 
-async function dashboardHealth(port: number): Promise<"healthy" | "collecting" | "occupied" | "unreachable"> {
+async function dashboardHealth(port: number, home: string): Promise<"healthy" | "collecting" | "occupied" | "unreachable"> {
 	try {
+		const nonce = randomUUID();
 		const response = await fetch(`http://127.0.0.1:${port}/api/health`, {
+			headers: {'x-omp-challenge':nonce},
 			signal: AbortSignal.timeout(3000),
 			redirect: "manual",
 		});
 		if (!response.ok) return "occupied";
 		const health = await response.json().catch(() => null);
 		if (health?.ok !== true || health.port !== port || !Number.isSafeInteger(health.pid) || health.pid <= 0) return "occupied";
-		if (health.service === "omp-dashboard") return health.ready === false ? "collecting" : "healthy";
-		if (health.service === undefined && health.mode === "standalone") {
-			try {
-				const pid = readFileSync(path.join(os.tmpdir(), `omp-dashboard-${port}.pid`), "utf8").trim();
-				if (pid === String(health.pid)) {
-					process.kill(health.pid, 0);
-					return "healthy";
-				}
-			} catch { /* No matching running dashboard from an earlier version. */ }
-		}
-		return "occupied";
+		if (health.service !== 'omp-dashboard') return 'occupied';
+		try {
+			if (health.proof !== proof(readAccess(port, home).refresh, nonce)) return 'occupied';
+		} catch { return 'occupied'; }
+		return health.ready === false ? 'collecting' : 'healthy';
 	} catch {
 		return "unreachable";
 	}
@@ -53,14 +50,14 @@ function centralLockTarget(port: number): string {
 	return path.join(os.tmpdir(), `omp-dashboard-${port}`);
 }
 
-export async function ensureCentral(): Promise<CentralResult> {
+export async function ensureCentral(home = os.homedir()): Promise<CentralResult> {
 	const port = dashboardPort();
 	const url = `http://127.0.0.1:${port}/`;
 	const checkHealth = async (): Promise<CentralResult | undefined> => {
-		const health = await dashboardHealth(port);
+		const health = await dashboardHealth(port, home);
 		if (health === "healthy") return { ok: true, url };
 		if (health === "collecting") return { ok: true, url, warning: "用量快照尚未就绪，面板会显示采集状态。" };
-		if (health === "occupied") return { ok: false, url, error: `port ${port} is serving a different HTTP endpoint` };
+		if (health === "occupied") return { ok: false, url, error: `port ${port} is serving a different HTTP endpoint or an older dashboard. Restart the local dashboard after upgrading.` };
 	};
 	const current = await checkHealth();
 	if (current) return current;

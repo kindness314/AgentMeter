@@ -1,6 +1,7 @@
 import { readFile, readdir } from "node:fs/promises";
 import { basename, dirname } from "node:path";
 import { revisedUsage, type UsageEvent } from "../events";
+import { archiveLimit, decodeFrames } from './zstd';
 
 export const roots: Record<string, string[]> = {
 	gemini: [".gemini/tmp"],
@@ -144,6 +145,14 @@ function dsh(text: string, version: number): UsageEvent[] {
 			continue;
 		}
 		if (seeded) continue;
+		if (row.type === 'turn/end' && object(data.reason)) {
+			const reason = data.reason.kind;
+			const kind = reason === 'blocked' ? 'waiting' : reason === 'error' ? 'failed' : reason === 'completed' ? 'completed'
+				: reason === 'aborted' || reason === 'interrupted' ? 'exited' : 'unknown';
+			const id = `turn:${seq}`;
+			events.set(id,{...common,id,kind,time:timestamp(row.time),stateOrder:seq});
+			continue;
+		}
 		if (row.type === "tool/result" && object(data.message)) {
 			const id = `tool:${seq}`;
 			const failed = data.message.isError === true;
@@ -162,7 +171,9 @@ function dsh(text: string, version: number): UsageEvent[] {
 		if (!chunk && !["assistant/attempt", "assistant/message", "compaction/summary"].includes(String(row.type))) continue;
 		const time = timestamp(row.time);
 		const source = object(data.message) && object(data.message.source) ? data.message.source : data;
-		const base = {...common, time, request, attempt, model: label(source.model), provider: label(source.provider)};
+		// Compaction has its own billable call even when turn and step match a failed assistant attempt.
+		const call = row.type === 'compaction/summary' && request ? `compaction:${seq}:${request}` : request;
+		const base = {...common, time, request:call, attempt, model: label(source.model), provider: label(source.provider)};
 		let usage = chunk ? chunk.usage : data.usage;
 		if (Array.isArray(data.stream)) {
 			for (const item of data.stream) {
@@ -204,6 +215,7 @@ export async function read(input: Input): Promise<{next: number; events: UsageEv
 	}
 	const match = generation.exec(basename(relative));
 	const version = Number(match?.[1] ?? 0);
+	if (match?.[2] && next > archiveLimit) throw Error('malformed');
 	let bytes: Buffer;
 	try {
 		if (tool === "dsh") {
@@ -212,13 +224,12 @@ export async function read(input: Input): Promise<{next: number; events: UsageEv
 				if (other && Number(other[1] ?? 0) > version) return {next, events: []};
 			}
 		}
-		bytes = await readFile(file);
+		bytes = match?.[2] ? Buffer.from(await Bun.file(file).slice(0,next+1).arrayBuffer()) : await readFile(file);
 	} catch { throw Error("locked"); }
 	if (bytes.length !== next) throw Error("locked");
 	if (match?.[2]) {
-		// DSH appends independent frames. Bun's node:zlib stops at the first (header) frame.
-		try { bytes = Bun.zstdDecompressSync(bytes); }
-		catch { throw Error("malformed"); }
+		const chunks = [...decodeFrames(bytes)];
+		bytes = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks);
 	}
 	const text = bytes.toString("utf8");
 	if (tool === "gemini") return {next, events: gemini(text, relative)};

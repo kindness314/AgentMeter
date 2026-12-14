@@ -1,4 +1,5 @@
 import { pricingStatus, range } from './analytics.js';
+import { Amount } from './amount.js';
 
 export const defaults = { budgets: [], sessionTokens: 1_000_000, perMinute: 20, spike: 2 };
 
@@ -23,50 +24,84 @@ export function watchSpan(now = Date.now()) {
 }
 
 function account(currency, limit = null) {
-	return { currency, limit, actual: 0, estimated: 0, count: 0 };
+	return { currency, limit, actual: new Amount(), estimated: new Amount(), count: 0 };
 }
 
-// Round floating-point noise only at the currency total, never per request.
+function totalCharge({ actual, estimated }) {
+	const total = new Amount();
+	total.combine(actual.units, actual.scale);
+	total.combine(estimated.units, estimated.scale);
+	return total;
+}
+
 const rounded = value => Number(value.toPrecision(14));
 function addCharge(entry, row) {
 	entry.count++;
-	if (row.amountType === 'actual') entry.actual += row.amount;
-	else entry.estimated += row.amount;
+	const amount = row.amountType === 'actual' ? entry.actual : entry.estimated;
+	amount.add(row.amount);
+}
+
+// Preserve currency boundaries and source zeroes when summarizing a filtered report.
+export function intervalCosts(costs) {
+	const accounts = new Map();
+	for (const cost of costs) {
+		if (cost.amountType === 'subscription') continue;
+		let entry = accounts.get(cost.currency);
+		if (!entry) accounts.set(cost.currency,entry = account(cost.currency));
+		addCharge(entry,cost);
+	}
+	return Array.from(accounts.values(),entry => ({currency:entry.currency, spent:totalCharge(entry).number(), estimated:entry.estimated.number()}));
 }
 
 // Reuse project groups so attribution, filters and session drilldown always agree.
 export function projectCosts(groups, currency) {
 	const projects = [];
-	let total = 0;
+	const sum = new Amount();
 	for (const group of groups) {
 		if (!group.count) continue;
 		const entry = account(currency);
 		for (const cost of group.costs) {
 			if (cost.currency === currency && cost.amountType !== 'subscription') addCharge(entry, cost);
 		}
-		const spent = entry.count ? rounded(entry.actual + entry.estimated) : null;
-		total += spent ?? 0;
+		const charge = entry.count ? totalCharge(entry) : null;
+		if (charge) sum.combine(charge.units, charge.scale);
+		const spent = charge?.number() ?? null;
 		projects.push({ key: group.key, total: group.total, unpriced: group.unpriced, count: group.count,
-			actual: entry.actual, estimated: entry.estimated, spent, share: null });
+			actual: entry.actual.number(), estimated: entry.estimated.number(), spent, share: null });
 	}
+	const total = sum.number();
 	if (total > 0) for (const item of projects) if (item.spent != null) item.share = item.spent / total;
 	return projects.sort((a, b) => (b.spent ?? -1) - (a.spent ?? -1) || (b.total ?? -1) - (a.total ?? -1));
 }
 
+// In-memory batches can carry more precision than their public numeric fields.
+// Snapshot the sums so later additions cannot change a previously returned batch.
+const batchAmounts = new WeakMap();
+
 function forecast(cost, elapsed, days) {
 	const { actual, estimated, limit, count } = cost;
-	const spent = rounded(actual + estimated);
+	const total = totalCharge(cost);
+	const spent = total.number();
 	const daily = count ? spent / elapsed : null;
 	const forecast = count ? rounded(daily * days) : null;
-	const remaining = limit == null || !count ? null : rounded(limit - spent);
+	let remaining = null;
+	if (limit != null && count) {
+		const balance = new Amount();
+		balance.add(limit);
+		balance.combine(-total.units, total.scale);
+		remaining = balance.number();
+	}
 	let status = 'ok';
 	if (limit == null) status = 'unset';
 	else if (!count) status = 'empty';
-	else if (spent > limit) status = 'over';
-	else if (spent === limit) status = 'reached';
+	else if (remaining < 0) status = 'over';
+	else if (remaining === 0) status = 'reached';
 	else if (forecast > limit) status = 'forecast';
 	else if (spent >= rounded(limit * 0.8)) status = 'near';
-	return { ...cost, spent, daily, forecast, remaining, status };
+	const result = { currency: cost.currency, limit, actual: actual.number(), estimated: estimated.number(), count,
+		spent, daily, forecast, remaining, status };
+	batchAmounts.set(result, { actual: { ...actual }, estimated: { ...estimated } });
+	return result;
 }
 
 export const budgetStatus = { unset: '未设限额', empty: '暂无计价', ok: '预算内', near: '已用八成以上', forecast: '预计超支', reached: '已达限额', over: '已超支' };
@@ -87,11 +122,20 @@ export function spending(budgets) {
 			unpriced += batch.unpriced;
 			subscriptions += batch.subscriptions;
 			for (const cost of batch.costs) {
-				const entry = accounts.get(cost.currency);
-				if (!entry) continue;
+				let entry = accounts.get(cost.currency);
+				if (!entry) {
+					if (budgets.length) continue;
+					accounts.set(cost.currency, entry = account(cost.currency));
+				}
 				entry.count += cost.count;
-				entry.actual += cost.actual;
-				entry.estimated += cost.estimated;
+				const amounts = batchAmounts.get(cost);
+				if (amounts) {
+					entry.actual.combine(amounts.actual.units, amounts.actual.scale);
+					entry.estimated.combine(amounts.estimated.units, amounts.estimated.scale);
+				} else {
+					entry.actual.add(cost.actual);
+					entry.estimated.add(cost.estimated);
+				}
 			}
 		},
 		result(now) {
@@ -110,6 +154,7 @@ function sessionAlerts(alerts, { attempts, total }, policy) {
 	attempts.sort((a, b) => a.time - b.time);
 	if (heavy) alerts.push({ kind: 'session', value: total, events: attempts.filter(event => event.kind === 'usage') });
 	if (attempts.length < policy.perMinute) return;
+	if (attempts.some(row => row.failedUsage)) attempts = attempts.filter(row => !row.failedUsage);
 	let start = 0, peak = 0, first = 0;
 	for (let i = 0; i < attempts.length; i++) {
 		while (attempts[i].time - attempts[start].time >= 60_000) start++;

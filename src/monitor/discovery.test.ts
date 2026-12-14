@@ -203,6 +203,28 @@ test('a previous Claude checkpoint is revisited once to recover a recorded estim
 	} finally { await service.stop(); }
 });
 
+test('Codex compressed archive, plain duplicate and cumulative-only increments agree across restarts', async () => {
+	const {home,path} = setup();
+	const dir = join(home,'.codex','archived_sessions');
+	mkdirSync(dir,{recursive:true});
+	const line = (type:string,payload:object,offset:number) => JSON.stringify({type,payload,timestamp:1700000000000+offset})+'\n';
+	const head = line('session_meta',{id:'archive'},0);
+	const usage = (input:number,output:number,cached:number,t:number) => line('event_msg',{type:'token_count',info:{
+		total_token_usage:{input_tokens:input,output_tokens:output,cached_input_tokens:cached,reasoning_output_tokens:2},
+	}},t);
+	const body = usage(100,20,60,1)+usage(100,20,60,2)+usage(200,35,90,3);
+	writeFileSync(join(dir,'a.jsonl.zst'),Buffer.concat([Bun.zstdCompressSync(head),Bun.zstdCompressSync(body)]));
+	for (const duplicate of [false,true]) {
+		if (duplicate) writeFileSync(join(dir,'a.jsonl'),head+body);
+		const service = startMonitor(path,discover(home));
+		try {
+			await service.refresh();
+			expect(service.snapshot()).toMatchObject({known:2,total:235});
+			expect(service.events().filter(e=>e.kind==='usage').map(e=>[e.input,e.output,e.cacheRead,e.total])).toEqual([[100,20,60,120],[100,15,30,115]]);
+		} finally { await service.stop(); }
+	}
+});
+
 test('old checkpoints recover split writes, failed Codex turns and Gemini history once without duplicate charges', async () => {
 	const {home,path,file} = setup();
 	const timestamp = 1700000000000;
@@ -353,6 +375,81 @@ test("Gemini updates the same message in its append log without blocking subsequ
 	} finally { await service.stop(); }
 });
 
+test('OMP backfill never advances the transcript cutoff, including after restart and index errors', async () => {
+	const {home,path} = setup();
+	const dir = join(home,'.omp','agent','sessions');
+	mkdirSync(dir,{recursive:true});
+	const time = 1700000000000;
+	writeFileSync(join(dir,'live.jsonl'),[{type:'session',id:'live',timestamp:time},
+		{type:'message',timestamp:time+100,id:'original',message:{role:'assistant',usage:{input:3,output:2}}}]
+		.map(row=>JSON.stringify(row)+'\n').join(''));
+	const db = new Database(join(home,'.omp','stats.db'));
+	db.exec(`CREATE TABLE messages(session_file TEXT,entry_id TEXT,timestamp INTEGER,input_tokens INTEGER,output_tokens INTEGER,
+		stop_reason TEXT,UNIQUE(session_file,entry_id))`);
+	const add = (id:string,offset:number,reason='stop') => db.run('INSERT INTO messages VALUES (?,?,?,1,2,?)',['live.jsonl',id,time+offset,reason]);
+	let service = startMonitor(path,discover(home));
+	try {
+		add('old',20); add('failed',10,'error'); add('alias',100);
+		await service.refresh();
+		expect(service.snapshot()).toMatchObject({known:2,total:8});
+		await service.stop();
+		add('late',50);
+		service = startMonitor(path,discover(home));
+		await service.refresh();
+		expect(service.snapshot()).toMatchObject({known:3,total:11});
+		expect(await service.rebuild()).toBe(true);
+		expect(service.events().filter(e=>e.kind==='usage').map(e=>e.id).sort()).toEqual(['late','old','original']);
+	} finally { db.close(); await service.stop(); }
+});
+
+test('OpenCode reconciles streaming, settled and failed messages without blocking adjacent calls', async () => {
+	const {home,path} = setup();
+	const dir = join(home,'.local','share','opencode');
+	mkdirSync(dir,{recursive:true});
+	const db = new Database(join(dir,'opencode.db'));
+	db.exec('CREATE TABLE message(id TEXT PRIMARY KEY,session_id TEXT,data TEXT)');
+	const created = 1700000000000;
+	const put = (id:string,output:number,final:object={}) => db.run('INSERT OR REPLACE INTO message VALUES (?,?,?)',
+		[id,'session',JSON.stringify({role:'assistant',time:{created},tokens:{input:1,output},...final})]);
+	let service = startMonitor(path,discover(home));
+	try {
+		put('a',1); put('b',2);
+		await service.refresh();
+		expect(service.snapshot()).toMatchObject({known:2,total:5});
+		put('a',3);
+		await service.refresh();
+		expect(service.snapshot()).toMatchObject({known:2,total:7});
+		await service.stop();
+		put('a',5,{time:{created,completed:created+10}}); put('b',4,{error:{status:429}}); put('c',2);
+		service = startMonitor(path,discover(home));
+		await service.refresh();
+		expect(service.snapshot()).toMatchObject({status:'active',known:2,total:9});
+		expect(service.events().find(row=>row.id==='b')).toMatchObject({kind:'error',errorClass:'限流'});
+		put('a',2);
+		expect(await service.rebuild()).toBe(true);
+		expect(service.snapshot()).toMatchObject({known:2,total:9});
+	} finally { db.close(); await service.stop(); }
+});
+
+test('Claude adds late cache writes to a measured response once across restart and replay', async () => {
+	const {home,path,file} = setup();
+	const row = JSON.parse(entry(2));
+	delete row.message.usage.cache_creation_input_tokens;
+	writeFileSync(file,JSON.stringify({...row,costUSD:0.1})+'\n');
+	let service = startMonitor(path,discover(home));
+	try {
+		await service.refresh();
+		expect(service.snapshot().total).toBe(5);
+		row.message.usage.cache_creation_input_tokens = 7;
+		appendFileSync(file,JSON.stringify(row)+'\n');
+		await service.refresh();
+		expect(service.events()).toMatchObject([{total:12,amount:0.1,cacheWrite:7}]);
+		await service.stop();
+		service = startMonitor(path,discover(home));
+		expect(await service.rebuild()).toBe(true);
+		expect(service.snapshot()).toMatchObject({known:1,total:12});
+	} finally { await service.stop(); }
+});
 test("omp keeps historical sessions that exist only in stats.db while preferring live logs", async () => {
 	const { home, path } = setup();
 	const dir = join(home, ".omp", "agent", "sessions");

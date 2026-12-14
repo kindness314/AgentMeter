@@ -1,3 +1,4 @@
+import { Amount } from './amount.js';
 import { cacheCostSummary, cacheInput, inclusiveInput } from './pricing.js';
 
 const unknown = '未知';
@@ -7,6 +8,12 @@ const textFields = ['tool', 'instance', 'session', 'id', 'kind', 'project', 'par
 const searchFields = [...textFields, 'attempt', 'time', 'input', 'output', 'cacheRead', 'cacheWrite', 'total', 'durationMs', 'amount'];
 const dimensions = new Set([...searchFields, 'pricing']);
 const states = new Set(['active', 'waiting', 'completed', 'exited', 'failed', 'unknown']);
+// Match the history query for tied timestamps, including legacy rows without source order.
+function stateOrder(row) { return row.stateOrder ?? 0; }
+function laterState(row,prior) {
+	if (!prior || row.time !== prior.time) return !prior || row.time > prior.time;
+	return stateOrder(row) !== stateOrder(prior) ? stateOrder(row) > stateOrder(prior) : row.id >= prior.id;
+}
 const measures = ['input', 'output', 'cacheRead', 'cacheWrite', 'total'];
 const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
 
@@ -16,6 +23,7 @@ export function range(preset, now = Date.now()) {
 	const monday = d - (date.getDay() + 6) % 7;
 	const day = n => new Date(y, m, n).getTime();
 	switch (preset) {
+		case '24h': return { from: now + 1 - 86400000, to: now + 1 };
 		case 'today': return { from: day(d), to: day(d + 1) };
 		case 'yesterday': return { from: day(d - 1), to: day(d) };
 		case '7d': return { from: day(d - 6), to: day(d + 1) };
@@ -30,21 +38,30 @@ export function range(preset, now = Date.now()) {
 	}
 }
 
-export function comparisonPeriod(from, to, compare) {
+export function comparisonPeriod(from, to, compare, preset) {
 	if (!compare || to === endOfTime || to <= from) return null;
 	const a = new Date(from), b = new Date(to);
+	if (preset === '24h') {
+		if (compare !== 'year') return { from: from - 86400000, to: from };
+		const month = b.getMonth();
+		b.setFullYear(b.getFullYear() - 1);
+		if (b.getMonth() !== month) b.setDate(0);
+		return { from: b.getTime() - 86400000, to: b.getTime() };
+	}
 	const calendarDay = date => Date.UTC(date.getFullYear(), date.getMonth(), date.getDate());
 	const days = (calendarDay(b) - calendarDay(a)) / 86400000;
 	if (compare === 'year') {
-		for (const date of [a, b]) {
-			const month = date.getMonth();
-			date.setFullYear(date.getFullYear() - 1);
-			if (date.getMonth() !== month) date.setDate(0);
-		}
-		if (a.getTime() === b.getTime()) b.setDate(b.getDate() + 1);
+		// Clamp a leap-day start to February 28. An exclusive February 29 advances to March 1.
+		const month = a.getMonth();
+		a.setFullYear(a.getFullYear() - 1);
+		if (a.getMonth() !== month) a.setDate(0);
+		if (days === 1 && a.getHours() === b.getHours() && a.getMinutes() === b.getMinutes() &&
+			a.getSeconds() === b.getSeconds() && a.getMilliseconds() === b.getMilliseconds()) {
+			b.setFullYear(a.getFullYear(), a.getMonth(), a.getDate() + 1);
+		} else b.setFullYear(b.getFullYear() - 1);
 		return { from: a.getTime(), to: b.getTime() };
 	}
-	if (a.getDate() === 1 && b.getDate() === 1 && days > 0) {
+	if (preset !== '30d' && a.getDate() === 1 && b.getDate() === 1 && days > 0) {
 		const months = (b.getFullYear() - a.getFullYear()) * 12 + b.getMonth() - a.getMonth();
 		a.setMonth(a.getMonth() - months);
 	} else if (days && a.getHours() === b.getHours() && a.getMinutes() === b.getMinutes()) {
@@ -74,11 +91,20 @@ function accumulator(from, to = endOfTime) {
 		from, to, seen: new Set(), output: 0, milliseconds: 0, stats: {
 			count: 0, known: 0, total: null, input: null, output: null, cacheRead: null, cacheWrite: null,
 			cacheSamples: 0, cacheSampleRead: null, cacheSampleInput: null,
-			requests: 0, active: 0, failed: 0, sessions: 0, children: 0, newSessions: 0, unknownSessions: 0,
+			requests: 0, active: 0, waiting: 0, failed: 0, sessions: 0, children: 0, newSessions: 0, unknownSessions: 0,
+			exited: 0, exitedMain: 0, exitedChildren: 0,
 			speed: null, errorRate: null, errorCount: 0, recovered: 0, finalFailures: 0, unresolved: 0,
 			costs: [], unpriced: 0, unpricedKnown: 0, unpricedTokens: null,
 		},
 	};
+}
+
+function countState(stats, session, status, delta) {
+	if (status === 'active' || status === 'waiting' || status === 'failed') stats[status] += delta;
+	if (status !== 'exited') return;
+	stats.exited += delta;
+	if (session.sessionType === 'main') stats.exitedMain += delta;
+	if (session.sessionType === 'child') stats.exitedChildren += delta;
 }
 
 function add(target, row, session, outcome, promptTokens, pricing, status = session.status) {
@@ -90,18 +116,17 @@ function add(target, row, session, outcome, promptTokens, pricing, status = sess
 			if (session.createdAt >= target.from && session.createdAt < target.to) s.newSessions++;
 		} else if (session.sessionType === 'child') s.children++;
 		else s.unknownSessions++;
-		if (status === 'active') s.active++;
-		if (status === 'failed') s.failed++;
+		countState(s,session,status,1);
 	}
 	if (row.kind !== 'error' && row.kind !== 'usage') return;
-	s.requests++;
+	if (!row.failedUsage) s.requests++;
 	if (row.kind === 'error') {
 		s.errorCount++;
 		if (outcome === 'recovered') s.recovered++;
 		else if (outcome === 'failed') s.finalFailures++;
 		else s.unresolved++;
 	}
-	s.errorRate = s.errorCount / s.requests;
+	s.errorRate = s.requests ? s.errorCount / s.requests : null;
 	if (row.kind !== 'usage') return;
 	s.count++;
 	if (row.total != null) s.known++;
@@ -120,15 +145,14 @@ function add(target, row, session, outcome, promptTokens, pricing, status = sess
 	if (row.cacheEstimate) {
 		const estimate = row.cacheEstimate;
 		const entries = target.cacheCosts ??= new Map();
-		const sum = entries.get(estimate.currency);
-		if (!sum) entries.set(estimate.currency, { ...estimate });
-		else {
-			sum.count++;
-			sum.withoutCache += estimate.withoutCache;
-			sum.withCache += estimate.withCache;
-			sum.readSavings += estimate.readSavings;
-			sum.writePremium += estimate.writePremium;
-		}
+		let sum = entries.get(estimate.currency);
+		if (!sum) entries.set(estimate.currency, sum = { currency: estimate.currency, count: 0,
+			withoutCache: new Amount(), withCache: new Amount(), readSavings: new Amount(), writePremium: new Amount() });
+		sum.count++;
+		sum.withoutCache.add(estimate.withoutCache);
+		sum.withCache.add(estimate.withCache);
+		sum.readSavings.add(estimate.readSavings);
+		sum.writePremium.add(estimate.writePremium);
 	}
 	if (pricing === 'unpriced') {
 		s.unpriced++;
@@ -138,16 +162,14 @@ function add(target, row, session, outcome, promptTokens, pricing, status = sess
 		}
 	} else {
 		const { amount, amountType, currency } = row;
-		const cost = s.costs.find(c => c.currency === currency && c.amountType === amountType);
-		if (cost) cost.amount += amount;
-		else s.costs.push({ currency, amountType, amount });
+		let cost = s.costs.find(c => c.currency === currency && c.amountType === amountType);
+		if (!cost) s.costs.push(cost = { currency, amountType, amount: new Amount() });
+		cost.amount.add(amount);
 	}
 }
 
 // A packed column has fewer entries than rows. Only its [length, value] runs need expansion.
-export function decodePage([count, encoded, timeBase]) {
-	const keys = Object.keys(encoded);
-	const varying = keys.filter(key => Array.isArray(encoded[key]));
+function expandColumns(count, encoded, varying) {
 	let columns = encoded;
 	for (const key of varying) {
 		const column = encoded[key];
@@ -163,11 +185,54 @@ export function decodePage([count, encoded, timeBase]) {
 		}
 		columns[key] = values;
 	}
+	return columns;
+}
+
+// Keep a single copy of each scalar per page. Only materialize rows that need
+// own properties (local repricing, error details or explicit serialization).
+class HistoryRow {
+	constructor(columns, index) {
+		this.columns = columns;
+		this.index = index;
+	}
+	toJSON() {
+		const row = {};
+		for (const key of Object.keys(this.columns)) {
+			const value = this[key];
+			if (value != null) row[key] = value;
+		}
+		return row;
+	}
+}
+for (const key of ['tool','instance','session','id','time','kind','project','parent','request','model','provider',
+	'access','protocol','origin','entry','errorClass','metering','amountType','currency','attempt','input','output',
+	'cacheRead','cacheWrite','total','durationMs','amount','stateOrder','partial','failedUsage']) {
+	Object.defineProperty(HistoryRow.prototype, key, { get() {
+		const column = this.columns[key];
+		return Array.isArray(column) ? column[this.index] ?? undefined : column;
+	} });
+}
+
+export function decodeHistoryPage([count, encoded, timeBase]) {
+	const columns = expandColumns(count, {...encoded}, Object.keys(encoded).filter(key => Array.isArray(encoded[key])));
+	if (timeBase !== undefined) columns.time = columns.time.map(offset => offset + timeBase);
+	const rows = new Array(count);
+	for (let i = 0; i < count; i++) {
+		const row = new HistoryRow(columns, i);
+		rows[i] = row.kind === 'error' || row.kind === 'tool_error' ? row.toJSON() : row;
+	}
+	return rows;
+}
+
+export function decodePage([count, encoded, timeBase]) {
+	const keys = Object.keys(encoded);
+	const varying = keys.filter(key => Array.isArray(encoded[key]));
+	const columns = expandColumns(count, encoded, varying);
 	const sparse = varying.filter(key => columns[key].includes(null));
 	const shapes = new Map();
 	const rows = new Array(count);
 	for (let i = 0; i < count; i++) {
-		// One bit per nullable column in the worker's 27-field schema. Clone a complete
+		// One bit per nullable column in the worker schema. Clone a complete
 		// shape so wide events avoid V8's dictionary storage and missing fields stay absent.
 		let mask = 0;
 		for (const key of sparse) mask = mask * 2 + Number(columns[key][i] === null);
@@ -254,20 +319,22 @@ function mergeRows(rows, batch) {
 }
 
 // A changed end date can change status and parent evidence. Retain only the two displayed periods.
-export function prepareHistory(rows) {
+export function prepareHistory(rows, uncertain = []) {
+	const unavailable = new Set(uncertain.map(key=>JSON.stringify(key)));
 	let current, comparison;
-	function period(previous, from, to) {
-		return previous?.from === from && previous.to === to ? previous : indexPeriod(rows, from, to);
+	function period(previous, from, to, health) {
+		return previous?.from === from && previous.to === to && previous.health === health
+			? previous : indexPeriod(rows, from, to, undefined, health);
 	}
-	function periods({ from, to, comparisonRange }) {
-		current = period(current, from, to);
+	function periods({ from, to, comparisonRange, currentWindow }) {
+		current = period(current, from, to, currentWindow && unavailable.size ? unavailable : undefined);
 		comparison = comparisonRange && period(comparison, comparisonRange.from, comparisonRange.to);
 	}
 	return {
 		append(batch) {
 			if (!batch.length) return;
 			mergeRows(rows, batch);
-			if (current) current = indexPeriod(batch, current.from, current.to, current);
+			if (current) current = indexPeriod(batch, current.from, current.to, current, current.health);
 			if (comparison) comparison = indexPeriod(batch, comparison.from, comparison.to, comparison);
 		},
 		visitUsage(metadata, visitCurrent, visitPrevious) {
@@ -294,7 +361,14 @@ function comparisonTotals(index, metadata) {
 	return { ...totals, costs: totals.costs.map(cost => ({ ...cost })), cacheCosts: totals.cacheCosts.map(cost => ({ ...cost })) };
 }
 
-function indexPeriod(rows, from, to, previous) {
+// A dsh blocked turn has ended. A later call means a new turn started.
+// Other tools can log the previous call's token counters while a question is open.
+function resumedByUsage(tool, status) {
+	return status === 'exited' || (tool === 'dsh' && (status === 'waiting' || status === 'unverified'));
+}
+
+function indexPeriod(rows, from, to, previous, unavailable) {
+	const latest = previous?.latest ?? new Map();
 	const histories = previous?.histories ?? new Map(), priorStates = previous?.priorStates ?? new Map();
 	const candidates = [], parents = [];
 	const last = previous?.candidates.at(-1)?.time ?? -Infinity;
@@ -320,32 +394,36 @@ function indexPeriod(rows, from, to, previous) {
 		if (row.kind === 'session' && !row.id.startsWith('modified:')) session.createdAt = Math.min(session.createdAt ?? row.time, row.time);
 		if (row.origin === 'child') session.sessionType = 'child';
 		else if (row.origin === 'main' && session.sessionType !== 'child') session.sessionType = 'main';
-		if (states.has(row.kind) && (session.statusTime == null || row.time >= session.statusTime)) {
-			// Searching or filtering by status also applies to earlier rows in the session.
-			if (previous?.search && session.status !== row.kind) previous.search = undefined;
-			if (rollup?.total.seen.has(session) && session.status !== row.kind) {
+		// Database rows may arrive in ID order. Later usage proves a session resumed even without a start marker.
+		if (row.kind === 'usage') session.lastUsage = Math.max(session.lastUsage ?? row.time,row.time);
+		const state = states.has(row.kind) && laterState(row,latest.get(session));
+		if (state || (resumedByUsage(row.tool,session.status) && session.lastUsage > session.statusTime)) {
+			if (state) { session.statusTime = row.time; latest.set(session,row); }
+			let status = !state || (resumedByUsage(row.tool,row.kind) && session.lastUsage > row.time) ? 'unknown' : row.kind;
+			if (status === 'waiting' && unavailable?.has(JSON.stringify([row.tool,row.instance,row.session]))) status = 'unverified';
+			if (previous?.search && session.status !== status) previous.search = undefined;
+			if (rollup?.total.seen.has(session) && session.status !== status) {
 				for (const target of [rollup.total, rollup.groups.get(field(row, session, 'tool')), rollup.sessions?.get(session)]) {
 					if (!target) continue;
-					if (session.status === 'active' || session.status === 'failed') target.stats[session.status]--;
-					if (row.kind === 'active' || row.kind === 'failed') target.stats[row.kind]++;
+					countState(target.stats,session,session.status,-1);
+					countState(target.stats,session,status,1);
 				}
 			}
-			session.status = row.kind;
-			session.statusTime = row.time;
+			session.status = status;
 		}
 		if (row.time >= from) candidates.push(row);
-		else if (states.has(row.kind) && row.time >= (priorStates.get(session)?.time ?? -Infinity)) {
+		else if (states.has(row.kind) && laterState(row,priorStates.get(session))) {
 			priorStates.set(session, row);
 		}
 	}
 	if (previous && !candidates.length) return previous;
 	// Explicit origin later in this batch takes precedence over inferred lineage.
 	for (const session of parents) if (session.sessionType === unknown) session.sessionType = 'child';
-	candidates.sort((a, b) => a.time - b.time);
+	candidates.sort((a, b) => a.time - b.time || stateOrder(a) - stateOrder(b));
 	// Index outcomes before filtering: an error-only drilldown must retain recovery evidence.
 	const outcomes = previous?.outcomes ?? new Map(), pending = previous?.pending ?? new Map();
 	for (const row of candidates) {
-		if (!row.request || (!pending.size && row.kind !== 'error')) continue;
+		if (row.failedUsage || !row.request || (!pending.size && row.kind !== 'error')) continue;
 		if (row.kind !== 'error' && row.kind !== 'usage' && row.kind !== 'failed') continue;
 		const key = JSON.stringify([row.tool, row.instance, row.session, row.request]);
 		if (row.kind === 'error') {
@@ -372,7 +450,7 @@ function indexPeriod(rows, from, to, previous) {
 		previous.summary = undefined;
 		return previous;
 	}
-	return { from, to, candidates, outcomes, priorStates, histories, pending };
+	return { from, to, health: unavailable, candidates, outcomes, priorStates, histories, pending, latest };
 }
 
 function searchMatcher(query) {
@@ -452,6 +530,11 @@ function rankedModels(tools, live) {
 }
 
 const activityBin = () => ({ count: 0, known: 0, total: null });
+export function activityYearBins(year) {
+	return { ...activityBin(), year, days: new Map(), hours: Array.from({ length: 24 }, activityBin),
+		weekdays: Array.from({ length: 7 }, () => ({ ...activityBin(), hours: Array.from({ length: 24 }, activityBin) })),
+		latest: 0, longest: 0, lastDate: '—' };
+}
 function recordUsage(bin, row) {
 	bin.count++;
 	if (row.total != null) {
@@ -474,8 +557,7 @@ function activityCollector() {
 				const ordinal = (Date.UTC(y, m, d) - Date.UTC(y, 0, 1)) / 86400000;
 				midnight = new Date(y, m, d + 1).getTime();
 				if (year?.year !== y) {
-					year = { ...activityBin(), year: y, days: new Map(), hours: Array.from({ length: 24 }, activityBin),
-						weekdays: Array.from({ length: 7 }, activityBin), latest: 0, longest: 0 };
+					year = activityYearBins(y);
 					years.set(y, year);
 				}
 				weekday = year.weekdays[(clock.getDay() + 6) % 7];
@@ -491,7 +573,9 @@ function activityCollector() {
 			recordUsage(day, row);
 			recordUsage(year, row);
 			recordUsage(weekday, row);
-			recordUsage(year.hours[clock.getHours()], row);
+			const hour = clock.getHours();
+			recordUsage(year.hours[hour], row);
+			recordUsage(weekday.hours[hour], row);
 		},
 		result: () => ({ years, eventCount }),
 	};
@@ -553,13 +637,14 @@ function select(index, options, mode, visit) {
 				point = trend.get(date);
 			}
 		}
-		if (state) {
+		const prior = stateAtBucket?.get(session);
+		if (state || (row.kind === 'usage' && prior && resumedByUsage(row.tool,prior.kind) && row.time > prior.time)) {
 			if (point?.seen.has(session)) {
-				const previous = stateAtBucket.get(session)?.kind;
-				if (previous === 'active' || previous === 'failed') point.stats[previous]--;
-				if (row.kind === 'active' || row.kind === 'failed') point.stats[row.kind]++;
+				countState(point.stats,session,prior?.kind,-1);
+				countState(point.stats,session,row.kind,1);
 			}
-			stateAtBucket.set(session, row);
+			if (state) stateAtBucket.set(session,row);
+			else stateAtBucket.delete(session);
 		}
 		if (!matches) continue;
 		const evidence = outcomes.get(row);
@@ -596,9 +681,14 @@ function select(index, options, mode, visit) {
 	// A later append must not mutate an already displayed report or its currency amounts.
 	function snapshot({stats, cacheCosts}, fields) {
 		const result = live || fields ? { ...fields, ...stats } : stats;
-		if (live) result.costs = stats.costs.map(cost => ({...cost}));
+		result.sessionCount = stats.sessions + stats.children + stats.unknownSessions;
+		if (live) result.costs = stats.costs.map(({ currency, amountType, amount }) => ({ currency, amountType, amount: amount.number() }));
+		else for (const cost of result.costs) cost.amount = cost.amount.number();
 		result.cacheReadRate = stats.cacheSampleInput ? stats.cacheSampleRead / stats.cacheSampleInput : null;
-		result.cacheCosts = cacheCosts ? Array.from(cacheCosts.values(), cacheCostSummary) : [];
+		result.cacheCosts = cacheCosts ? Array.from(cacheCosts.values(), sum => cacheCostSummary({
+			currency: sum.currency, count: sum.count, withoutCache: sum.withoutCache.number(), withCache: sum.withCache.number(),
+			readSavings: sum.readSavings.number(), writePremium: sum.writePremium.number(),
+		})) : [];
 		result.pricingRate = stats.count ? (stats.count - stats.unpriced) / stats.count : null;
 		if (stats.count && !stats.unpriced) result.unpricedTokens = 0;
 		return result;
@@ -614,7 +704,11 @@ function select(index, options, mode, visit) {
 		// Unfiltered detail already has the complete ordered stream in the period index.
 		result.events = events ?? candidates.slice();
 		result.errors = errors;
-		result.sessions = Array.from(sessions, ([session, value]) => snapshot(value, session)).sort((a, b) => b.lastTime - a.lastTime);
+		result.sessions = Array.from(sessions, ([session, value]) => {
+			const row = snapshot(value, session);
+			if (session.status === 'failed') row.failureClass = index.latest.get(session).errorClass ?? null;
+			return row;
+		}).sort((a, b) => b.lastTime - a.lastTime);
 	}
 	return result;
 }
@@ -669,7 +763,7 @@ export function efficiency(events) {
 			hosts.set(model, item);
 			models.push(item);
 		}
-		item.requests++;
+		if (!row.failedUsage) item.requests++;
 		if (row.kind === 'error') { item.errors++; continue; }
 		recordUsage(item, row);
 		const input = inputSize(row);
@@ -683,11 +777,11 @@ export function efficiency(events) {
 			let cost = item.costs.get(row.currency);
 			if (!cost) {
 				currencies.add(row.currency);
-				item.costs.set(row.currency, cost = { count: 0, tokens: 0, amount: 0, estimated: 0 });
+				item.costs.set(row.currency, cost = { count: 0, tokens: 0, amount: new Amount(), estimated: 0 });
 			}
 			cost.count++;
 			cost.tokens += row.total;
-			cost.amount += row.amount;
+			cost.amount.add(row.amount);
 			if (row.amountType !== 'actual') cost.estimated++;
 		}
 		session = sessionFor(histories, row, session);
@@ -702,8 +796,11 @@ export function efficiency(events) {
 		item.average = item.samples ? item.input / item.samples : null;
 		item.cacheRate = item.cacheTokens ? item.read / item.cacheTokens : null;
 		item.speed = item.timed ? item.output * 1000 / item.milliseconds : null;
-		item.errorRate = item.errors / item.requests;
-		for (const cost of item.costs.values()) cost.perMillion = cost.amount / cost.tokens * 1e6;
+		item.errorRate = item.requests ? item.errors / item.requests : null;
+		for (const cost of item.costs.values()) {
+			cost.amount = cost.amount.number();
+			cost.perMillion = cost.amount / cost.tokens * 1e6;
+		}
 	}
 	for (const context of contexts) {
 		context.cacheRate = context.cacheTokens ? context.read / context.cacheTokens : null;
@@ -732,7 +829,7 @@ function evaluate({ totals, events, sessions }, from) {
 		if (row.kind === 'tool_error') toolFailures++;
 		if (row.kind === 'tool' || row.kind === 'tool_error') tools++;
 		if (row.kind !== 'usage' && row.kind !== 'error') continue;
-		if (row.request) {
+		if (!row.failedUsage && row.request) {
 			const key = JSON.stringify([row.tool, row.instance, row.session, row.request]);
 			const attempt = row.attempt == null ? null : `${key}:${row.attempt}`;
 			if (!attempt || !attempts.has(attempt)) {
@@ -741,7 +838,7 @@ function evaluate({ totals, events, sessions }, from) {
 				requests.add(key);
 				if (attempt) attempts.add(attempt);
 			}
-		} else missingRequest++;
+		} else if (!row.failedUsage) missingRequest++;
 		if (row.durationMs > 0) {
 			timed++;
 			const start = Math.max(from, row.time - row.durationMs);
@@ -759,7 +856,7 @@ function evaluate({ totals, events, sessions }, from) {
 	return [
 		{ title: '请求活跃时长', detail: `${timed ? (busyMs / 1000).toFixed(1) + ' 秒' : unknown}，按结束时间和耗时合并重叠区间，覆盖 ${timed}/${totals.requests} 次尝试` },
 		{ title: '重试率', detail: `同一会话重复请求标识的额外尝试 ${ratio(retries, identified)}，已知尝试编号去重，缺少请求标识 ${missingRequest} 条` },
-		{ title: '请求错误率', detail: `错误尝试占用量和错误记录 ${ratio(totals.errorCount, totals.requests)}，恢复 ${totals.recovered}，确认失败 ${totals.finalFailures}，结果未知 ${totals.unresolved}` },
+		{ title: '请求错误率', detail: `错误尝试占全部请求尝试 ${ratio(totals.errorCount, totals.requests)}，恢复 ${totals.recovered}，确认失败 ${totals.finalFailures}，结果未知 ${totals.unresolved}` },
 		{ title: '计价覆盖率', detail: `有金额、币种和费用类型的用量记录占 ${ratio(totals.count - totals.unpriced, totals.count)}，含来源估算、本地估算与订阅等价。未计价 ${totals.unpriced} 条，其中 ${totals.unpriced - totals.unpricedKnown} 条缺少 Token 总量` },
 		{ title: '缓存读取占比', detail: `从缓存读取的 Token 占完整输入 ${totals.cacheSamples ? ratio(totals.cacheSampleRead, totals.cacheSampleInput) : unknown}，覆盖 ${totals.cacheSamples}/${totals.count} 条用量记录` },
 		{ title: '缓存读取频率', detail: `有缓存读取的用量记录占已知记录 ${ratio(cached, cacheSamples)}，缺失 ${totals.count - cacheSamples} 条` },
@@ -772,8 +869,14 @@ function evaluate({ totals, events, sessions }, from) {
 
 function queryHistory(rows, options, mode) {
 	const { from = 0, to = endOfTime, filters = {}, search = '', groupBy = 'tool', bucket = 'day', compare = null } = options;
-	const comparisonRange = comparisonPeriod(from, to, compare);
-	const metadata = { from, to, timeZone: zone, filters: Object.fromEntries(Object.entries(filters).filter(([k, v]) => dimensions.has(k) && v)),
+	const comparisonRange = comparisonPeriod(from, to, compare, options.preset);
+	// A rolling window remains current while its snapshot is transferred and rendered.
+	let currentWindow = options.currentWindow;
+	if (currentWindow === undefined) {
+		const now = Date.now();
+		currentWindow = options.preset === '24h' || (from <= now && now < to);
+	}
+	const metadata = { from, to, currentWindow, timeZone: zone, filters: Object.fromEntries(Object.entries(filters).filter(([k, v]) => dimensions.has(k) && v)),
 		groupBy: dimensions.has(groupBy) ? groupBy : 'tool', bucket, compare, comparisonRange, search: search.trim() };
 	const history = Array.isArray(rows) ? prepareHistory(rows) : rows;
 	const result = history.query(metadata, mode);
@@ -798,7 +901,7 @@ export function analyze(rows, options = {}) {
 const columns = {
 	count: '用量记录', known: '总量已知', total: '总 Token', input: '输入', output: '输出', cacheRead: '缓存读', cacheWrite: '缓存写',
 	requests: '请求尝试', errorCount: '请求错误', recovered: '恢复', finalFailures: '确认失败', unresolved: '结果未知', errorRate: '错误率（比例）',
-	active: '活跃', failed: '异常', sessions: '主会话', children: '子任务', newSessions: '新主会话', unknownSessions: '类型未知',
+	active: '活跃', failed: '异常', sessionCount: '会话总数', sessions: '主会话', children: '子任务', newSessions: '新主会话', unknownSessions: '类型未知',
 	speed: '输出 Token/秒', unpriced: '费用未覆盖', costs: '分币种费用',
 	cacheSamples: '缓存占比样本数', cacheSampleRead: '样本缓存读取 Token', cacheSampleInput: '样本完整输入 Token', cacheReadRate: '缓存读取占比（比例）',
 	unpricedKnown: '总量已知的未计价记录', unpricedTokens: '已知未计价 Token', pricingRate: '计价覆盖率（比例）',

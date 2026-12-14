@@ -20,6 +20,50 @@ const child = { ...first, session: "child", parent: "root", id: "e2", time: firs
 const zero = { ...first, id: "e3", time: first.time + 2, total: 0 };
 const a = { from: 0, to: 2, events: [first, child] };
 
+test('24-hour totals distinguish zero from missing, drop expired usage and accept historical arrivals', () => {
+	const db = openHistory(':memory:');
+	const now = first.time, day = 86400000, config = {perMinute:10, spike:2, book:new Map()};
+	try {
+		const data = [-day, -day+1, -7200000, 0, 1].map((offset,i) => ({...first,id:String(i),time:now+offset,total:[100,10,0,null,20][i]}));
+		db.appendBatch(stream,{from:0,to:5,events:data});
+		expect(db.live(now,config)).toMatchObject({day:10,hour:null,known:0,count:1});
+		expect(db.live(now+1,config).day).toBe(20);
+		db.appendBatch(stream,{from:5,to:6,events:[{...first,time:now-3600001}]});
+		expect(db.live(now+1,config).day).toBe(32);
+		expect(db.live(now-1,config).day).toBe(122);
+		expect(db.live(now+day+1,config).day).toBeNull();
+		expect(db.live(now-7199999,config).day).toBe(110);
+	} finally { db.close(); }
+});
+
+test('five-minute output speed weights by duration and drops expired, untimed and incomplete samples', () => {
+	const db = openHistory(':memory:');
+	const now = first.time, config = {perMinute:10,spike:2,book:new Map()};
+	try {
+		const events = [[-300000,90,1000],[-2000,12,1000],[-1000,8,3000],[0,500,0],[0,20,null],[0,null,2000]]
+			.map(([offset,output,durationMs],i)=>({...first,id:String(i),time:now+offset!,output,durationMs}));
+		db.appendBatch(stream,{from:0,to:6,events});
+		expect(db.live(now,config)).toMatchObject({speed:5,five:60,fiveOutput:540});
+		expect(analyze(db.events(),{from:now-299999,to:now+1}).totals.speed).toBe(5);
+		expect(db.live(now+298000,config).speed).toBeCloseTo(8/3);
+		expect(db.live(now+299000,config)).toMatchObject({speed:null,fiveOutput:520});
+		expect(db.live(now+300000,config)).toMatchObject({speed:null,fiveOutput:null});
+	} finally { db.close(); }
+});
+
+test('rolling costs retain sub-cent amounts and match historical amounts across currencies', () => {
+	const db = openHistory(':memory:');
+	try {
+		const events = [100,1e-12,0.1,0.2,0,9].map((amount,i)=>({...first,id:String(i),amount,
+			currency:i===4?'CNY':'USD',amountType:i===5?'subscription':'actual'}));
+		db.appendBatch(stream,{from:0,to:events.length,events});
+		const live = db.live(first.time,{perMinute:10,spike:2,book:new Map()});
+		expect(live.priced).toBe(5);
+		expect(live.costs).toEqual([{currency:'USD',amount:100.300000000001},{currency:'CNY',amount:0}]);
+		expect(analyze(db.events()).totals.costs.filter(row=>row.amountType==='actual').map(row=>row.amount)).toEqual(live.costs.map(row=>row.amount));
+	} finally { db.close(); }
+});
+
 test('rolling readings expire without writes and include late usage without disturbing cursors', () => {
 	const db = openHistory(file());
 	try {
@@ -227,6 +271,23 @@ test('existing v4 totals survive restart, corrections, metadata-only changes and
 	} finally { db.close(); }
 });
 
+test('older saved daily totals are rebuilt with separate cache reads and writes', () => {
+	const path = file(), from = first.time, to = from+10;
+	let db = openHistory(path);
+	try {
+		db.appendBatch(stream,{from:0,to:1,events:[{...first,input:1,output:2,cacheRead:9,cacheWrite:0}]});
+		db.overview(from,to);
+	} finally { db.close(); }
+	const old = new Database(path);
+	try {
+		old.exec("UPDATE usage_summary SET day=json_remove(day,'$.totals.cacheRead','$.totals.cacheWrite','$.groups[0].cacheRead','$.groups[0].cacheWrite')");
+	} finally { old.close(true); }
+	db = openHistory(path);
+	try {
+		expect(db.overview(from,to).groups[0]).toMatchObject({cacheRead:9,cacheWrite:0,total:12});
+	} finally { db.close(); }
+});
+
 test('a concurrent correction refreshes daily sessions and cannot be overwritten by an older overview at shutdown', () => {
 	const path = file();
 	let db = openHistory(path);
@@ -261,6 +322,44 @@ test("a migrated source fills missing dimensions without downgrading or double-c
 	db.close();
 });
 
+test('prior recovery after exit survives a tool-only reporting window', () => {
+	const db = openHistory(':memory:');
+	try {
+		const from = first.time+1, to = from+10;
+		db.appendBatch(stream,{from:0,to:3,events:[{...first,id:'exit',kind:'exited',time:first.time-1},first,
+			{...first,id:'tool',kind:'tool',time:from}]});
+		const overview = db.overview(from,to);
+		expect(overview.totals).toMatchObject({exited:0,unknownSessions:1,total:null});
+		expect(summarize({status:'active',sources:[]},overview).sessionCount).toBe(1);
+		expect(analyze(db.events(),{from,to}).sessions[0].status).toBe('unknown');
+	} finally {db.close();}
+});
+
+test('exited sessions leave the HUD count without removing usage and return on resume', () => {
+	const path = file(), from = first.time, to = from+100;
+	let db = openHistory(path);
+	const visible = () => {
+		const snapshot = {status:'active',sources:[]};
+		const view = summarize(snapshot,db.overview(from,to));
+		expect(view).toEqual(summarize(snapshot,analyze(db.events(),{from,to})));
+		return view;
+	};
+	try {
+		db.appendBatch(stream,{from:0,to:1,events:[first,child]});
+		expect(visible().sessionCount).toBe(2);
+		db.appendBatch(stream,{from:1,to:2,events:[{...first,id:'exit',time:from+10,kind:'exited'},
+			{...child,id:'done',time:from+15,kind:'completed'}]});
+		expect(visible().tools[0]).toMatchObject({sessionCount:1,children:1,unknown:0,total:12});
+		db.appendBatch(stream,{from:2,to:3,events:[{...child,id:'exit',time:from+20,kind:'exited'}]});
+		expect(visible().tools[0]).toMatchObject({sessionCount:0,children:0,total:12});
+		db.close();
+		db = openHistory(path);
+		expect(visible().sessionCount).toBe(0);
+		db.appendBatch(stream,{from:3,to:4,events:[{...first,id:'aa',time:from+30},{...child,id:'again',time:from+30,kind:'active'}]});
+		expect(visible()).toMatchObject({sessionCount:2,children:1,active:1,total:24});
+	} finally { db.close(); }
+});
+
 test("daily surface matches full analytics across midnight, instance aliases, unknown costs and equal-time status changes", () => {
 	const db = openHistory(file());
 	const from = new Date(2026, 2, 8).getTime(), to = new Date(2026, 2, 9).getTime();
@@ -286,6 +385,54 @@ test("daily surface matches full analytics across midnight, instance aliases, un
 			expect(actual).toEqual(expected);
 		}
 	} finally { db.close(); }
+});
+
+test('HUD counts unresolved sessions by tool across midnight without charging older usage again', () => {
+	const db = openHistory(':memory:');
+	const from = first.time, to = from+100;
+	const state = (kind:string,ms:number,id:string) => ({session:'same',time:from+ms,id,kind});
+	const a = {...stream,tool:'omp'}, b = {...a,instance:'other'}, c = {...a,tool:'pi'};
+	const read = () => summarize({status:'active',sources:[]},db.overview(from,to));
+	try {
+		db.appendBatch(a,{from:0,to:1,events:[{...state('usage',-40,'a'),total:70},state('waiting',-10,'b'),state('waiting',-5,'c')]});
+		expect(read()).toMatchObject({waiting:1,total:null,tools:[{tool:'omp',waiting:1}]});
+		db.appendBatch(b,{from:0,to:1,events:[state('waiting',-12,'x')]});
+		db.appendBatch(c,{from:0,to:1,events:[state('waiting',1,'x'),{...state('usage',1,'u'),total:10}]});
+		const view = read();
+		expect(view).toMatchObject({waiting:3,carried:2,total:10});
+		expect(view.tools.map(row=>[row.tool,row.waiting])).toEqual([['omp',2],['pi',1]]);
+		db.appendBatch(a,{from:1,to:2,events:[state('completed',-1,'later')]});
+		db.appendBatch(b,{from:1,to:2,events:[state('exited',2,'end')]});
+		db.appendBatch(c,{from:1,to:2,events:[state('active',3,'reply')]});
+		expect(read()).toMatchObject({waiting:0,total:10,tools:[{tool:'pi',waiting:0}]});
+		const dsh = {...stream,tool:'dsh'};
+		db.appendBatch(dsh,{from:0,to:1,events:[state('waiting',-30,'blocked'),state('usage',-20,'later-call')]});
+		expect(read().waiting).toBe(0);
+		db.appendBatch(dsh,{from:1,to:2,events:[state('tool',0,'result')]});
+		expect(read().waiting).toBe(0);
+		db.appendBatch(dsh,{from:2,to:3,events:[state('waiting',-10,'again'),state('usage',1,'resumed')]});
+		expect(read().waiting).toBe(0);
+		expect(analyze(db.events(),{filters:{status:'waiting'}}).sessions).toEqual([]);
+	} finally {db.close();}
+});
+
+test('same-time resolution and a new question follow source sequence through replay and restart', () => {
+	const path=file(), time=first.time;
+	let db=openHistory(path);
+	const status = (id:string,kind:string,stateOrder:number) => ({session:'s',time,id,kind,stateOrder});
+	try {
+		db.appendBatch(stream,{from:0,to:1,events:[status('z','waiting',10),status('b','active',20)]});
+		expect(db.overview(time,time+1).totals.waiting).toBe(0);
+		expect(analyze(db.events()).sessions[0].status).toBe('active');
+		db.appendBatch(stream,{from:1,to:2,events:[status('a','waiting',30)]});
+		db.close(); db=openHistory(path);
+		expect(db.overview(time,time+1).totals.waiting).toBe(1);
+		expect(analyze(db.events()).sessions[0].status).toBe('waiting');
+		expect(analyze(db.events()).trend[0].waiting).toBe(1);
+		db.appendBatch(stream,{from:2,to:3,events:[status('0','exited',40)]});
+		expect(db.overview(time,time+1).totals).toMatchObject({waiting:0,exited:1});
+		expect(analyze(db.events()).sessions[0].status).toBe('exited');
+	} finally {db.close();}
 });
 
 test('live overview retains earlier evidence and isolates aliases, late arrivals, corrections and rollback', () => {
@@ -509,6 +656,22 @@ test("a panel hidden during a large import reloads a complete snapshot", () => {
 	} finally { db.close(); }
 });
 
+test('a v4 transcript gains order on replay and keeps its previous usage when an inserted user message remains waiting', () => {
+	const path=file();
+	let db=openHistory(path);
+	const key={...stream,tool:'omp'};
+	const note={session:first.session,id:'a',kind:'active',time:first.time+1};
+	db.record(key,{from:0,to:2,events:[first,note]},'v5/old',''); db.close();
+	const old=new Database(path);
+	old.exec('ALTER TABLE events DROP COLUMN stateOrder; PRAGMA user_version=4'); old.close();
+	db=openHistory(path);
+	try {
+		const events=[first,{...note,kind:'waiting',stateOrder:200}];
+		db.record({...key,generation:2},{from:0,to:2,events},'v6/new','');
+		expect(db.overview(0,first.time+10).totals).toMatchObject({waiting:1,total:12,count:1});
+	} finally {db.close();}
+});
+
 for (const version of [2, 3]) test(`v${version} upgrade retains usage and source offsets`, () => {
 	const path = file();
 	let db = openHistory(path);
@@ -524,7 +687,7 @@ for (const version of [2, 3]) test(`v${version} upgrade retains usage and source
 	} finally { db.close(); }
 });
 
-for (const version of [0, 5]) test(`preserves existing data on migration failure v${version}`, () => {
+for (const version of [0, 6]) test(`preserves existing data on migration failure v${version}`, () => {
 	const path = file();
 	let raw = new Database(path);
 	raw.exec(`CREATE TABLE positions (n INTEGER); INSERT INTO positions VALUES (42); PRAGMA user_version=${version}`);

@@ -7,7 +7,7 @@ export interface StreamKey {
 
 export const dimensions = ["project", "parent", "request", "model", "provider", "access", "protocol",
 	"origin", "entry", "errorClass", "metering", "amountType", "currency"] as const;
-export const measures = ["attempt", "input", "output", "cacheRead", "cacheWrite", "total", "durationMs", "amount"] as const;
+export const measures = ["attempt", "input", "output", "cacheRead", "cacheWrite", "total", "durationMs", "amount", "stateOrder"] as const;
 
 export type UsageEvent = {
 	session: string;
@@ -16,6 +16,8 @@ export type UsageEvent = {
 	kind: string;
 	// Reconciliation metadata stays out of the events table and renderer payloads.
 	replaces?: string[];
+	codexDuplicateOf?: string;
+	codexLegacy?: Partial<Record<'input' | 'output' | 'cacheRead' | 'cacheWrite' | 'total', number>>;
 	revision?: number;
 } & Partial<Record<typeof dimensions[number], string | null> & Record<typeof measures[number], number | null>>;
 

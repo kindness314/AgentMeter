@@ -1,3 +1,5 @@
+import { Amount } from './amount.js';
+
 const separateCache = new Set(['omp', 'pi', 'claude', 'opencode', 'antigravity', 'dsh']);
 export const inclusiveInput = tool => tool === 'codex' || tool === 'gemini';
 export const supportsRates = tool => separateCache.has(tool) || inclusiveInput(tool);
@@ -10,6 +12,95 @@ export function cacheInput(row) {
 	return row.input + row.cacheRead + row.cacheWrite;
 }
 
+// Align decimal rates once. Scenario comparisons also need the unrounded integer sum.
+export function tariff(rate) {
+	if (!rate) return null;
+	const prices = [rate.input, rate.output, rate.cacheRead, rate.cacheWrite];
+	if (!prices.every(Number.isFinite)) return null;
+	const amounts = prices.map(value => {
+		const amount = new Amount();
+		amount.add(value);
+		return amount;
+	});
+	const scale = Math.max(...amounts.map(amount => amount.scale));
+	const [input, output, read, write] = amounts.map(amount => amount.units * 10n ** BigInt(scale - amount.scale));
+	const cost = new Amount();
+	cost.scale = scale + 6;
+	return { input, output, read, write, cost, inclusive: inclusiveInput(rate.tool) };
+}
+
+export function estimate(event, prices, prompt = cacheInput(event)) {
+	if (!prices || prompt == null) return null;
+	const writes = inclusiveInput(event.tool) ? 0 : event.cacheWrite;
+	if (writes && prices.inclusive) return null;
+	const input = prompt - event.cacheRead - writes;
+	if (!Number.isSafeInteger(input) || !Number.isSafeInteger(event.output) || !Number.isSafeInteger(event.cacheRead) || !Number.isSafeInteger(writes)) return null;
+	prices.cost.units = BigInt(input) * prices.input + BigInt(event.output) * prices.output
+		+ BigInt(event.cacheRead) * prices.read + BigInt(writes) * prices.write;
+	const cost = prices.cost.number();
+	return Number.isFinite(cost) ? cost : null;
+}
+
+const compiled = new WeakMap();
+
+// Only a zero token count can use a missing public cache price.
+export function localTariff(rule, row) {
+	if (!rule || (row.cacheRead && rule.cacheRead == null)
+		|| (!inclusiveInput(row.tool) && row.cacheWrite && rule.cacheWrite == null)) return null;
+	let prices = compiled.get(rule);
+	if (!prices) {
+		prices = tariff({...rule,cacheRead:rule.cacheRead ?? 0,cacheWrite:rule.cacheWrite ?? 0});
+		if (prices) compiled.set(rule,prices);
+	}
+	return prices;
+}
+
+const validPrice = value => Number.isFinite(value) && value >= 0;
+function validVersions(versions, updated) {
+	if (!Array.isArray(versions) || !versions.length || versions[0]?.from !== 0 || !versions[0].rule) return false;
+	let previous = 0;
+	for (const version of versions) {
+		// Multiple observations in the same millisecond use the last one.
+		if (!Number.isSafeInteger(version?.from) || version.from < previous || version.from > updated) return false;
+		previous = version.from;
+		const rates = version.rule;
+		if (rates === null) continue;
+		if (!Array.isArray(rates) || rates[0]?.above !== 0) return false;
+		let threshold = -1;
+		for (const rate of rates) {
+			if (!Number.isSafeInteger(rate?.above) || rate.above <= threshold
+				|| !validPrice(rate.input) || !validPrice(rate.output)
+				|| (rate.cacheRead !== null && !validPrice(rate.cacheRead))
+				|| (rate.cacheWrite !== null && !validPrice(rate.cacheWrite))) return false;
+			threshold = rate.above;
+		}
+	}
+	return true;
+}
+
+// The desktop cache reader and the renderer must accept the same histories.
+export function validCatalog(catalog, hosts) {
+	if (!Number.isSafeInteger(catalog?.updated) || catalog.updated < 0 || catalog.updated > 8640000000000000
+		|| !Number.isSafeInteger(catalog.count) || catalog.count <= 0
+		|| !catalog.prices || typeof catalog.prices !== 'object' || Array.isArray(catalog.prices)) return false;
+	let active = 0;
+	for (const [key,versions] of Object.entries(catalog.prices)) {
+		let pair;
+		try { pair = JSON.parse(key); } catch { return false; }
+		if (!Array.isArray(pair) || pair.length !== 2 || !pair.every(id => typeof id === 'string' && id)
+			|| JSON.stringify(pair) !== key || !validVersions(versions,catalog.updated)) return false;
+		if (versions.at(-1).rule) active++;
+		if (!hosts) continue;
+		const [provider,model] = pair;
+		let models = hosts.get(provider);
+		if (!models) hosts.set(provider,models = new Map());
+		models.set(model,versions.map(({from,rule}) => ({from,rule:rule?.map(({above,input,output,cacheRead,cacheWrite}) => ({
+			above,input,output,cacheRead,cacheWrite, currency:'USD', source:'models.dev', provider, observedFrom:from,
+		})) ?? null})));
+	}
+	return active === catalog.count;
+}
+
 // Parse once per rule. A legacy rule with no date covers the time before the first change.
 function startTime(date) {
 	if (date === undefined) return -Infinity;
@@ -20,7 +111,7 @@ function startTime(date) {
 	throw new TypeError('生效日期无效，请选择有效的本地日期。');
 }
 
-export function priceBook(rules) {
+export function priceBook(rules, catalog = null) {
 	if (!Array.isArray(rules)) throw new TypeError('单价格式无效');
 	const book = new Map();
 	for (const rule of rules) {
@@ -47,7 +138,22 @@ export function priceBook(rules) {
 			}
 		}
 	}
+	if (catalog) {
+		const hosts = new Map();
+		if (validCatalog(catalog,hosts)) book.set('catalog',hosts);
+	}
 	return book;
+}
+
+const defaultProviders = {codex:'openai',gemini:'google',claude:'anthropic'};
+function publicRate(book,row,input) {
+	const host = row.provider || defaultProviders[row.tool];
+	const versions = book.get('catalog')?.get(host)?.get(row.model);
+	const rates = applicableRate(versions,row.time);
+	if (!rates) return;
+	let index = rates.length - 1;
+	while (index && input <= rates[index].above) index--;
+	return rates[index];
 }
 
 function applicableRate(periods, time) {
@@ -72,7 +178,7 @@ export function cacheCostSummary({ currency, count, withoutCache, withCache, rea
 		savingsRate: withoutCache > 0 ? net / withoutCache : null };
 }
 
-// Only the renderer creates local amounts. Replace rows so open reports retain their original values.
+// Replace rows so open reports retain their original values.
 export function applyPrices(rows, book) {
 	for (let i = 0; i < rows.length; i++) {
 		let row = rows[i];
@@ -84,22 +190,23 @@ export function applyPrices(rows, book) {
 			rows[i] = row = source;
 		}
 		if (row.kind !== 'usage' || row.output == null) continue;
-		const periods = book.get(row.tool)?.get(row.model)?.get(row.provider ?? '');
-		const rule = applicableRate(periods, row.time);
-		if (!rule) continue;
 		const input = cacheInput(row);
 		if (input == null) continue;
+		const periods = book.get(row.tool)?.get(row.model)?.get(row.provider ?? '');
+		const rule = applicableRate(periods, row.time) ?? publicRate(book,row,input);
 		const writes = inclusiveInput(row.tool) ? 0 : row.cacheWrite;
-		const output = row.output * rule.output;
-		const withoutCache = input * rule.input + output;
-		const withCache = (input - row.cacheRead - writes) * rule.input + output
-			+ row.cacheRead * rule.cacheRead + writes * rule.cacheWrite;
+		const prices = localTariff(rule,row);
+		const amount = estimate(row,prices,input);
+		if (amount == null) continue;
+		const withoutCache = input * rule.input + row.output * rule.output;
+		const withCache = Number(`${prices.cost.units}e-${prices.cost.scale-6}`);
 		if (!Number.isFinite(withCache) || !Number.isFinite(withoutCache)) continue;
 		const cacheEstimate = { currency: rule.currency, count: 1, withoutCache, withCache,
 			readSavings: row.cacheRead ? row.cacheRead * (rule.input - rule.cacheRead) : 0,
 			writePremium: writes ? writes * (rule.cacheWrite - rule.input) : 0 };
+		if (row.toJSON) row = row.toJSON();
 		rows[i] = row.amount == null && !row.amountType && !row.currency
-			? { ...row, localRate: rule, cacheEstimate, amount: withCache / 1e6, amountType: 'local', currency: rule.currency }
+			? { ...row, localRate: rule, cacheEstimate, amount, amountType: 'local', currency: rule.currency }
 			: { ...row, localRate: rule, cacheEstimate };
 	}
 }

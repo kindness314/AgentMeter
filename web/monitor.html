@@ -5,24 +5,30 @@
 	<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; base-uri 'none'; form-action 'none'">
 	<meta name="viewport" content="width=device-width, initial-scale=1">
 	<meta name="color-scheme" content="dark">
-	<title>本地用量监控</title>
+	<title>AgentMeter</title>
 	<link rel="stylesheet" href="monitor.css">
 	<link rel="stylesheet" href="session-flow.css">
 	<script type="module" src="monitor.js"></script>
 </head>
 <body data-page="overview">
 	<header>
-		<h1>本地用量监控</h1>
+		<h1>AgentMeter</h1>
 		<nav aria-label="主导航">
-			<button data-tab="overview" aria-current="page">概览</button>
-			<button data-tab="sessions">会话</button>
-			<button data-tab="stats">统计</button>
-			<button data-tab="activity">活跃</button>
-			<button data-tab="budget">预算</button>
-			<button data-tab="errors">错误</button>
-			<button data-tab="evaluation">评估</button>
-			<button data-tab="reports">报告</button>
-			<button data-tab="settings">设置</button>
+			<div role="group" aria-label="使用情况">
+				<button data-tab="overview" aria-current="page" title="查看用量、速率和趋势">用量概览</button>
+				<button data-tab="sessions" title="查看会话中的每次请求">会话明细</button>
+				<button data-tab="activity" title="按日期和每周时段查看 Token、记录数及明细">用量热力图</button>
+			</div>
+			<div role="group" aria-label="费用与报表">
+				<button data-tab="stats" title="查看项目成本、模型单价和订阅回本">费用分析</button>
+				<button data-tab="budget" title="设置每月预算和提醒">预算提醒</button>
+				<button data-tab="reports" title="导出明细或查看自动报告">报告导出</button>
+			</div>
+			<div role="group" aria-label="诊断">
+				<button data-tab="errors" title="查找失败请求和重试结果">错误排查</button>
+				<button data-tab="evaluation" title="查看响应速度和缓存使用情况">效率评估</button>
+			</div>
+			<button data-tab="settings" title="管理浮窗、数据源和备份">监控设置</button>
 		</nav>
 		<button id="status" title="查看数据源设置" aria-live="polite">正在读取历史库</button>
 	</header>
@@ -31,16 +37,17 @@
 			<div class="line">
 				<select id="preset" aria-label="时间范围">
 					<option value="all">全部历史</option>
-					<option value="today">今天</option><option value="yesterday">昨天</option>
+					<option value="today">今天</option><option value="24h">近 24 小时</option><option value="yesterday">昨天</option>
 					<option value="7d">近 7 天</option><option value="30d">近 30 天</option>
 					<option value="week">本周</option><option value="lastWeek">上周</option>
 					<option value="month">本月</option><option value="lastMonth">上月</option>
 					<option value="year">今年</option><option value="custom">自定义区间</option>
 				</select>
 				<select id="filter-tool" aria-label="工具"></select>
-				<input type="search" id="search" aria-label="搜索历史" placeholder="搜索项目、模型、会话或请求" spellcheck="false" autocomplete="off">
+				<input type="search" id="search" aria-label="搜索历史" aria-keyshortcuts="Control+f" title="Ctrl+F 搜索项目、模型、会话或请求，Esc 清除搜索" placeholder="搜索项目、模型、会话或请求　Ctrl+F" spellcheck="false" autocomplete="off">
 				<button id="filter-toggle" aria-controls="filters" aria-expanded="false">更多筛选</button>
 				<button id="reset" class="plain">重置</button>
+				<button id="hud-switch" role="switch" aria-checked="true" title="显示或隐藏桌面浮窗">浮窗</button>
 			</div>
 			<div id="dates" class="line" hidden>
 				<label>开始日期<input id="from" type="date" required></label>
@@ -55,18 +62,22 @@
 			<section id="live" aria-label="实时用量" hidden></section>
 		</section>
 		<section id="settings" hidden>
-			<div class="heading"><h2>桌面显示</h2></div>
-			<div class="line switches">
+			<div class="heading switches">
+				<h2>桌面显示</h2>
 				<button id="toggle-hud" role="switch" aria-checked="false">桌面浮窗</button>
 				<button id="toggle-quick" role="switch" aria-checked="false">托盘速览</button>
 				<button id="edit-layout">浮窗布局</button>
-				<span class="muted">开启速览后，单击托盘图标即可查看今日用量。</span>
 			</div>
+			<p class="muted">开启速览后，单击托盘图标即可查看今日用量。</p>
 			<div class="heading"><h2>历史备份与恢复</h2><button id="create-backup">立即备份</button><button id="show-backups">管理备份</button></div>
 			<p id="backup-status" class="muted" role="status"></p>
 			<p class="muted">有记录时每天自动备份一次，保留最近 7 份。手动和恢复前备份单独保留。包含历史、来源路径、桌面设置、单价和预算，仅保存在本机。</p>
 			<div class="heading"><h2>月度预算与提醒</h2><button id="edit-budget">设置预算与提醒</button></div>
-			<p class="muted">按币种设置每月限额。浮窗和托盘速览显示使用比例最高的币种，点击可查看全部预算。只提示，不限制请求。</p>
+			<p class="muted">预算按币种设置，仅提醒，不限制请求。浮窗和托盘速览显示使用比例最高的币种，点击查看全部预算。</p>
+			<div class="heading"><h2>公开模型单价</h2><button id="update-prices">立即更新</button>
+				<label><input type="checkbox" id="auto-prices">每天自动更新</label></div>
+			<p id="price-status" role="status" class="muted"></p>
+			<p class="muted">从 models.dev 下载完整价目表，每百万 Token 以美元估算。仅在本机匹配，来源金额和手填单价优先。首次下载可补估历史，后续变价从更新时生效。</p>
 			<div class="heading"><h2>本地模型单价</h2><button id="add-rate">添加单价</button></div>
 			<p class="muted">每百万 Token 单价按用量发生时的本地日期匹配。价格变动时点“新增调价”保留旧价，纠正录入错误时点“编辑”。来源金额优先。</p>
 			<div id="rates"></div>
@@ -100,13 +111,13 @@
 		<div class="heading"><h2 id="layout-title">浮窗布局</h2><button id="cancel-layout">取消</button></div>
 		<form id="layout-form">
 			<label>显示器<select id="hud-display" required></select></label>
-			<label>浮窗模式<select id="hud-mode"><option value="3">极简 · 单行</option><option value="0">紧凑</option><option value="1">简洁</option><option value="2">详细</option></select></label>
+			<label>浮窗模式<select id="hud-mode"><option value="4">悬停展开</option><option value="3">极简</option><option value="0">紧凑</option><option value="1">简洁</option><option value="2">详细</option></select></label>
 			<div class="line">
 				<label>字号<input id="hud-size" type="number" min="11" max="16" required></label>
 				<label>不透明度 (%)<input id="hud-opacity" type="number" min="50" max="100" required></label>
 				<label><input id="hud-lock" type="checkbox">锁定拖动</label>
 			</div>
-			<p class="muted">极简模式只显示排在首位的已选指标。用上下按钮调整顺序。位置按显示器分别记忆。</p>
+			<p class="muted">悬停展开时，鼠标移入查看明细，移开自动收起。收起时和极简模式一样，优先显示待处理会话，平时显示第一项指标。浮窗位置按显示器保存。</p>
 			<div id="hud-metrics"></div>
 			<p id="layout-error" class="warning" role="alert"></p>
 			<div class="line"><button id="save-layout" class="primary">保存布局</button></div>

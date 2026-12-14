@@ -1,5 +1,6 @@
 import { pricingStatus } from './analytics.js';
 import { el, options, time } from './monitor-panel.js';
+import { formatTokens, tokenValue } from './token-format.js';
 
 const number = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 12 });
 const format = value => value == null ? '—' : value > 0 && value < 1e-12 ? String(value) : number.format(value);
@@ -76,7 +77,7 @@ export function flowBins(rows) {
 			else bin.failures++;
 		}
 		if (row.kind !== 'usage' && row.kind !== 'error') continue;
-		if (isRetry(row, pending, attempts)) {
+		if (!row.failedUsage && isRetry(row, pending, attempts)) {
 			bin.retries++;
 			bin.firstRetry ??= row;
 		}
@@ -112,7 +113,7 @@ function showInterval(bin, metric, openEvent) {
 	const details = el('div', 'flow-details', head);
 	if (bin.count) {
 		const count = format(bin.count);
-		details.append(el('p', '', `已知 Token ${format(bin.total)} · 总量已知 ${format(bin.known)} / ${count} · 已计价 ${format(bin.priced)} / ${count}`));
+		details.append(el('p', '', '已知 Token ', tokenValue(bin.total), ` · 总量已知 ${format(bin.known)} / ${count} · 已计价 ${format(bin.priced)} / ${count}`));
 		for (const [label, amounts] of [['费用（含估算）', bin.costs], ['订阅等价', bin.subscriptions]]) {
 			if (!amounts.size) continue;
 			const values = Array.from(amounts, ([unit, item]) => `${unit} ${format(item.value)}（${format(item.samples)} 条）`);
@@ -122,7 +123,7 @@ function showInterval(bin, metric, openEvent) {
 	const actions = el('div', 'line flow-actions');
 	const largest = metric.field ? bin[metric.field].get(metric.currency)?.largest : bin.largest;
 	const links = new Map();
-	if (largest) links.set(largest, `单次最高 ${metric.label} ${format(metric.field ? largest.amount : largest.total)}`);
+	if (largest) links.set(largest, `单次最高 ${metric.label} ${metric.field ? format(largest.amount) : formatTokens(largest.total)}`);
 	if (bin.firstError) links.set(bin.firstError, '首条异常');
 	if (bin.firstRetry) links.set(bin.firstRetry, links.has(bin.firstRetry) ? `${links.get(bin.firstRetry)} · 重试` : '首次重试');
 	if (!links.size) links.set(bin.first, '首条事件');
@@ -130,6 +131,7 @@ function showInterval(bin, metric, openEvent) {
 		const input = el('input', 'flow-open');
 		input.type = 'button';
 		input.value = `查看${label}`;
+		if (row === largest && !metric.field) input.title = `${format(row.total)} Token`;
 		input.onclick = () => openEvent(row);
 		actions.append(input);
 	}
@@ -184,9 +186,11 @@ export function sessionFlow(rows, openEvent) {
 		let selected = peak >= 0 ? peak : bins.findIndex(bin => bin.firstError || bin.firstRetry);
 		if (selected < 0) selected = Math.max(0, values.indexOf(0));
 		const samples = bins.reduce((sum, bin) => sum + (metric.field ? bin[metric.field].get(metric.currency)?.samples ?? 0 : bin.known), 0);
-		const maximum = max < 0 ? `${metric.label} 无已知样本` : `${metric.label} 峰值 ${format(max)}`;
+		const maximum = el('strong', '', metric.label);
+		if (max < 0) maximum.append(' 无已知样本');
+		else maximum.append(' 峰值 ', metric.field ? format(max) : tokenValue(max));
 		const coverage = totals.count ? `匹配样本 ${format(samples)} / ${format(totals.count)} 条用量` : '无用量记录';
-		summary.replaceChildren(el('strong', '', maximum), el('span', 'muted', coverage), el('span', 'warning', signals(totals)));
+		summary.replaceChildren(maximum, el('span', 'muted', coverage), el('span', 'warning', signals(totals)));
 		plot.replaceChildren();
 		const show = bin => detail.replaceChildren(showInterval(bin, metric, openEvent));
 		bins.forEach((bin, i) => {

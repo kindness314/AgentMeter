@@ -19,7 +19,7 @@ const left = { x: -1280, y: -200, width: 1280, height: 720 };
 const primary = { x: 0, y: 40, width: 1920, height: 1040 };
 const size = { width: 320, height: 360 };
 
-const { validateLayout, displayState, confinedPoint } = require('./monitor-hud.cjs');
+const { validateLayout, displayState, confinedPoint, dropdownBounds } = require('./monitor-hud.cjs');
 const screens = [{id:1,workArea:primary},{id:2,workArea:left}];
 test('layout accepts ordered subsets and rejects unusable or unavailable settings', () => {
 	const layout = {metrics:['rate','total'],fontSize:16,opacity:50,locked:true,display:2};
@@ -34,7 +34,22 @@ test('layout accepts ordered subsets and rejects unusable or unavailable setting
 test('single-line HUD mode can be selected without accepting invalid size indexes', () => {
 	const layout = {metrics:['total'],fontSize:13,opacity:100,locked:false,display:1};
 	expect(validateLayout({...layout,mode:3},screens).mode).toBe(3);
-	for (const mode of [4,-1,'3',1.5,null]) expect(() => validateLayout({...layout,mode},screens)).toThrow();
+	expect(validateLayout({...layout,mode:4},screens).mode).toBe(4);
+	for (const mode of [5,-1,'3',1.5,null]) expect(() => validateLayout({...layout,mode},screens)).toThrow();
+});
+
+test('dropdown keeps its bar inside the panel and avoids the taskbar on offset displays', () => {
+	const bar = {x:-360,y:-160,width:330,height:44};
+	const down = dropdownBounds(left,bar);
+	expect(down.y).toBe(bar.y);
+	expect(down.height).toBeGreaterThan(bar.height);
+	const bottom = {...bar,y:left.y+left.height-bar.height};
+	const up = dropdownBounds(left,bottom);
+	expect(up.x).toBe(bottom.x);
+	expect(up.y+up.height).toBe(bottom.y+bottom.height);
+	expect(up.height).toBe(down.height);
+	const short = {...left,height:250};
+	expect(dropdownBounds(short,bar)).toEqual({...bar,y:short.y,height:short.height});
 });
 
 test('unplugging preserves independent docking and restores the preferred display', () => {
@@ -48,10 +63,10 @@ test('unplugging preserves independent docking and restores the preferred displa
 });
 
 test('live statistics exclude private fields and unrecognized tool identifiers', () => {
-	const live = {five:0,hour:45,perMinute:null,alerts:['速率异常'],known:0,count:1,top:'private',
+	const live = {five:0,fiveOutput:0,hour:45,day:123,perMinute:null,speed:12.5,alerts:['速率异常'],known:0,count:1,top:'private',
 		costs:[{currency:'USD',amount:1,path:'private'}],session:'private'};
 	const result = summarize({sources:[],live},{groups:[]});
-	expect(result.live).toEqual({five:0,hour:45,perMinute:null,alerts:['速率异常'],known:0,count:1,top:null,costs:[{currency:'USD',amount:1}]});
+	expect(result.live).toEqual({five:0,fiveOutput:0,hour:45,day:123,perMinute:null,speed:12.5,alerts:['速率异常'],known:0,count:1,top:null,costs:[{currency:'USD',amount:1}]});
 });
 
 test('dock follows display edges and restores within a replacement work area', () => {
@@ -79,12 +94,12 @@ test('a commit during an overview read schedules one fresh shared result for bot
 	const started = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
 	let revision = 1, calls = 0, status = 'active';
 	const updates: Promise<{total:number}>[] = [];
-	const reader = createTodayReader(async () => ({revision,status,sources:[]}), async () => {
+	const reader = createTodayReader(async () => {
 		calls++;
 		const total = revision * 10;
 		started.resolve();
 		await release.promise;
-		return {totals:{total},groups:[]};
+		return {status,sources:[],generatedAt:100,overview:{from:0,to:200,totals:{total},groups:[]}};
 	}, () => updates.push(reader.read()));
 	const initial = reader.read();
 	await started.promise;
@@ -99,7 +114,7 @@ test('a commit during an overview read schedules one fresh shared result for bot
 	const [hud,quick] = await Promise.all([reader.read(),reader.read()]);
 	expect(hud).toMatchObject({status:'failed',total:30});
 	expect(quick).toEqual(hud);
-	expect(calls).toBe(2);
+	expect(calls).toBe(3);
 });
 
 test('a shared monthly budget prioritizes overruns, advances on future charges and resets on price and month changes', async () => {
@@ -120,31 +135,63 @@ test('a shared monthly budget prioritizes overruns, advances on future charges a
 	expect(await reader.read('a', now)).toBeUndefined();
 	await reader.configure(policy, [rate]);
 	const initial = await reader.read('a', now);
-	expect(initial).toMatchObject({ currency: 'CNY', status: 'over', remaining: -1, warnings: 2 });
+	expect(initial.budget).toMatchObject({ currency: 'CNY', status: 'over', remaining: -1, warnings: 2 });
 	expect(JSON.stringify(initial)).not.toContain(rate.model);
 	expect(await reader.read('a', now + 5)).toEqual(initial);
 	expect(calls).toHaveLength(1);
 	await reader.read('a', now + 10);
 	expect(calls).toEqual([undefined, 1]);
 	await reader.configure(policy, [{ ...rate, input: 1 }]);
-	expect(await reader.read('a', now + 10)).toMatchObject({ currency: 'USD', status: 'near', remaining: 2, warnings: 1 });
-	expect(await reader.read('a', new Date(2024, 2, 1).getTime())).toMatchObject({ status: 'empty', remaining: null, warnings: 0 });
+	expect((await reader.read('a', now + 10)).budget).toMatchObject({ currency: 'USD', status: 'near', remaining: 2, warnings: 1 });
+	expect((await reader.read('a', new Date(2024, 2, 1).getTime())).budget).toMatchObject({ status: 'empty', remaining: null, warnings: 0 });
 	expect(calls).toEqual([undefined, 1, undefined, undefined]);
 	await reader.configure({ ...policy, budgets: [] }, []);
-	expect(await reader.read('b', now)).toBeUndefined();
-	expect(calls).toHaveLength(4);
+	const withoutLimit = await reader.read('b', now);
+	expect(withoutLimit.budget).toBeUndefined();
+	expect(withoutLimit.daily.unpriced).toBe(1);
+	expect(calls.at(-1)).toBeUndefined();
+});
+
+test('daily HUD price isolates midnight, late charges, new currencies and incomplete coverage', async () => {
+	const now = new Date(2026,1,5,12).getTime(), day = 86400000;
+	const charge = (amount:number,time:number,currency='USD',amountType='estimated') => ({kind:'usage',amount,currency,time,amountType});
+	const rows = [charge(50,now-day),charge(0.1,now),charge(7,now,'USD','subscription')];
+	const reader = createBudgetReader(async ({cursor,from,to},receive) => {
+		for (const row of rows.slice(cursor).filter(r=>r.time>=from && r.time<to)) receive(JSON.stringify([1,row]));
+		return {cursor:rows.length,append:!!cursor};
+	});
+	await reader.configure({budgets:[{currency:'USD',limit:100}],sessionTokens:1,perMinute:2,spike:2},[]);
+	const initial = await reader.read(1,now);
+	expect(initial.daily.costs).toMatchObject([{currency:'USD',spent:0.1}]);
+	expect(initial.budget.spent).toBe(50.1);
+	rows.push(charge(0.2,now-5),charge(0,now,'CNY','actual'));
+	const next = await reader.read(2,now+1);
+	expect(next.daily.costs).toMatchObject([{currency:'USD',spent:0.3},{currency:'CNY',spent:0}]);
+	expect(next.daily.subscriptions).toBe(1);
+	expect(next.budget.spent).toBe(50.3);
+	expect((await reader.read(2,now+day)).daily.costs).toEqual([]);
+});
+
+test('unavailable waiting sessions remain separate from confirmed counts without leaking IDs', () => {
+	const result = {totals:{waiting:2},groups:[{key:'omp',waiting:2}],pending:[['omp','ok','x'],['omp','gone','private-id']]};
+	const view = summarize({status:'active',sources:[{tool:'omp',instance:'ok',status:'active'}],uncertain:[['omp','gone','private-id']]},result);
+	expect(view).toMatchObject({waiting:1,unverified:1,tools:[{tool:'omp',waiting:1,unverified:1}]});
+	expect(JSON.stringify(view)).not.toContain('private-id');
 });
 
 test('heartbeat timestamps do not change displayed data until all instances are stale', () => {
-	const view = (times:number[]) => summarize({status:'active',sources:times.map(lastSuccess=>({tool:'pi',status:'active',lastSuccess}))}, {groups:[]}, 500000);
+	const view = (times:number[]) => summarize({status:'active',sources:times.map(lastSuccess=>({tool:'pi',status:'active',lastSuccess}))}, {groups:[{key:'pi',sessions:1}]}, 500000);
 	expect(view([200000])).toEqual(view([490000]));
 	expect(view([199999]).tools[0].stale).toBe(true);
 	expect(view([199999,490000]).tools[0].stale).toBe(false);
 	expect(view([490000,199999]).tools[0].stale).toBe(false);
 });
 
-test('separates zero, missing, and failed tools without forwarding source paths', () => {
-	const data = summarize({status: 'active', sources: [{tool:'pi',status:'failed',root:'private'}, {tool:'omp',status:'empty'}]}, {totals:{total:0},groups:[{key:'codex',total:0}]});
-	expect(data.tools.map((row:any) => [row.tool,row.total,row.status])).toEqual([['codex',0,'missing'],['pi',null,'failed'],['omp',null,'empty']]);
+test('hides empty tools but keeps zero-token sessions, subagents, and usage without a known total', () => {
+	const data = summarize({status:'active',sources:[{tool:'pi',status:'failed',root:'private'},{tool:'omp',status:'empty'},
+		{tool:'gemini',status:'failed'},{tool:'claude',status:'scanning'}]}, {groups:[{key:'codex',sessions:1,total:0},
+		{key:'pi',children:1},{key:'antigravity',unknownSessions:1},{key:'dsh',count:1},{key:'omp',total:0}]});
+	expect(data.tools.map((row:any) => [row.tool,row.total,row.status])).toEqual([['codex',0,'missing'],['pi',null,'failed'],
+		['antigravity',null,'missing'],['dsh',null,'missing']]);
 	expect(JSON.stringify(data)).not.toContain('private');
 });

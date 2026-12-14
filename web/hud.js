@@ -67,6 +67,7 @@ function el(tag, props = {}, ...children) {
 		else if (key === "text") node.textContent = String(value);
 		else if (key.startsWith("on")) node.addEventListener(key.slice(2), value);
 		else if (key === "checked") node.checked = Boolean(value);
+		else if (key === 'disabled') node.disabled = Boolean(value);
 		else if (key === "selected") node.selected = Boolean(value);
 		else if (key === "value") node.value = value;
 		else node.setAttribute(key, String(value));
@@ -584,7 +585,7 @@ function renderModelsPanel() {
 	}
 	for (const role of entries) {
 		const selector = roles[role];
-		const input = el("input", { value: roleDrafts.get(role)?.value ?? (typeof selector === "string" ? selector : "") });
+		const input = el("input", { disabled: state.full.readOnly, value: roleDrafts.get(role)?.value ?? (typeof selector === "string" ? selector : "") });
 		input.addEventListener("input", () => roleDrafts.set(role, { value: input.value }));
 		container.append(
 			el(
@@ -597,6 +598,7 @@ function renderModelsPanel() {
 					{
 						class: "hud-icon",
 						title: "保存角色",
+						disabled: state.full.readOnly,
 						onclick: event => {
 							const draft = roleDrafts.get(role);
 							if (!draft) return;
@@ -622,7 +624,7 @@ function configuredProvider(id) {
 
 function syncOverrideAction() {
 	const button = $("hud-ov-save");
-	button.disabled = !configuredProvider($("hud-ov-provider").value) || button.dataset.saving === "true";
+	button.disabled = state.full?.readOnly || !configuredProvider($("hud-ov-provider").value) || button.dataset.saving === "true";
 }
 
 function renderProvidersPanel() {
@@ -692,6 +694,11 @@ async function loadFull() {
 			if (!response.ok) throw new Error("state " + response.status);
 			const full = await response.json();
 			if (state.full && full.live.now < state.full.live.now && full.live.pid === state.full.live.pid) return;
+			if (full.readOnly && !state.full?.readOnly) {
+				for (const control of document.querySelectorAll('.hud-form input, .hud-form select, .hud-form button, #hud-refresh, #hud-refresh2')) control.disabled = true;
+				$('hud-refresh').textContent = '只读';
+				$('hud-refresh').title = '修改配置需以 admin 登录';
+			}
 			state.full = full;
 			if (!state.live || (full.live?.now ?? 0) >= (state.live.now ?? 0)) state.live = full.live;
 			renderCompact();

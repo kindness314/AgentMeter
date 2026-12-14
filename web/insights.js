@@ -1,4 +1,5 @@
 import { inputSize, pricingStatus } from './analytics.js';
+import { Amount } from './amount.js';
 
 const rounded = value => Number(value.toPrecision(14));
 const billable = row => row.amountType !== 'subscription' && pricingStatus(row) === 'priced';
@@ -38,10 +39,11 @@ export function changes(history, metadata, dimension, currency) {
 		const value = currency ? (row.currency === currency && billable(row) ? row.amount : null) : row.total;
 		if (value == null) return;
 		side.samples++;
-		side.value = (side.value ?? 0) + value;
+		if (currency) (side.value ??= new Amount()).add(value);
+		else side.value = (side.value ?? 0) + value;
 	};
 	history.visitUsage(metadata, collect('current'), collect('previous'));
-	let increase = 0, decrease = 0, measured = false;
+	let increase = currency ? new Amount() : 0, decrease = currency ? new Amount() : 0, measured = false;
 	const items = [...groups.values()];
 	for (const item of items) {
 		const { current, previous } = item;
@@ -49,22 +51,27 @@ export function changes(history, metadata, dimension, currency) {
 		if (!current.samples && !previous.samples) continue;
 		measured = true;
 		if (currency) {
-			if (current.samples) current.value = rounded(current.value);
-			if (previous.samples) previous.value = rounded(previous.value);
+			const delta = current.value ?? new Amount();
+			current.value = current.value?.number() ?? null;
+			if (previous.value) {
+				delta.combine(-previous.value.units, previous.value.scale);
+				previous.value = previous.value.number();
+			}
+			item.delta = delta.number();
+			if (delta.units > 0n) increase.combine(delta.units, delta.scale);
+			else decrease.combine(-delta.units, delta.scale);
+		} else {
+			item.delta = (current.value ?? 0) - (previous.value ?? 0);
+			if (item.delta > 0) increase += item.delta;
+			else decrease -= item.delta;
 		}
-		const delta = (current.value ?? 0) - (previous.value ?? 0);
-		item.delta = currency ? rounded(delta) : delta;
-		if (item.delta > 0) increase += item.delta;
-		else decrease -= item.delta;
 	}
 	items.sort((a, b) => (b.delta ?? -Infinity) - (a.delta ?? -Infinity));
-	if (currency) {
-		increase = rounded(increase);
-		decrease = rounded(decrease);
-	}
-	const net = increase - decrease;
-	return { items, order: 'increase', increase: measured ? increase : null, decrease: measured ? decrease : null,
-		net: !measured ? null : currency ? rounded(net) : net };
+	if (!measured) return { items, order: 'increase', increase: null, decrease: null, net: null };
+	if (!currency) return { items, order: 'increase', increase, decrease, net: increase - decrease };
+	const gained = increase.number();
+	increase.combine(-decrease.units, decrease.scale);
+	return { items, order: 'increase', increase: gained, decrease: decrease.number(), net: increase.number() };
 }
 
 export function changeEvidence(history, metadata, dimension, key) {
@@ -78,7 +85,7 @@ export function changeEvidence(history, metadata, dimension, key) {
 }
 
 function windowStats(rows, offset) {
-	let input = 0, read = 0, amount = 0;
+	let input = 0, read = 0, amount = new Amount();
 	const currency = rows[offset].currency;
 	for (let i = offset; i < offset + 3; i++) {
 		const row = rows[i];
@@ -88,10 +95,10 @@ function windowStats(rows, offset) {
 		if (!size || row.cacheRead == null) read = null;
 		else if (read != null) read += row.cacheRead;
 		if (!billable(row) || row.currency !== currency) amount = null;
-		else if (amount != null) amount += row.amount;
+		else amount?.add(row.amount);
 	}
 	return { input: input == null ? null : input / 3, cache: read == null ? null : read / input,
-		currency, amount: amount == null ? null : rounded(amount / 3) };
+		currency, amount: amount == null ? null : rounded(amount.number() / 3) };
 }
 
 function compareWindows(item, first, last) {
@@ -143,8 +150,10 @@ export function diagnostics(events) {
 		const { item, first, last } = state;
 		item.time = row.time;
 		if (row.kind === 'tool_error') { item.toolErrors++; continue; }
-		item.requests++;
-		if (row.request) item.attempts = Math.max(item.attempts, attemptCount(state.attempts ??= new Map(), row));
+		if (!row.failedUsage) {
+			item.requests++;
+			if (row.request) item.attempts = Math.max(item.attempts, attemptCount(state.attempts ??= new Map(), row));
+		}
 		if (row.kind === 'error') { item.errors++; continue; }
 		item.count++;
 		if (first.length < 4) first.push(row);

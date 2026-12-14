@@ -1046,7 +1046,7 @@ export function settingsSnapshot(paths: Paths): SettingsSnapshot {
 		const missing = (error as NodeJS.ErrnoException).code === "ENOENT";
 		return {
 			at: Date.now(), source: "defaults", values: settingsValues(undefined),
-			error: missing ? undefined : `Cannot read ${file}: ${error instanceof Error ? error.message : String(error)}`,
+			error: missing ? undefined : '无法读取设置，请检查配置文件格式和权限',
 		};
 	}
 }
@@ -1070,7 +1070,6 @@ export interface CatalogModel {
 	input?: string[];
 	cost?: { input?: number; output?: number; cacheRead?: number; cacheWrite?: number };
 	pricingStatus?: string;
-	thinking?: unknown;
 }
 
 export interface CatalogSnapshot {
@@ -1120,6 +1119,21 @@ export function catalogSnapshot(paths: Paths): CatalogSnapshot {
 	return cache.value ?? fileCatalog(paths);
 }
 
+// CLI model objects can also contain provider options, headers and credentials.
+function catalogEntry(model: CatalogModel): CatalogModel {
+	const {provider, kind, id, selector, name} = model;
+	if (![provider, kind, id, selector, name].every(value => typeof value === 'string')) throw Error('Invalid model');
+	const entry: CatalogModel = {provider, kind, id, selector, name};
+	for (const key of ['contextWindow','maxTokens','maxContextWindow'] as const) {
+		if (typeof model[key] === 'number') entry[key] = model[key];
+	}
+	if (typeof model.pricingStatus === 'string') entry.pricingStatus = model.pricingStatus;
+	if (typeof model.reasoning === 'boolean') entry.reasoning = model.reasoning;
+	if (Array.isArray(model.input)) entry.input = model.input.filter(value => typeof value === 'string');
+	if (model.cost) entry.cost = asModelCost(model.cost);
+	return entry;
+}
+
 export function refreshCatalog(paths: Paths, action: CatalogAction = "list"): Promise<CatalogSnapshot> {
 	if (usesFileCatalog(paths)) {
 		invalidateModelsConfig();
@@ -1132,20 +1146,19 @@ export function refreshCatalog(paths: Paths, action: CatalogAction = "list"): Pr
 	args.push("--json", "--no-extensions", "--kind", "all");
 	const timeout = discover ? 180_000 : 40_000;
 	const pending = (async () => {
+		const failed = (error: string) => cache.value?.source === 'cli' ? { ...cache.value, error } : fileCatalog(paths, error);
 		try {
 			const result = await runOmp(args, timeout);
-			if (result.timedOut) throw new Error(`Timed out after ${timeout / 1000}s`);
-			if (result.code !== 0) throw new Error(result.stderr.trim() || result.stdout.trim().slice(0, 300) || `Exited ${result.code}`);
-			const configError = result.stderr.indexOf("Warning: models.yml validation failed");
-			if (configError !== -1) throw new Error(result.stderr.slice(configError).trim());
+			if (result.timedOut) return failed('读取模型目录超时');
+			if (result.stderr.includes('Warning: models.yml validation failed')) return failed('models.yml 校验失败，请检查供应商配置');
+			if (result.code !== 0) return failed('模型目录命令执行失败');
 			const { models } = JSON.parse(result.stdout) as { models?: CatalogModel[] };
-			if (!Array.isArray(models)) throw new Error("Expected a models array");
-			const discoveryErrors = result.stderr.match(/^Warning: .+ model discovery failed .+$/gm)?.join("\n");
-			if (discoveryErrors && cache.value?.source === "cli") throw new Error(discoveryErrors);
-			return { at: Date.now(), source: "cli" as const, models, error: discoveryErrors };
-		} catch (error) {
-			const message = `omp ${args.join(" ")} failed: ${error instanceof Error ? error.message : String(error)}`;
-			return cache.value?.source === "cli" ? { ...cache.value, error: message } : fileCatalog(paths, message);
+			if (!Array.isArray(models)) return failed('模型目录格式错误');
+			const error = /^Warning: .+ model discovery failed /m.test(result.stderr) ? '模型发现失败，请检查供应商连接' : undefined;
+			if (error && cache.value?.source === 'cli') return failed(error);
+			return { at: Date.now(), source: 'cli' as const, models: models.map(catalogEntry), error };
+		} catch {
+			return failed('无法加载模型目录');
 		}
 	})();
 	cache.pending = { action, result: pending };
@@ -1173,7 +1186,6 @@ export interface ProviderConfigView {
 	api?: string;
 	auth?: string;
 	apiKeyKind: "none" | "env" | "literal" | "command";
-	apiKeyName?: string;
 	discovery?: string;
 	modelCount: number;
 	models: Array<Omit<CatalogModel, "provider" | "selector" | "name"> & { name?: string; api?: string }>;
@@ -1190,10 +1202,18 @@ export interface ModelsConfigSnapshot {
 
 let modelsConfigCache: { signature: string; value: ModelsConfigSnapshot } | null = null;
 
-function describeApiKey(value: unknown): Pick<ProviderConfigView, "apiKeyKind" | "apiKeyName"> {
+function providerOrigin(value: unknown) {
+	if (typeof value !== 'string') return;
+	try {
+		const url = new URL(value);
+		if (url.protocol === 'http:' || url.protocol === 'https:') return url.origin;
+	} catch { /* Never echo a malformed address. */ }
+}
+
+function describeApiKey(value: unknown): Pick<ProviderConfigView, 'apiKeyKind'> {
 	if (typeof value !== "string" || value.length === 0) return { apiKeyKind: "none" };
 	if (value.startsWith("!")) return { apiKeyKind: "command" };
-	if (/^[A-Z][A-Z0-9_]*$/.test(value)) return { apiKeyKind: "env", apiKeyName: value };
+	if (/^[A-Z][A-Z0-9_]*$/.test(value)) return { apiKeyKind: "env" };
 	return { apiKeyKind: "literal" };
 }
 
@@ -1207,7 +1227,7 @@ function asModelCost(value: unknown): CatalogModel["cost"] {
 	return cost;
 }
 
-export function modelsConfigSnapshot(paths: Paths): ModelsConfigSnapshot & { text?: string } {
+export function modelsConfigSnapshot(paths: Paths): ModelsConfigSnapshot {
 	const empty: ModelsConfigSnapshot = { at: Date.now(), file: paths.modelsFile, providers: [] };
 	try {
 		const stat = statSync(paths.modelsFile);
@@ -1256,7 +1276,7 @@ export function modelsConfigSnapshot(paths: Paths): ModelsConfigSnapshot & { tex
 			const discovery = config.discovery as { type?: unknown } | undefined;
 			providers.push({
 				id,
-				baseUrl: typeof config.baseUrl === "string" ? config.baseUrl : undefined,
+				baseUrl: providerOrigin(config.baseUrl),
 				api: providerApi,
 				auth: typeof config.auth === "string" ? config.auth : undefined,
 				...describeApiKey(config.apiKey),
@@ -1269,12 +1289,8 @@ export function modelsConfigSnapshot(paths: Paths): ModelsConfigSnapshot & { tex
 		const value: ModelsConfigSnapshot = { at: Date.now(), file: paths.modelsFile, providers };
 		modelsConfigCache = { signature, value };
 		return value;
-	} catch (error) {
-		const value = {
-			...empty,
-			error: error instanceof Error ? error.message : String(error),
-		};
-		return value;
+	} catch {
+		return { ...empty, error: '无法读取 models.yml，请检查文件格式和权限' };
 	}
 }
 

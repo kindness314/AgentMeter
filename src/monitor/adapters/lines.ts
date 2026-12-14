@@ -2,6 +2,7 @@ import { closeSync, createReadStream, openSync, readSync } from 'node:fs';
 import { pipeline } from 'node:stream/promises';
 import { setImmediate } from 'node:timers/promises';
 import { createGunzip } from 'node:zlib';
+import { archiveLimit, decodeFrames } from './zstd';
 import type { UsageEvent } from '../events';
 
 export const roots: Record<string, string[]> = {
@@ -12,7 +13,8 @@ export const roots: Record<string, string[]> = {
 
 export function matches(tool: string, relative: string): boolean {
 	if (tool === 'omp' && /(?:^|\/)changes\.jsonl(?:\.gz)?$/i.test(relative)) return false;
-	if (!Object.hasOwn(roots, tool) || !/\.jsonl(?:\.gz)?$/i.test(relative)) return false;
+	if (!Object.hasOwn(roots, tool)) return false;
+	if (!/\.jsonl(?:\.gz)?$/i.test(relative) && !(tool === 'codex' && /\.jsonl\.zst$/i.test(relative))) return false;
 	return relative.split('/').every(part => part && !/^[.]|[\\:]|(?:^|[._-])(?:auth|oauth|credentials?|api[_-]?keys?|secrets?|tokens?|settings|config|history|debug|telemetry|cookies?)(?:[._-]|$)/i.test(part));
 }
 
@@ -59,6 +61,13 @@ function codexFailure(error: Row) {
 	return connection ? '网络' : classify(error.message);
 }
 
+type PendingUsage = Pick<UsageEvent, 'time' | 'request' | 'input' | 'output' | 'cacheRead' | 'cacheWrite' | 'amount'>;
+function measured(usage: PendingUsage, amount = usage.amount, cacheWrite = usage.cacheWrite): PendingUsage | true {
+	if (cacheWrite != null && amount != null) return true;
+	const {time, request, input, output, cacheRead} = usage;
+	return {time, request, input, output, cacheRead, cacheWrite, amount};
+}
+
 interface State {
 	next: number;
 	session?: string;
@@ -71,7 +80,12 @@ interface State {
 	start?: number;
 	forkedAt?: string;
 	previous?: Row;
-	recent?: [string, boolean][];
+	reported?: Row;
+	previousUsageId?: string;
+	counterTime?: number;
+	counterIds?: Map<number, number>;
+	questions?: Set<string>;
+	recent?: [string, true | PendingUsage][];
 }
 // Cold resume replays metadata only. Keep hot append cursors bounded and free of message content.
 const cursors = new Map<string, State>();
@@ -99,25 +113,65 @@ function tokens(u: Row, tool: string) {
 	return { input, output, cacheRead, cacheWrite, total, metering: codex ? '输入包含缓存读取，输出包含推理' : split };
 }
 
+function codexStep(snapshot: Row, before: Row | undefined, total: number) {
+	const prior = count(before?.total_tokens);
+	if (total === prior || total === 0) return;
+	if (!before || prior == null || total < prior) return tokens(snapshot,'codex');
+	const delta: Row = {};
+	for (const key of ['input_tokens','cached_input_tokens','output_tokens','total_tokens']) {
+		const value = count(snapshot[key]), previous = count(before[key]);
+		if (value != null && previous != null) delta[key] = count(value - previous);
+	}
+	return tokens(delta,'codex');
+}
+
 function codexUsage(state: State, info: Row) {
 	const last = object(info.last_token_usage);
 	const current = object(info.total_token_usage);
-	const total = count(current.total_tokens);
-	if (total == null) return Object.keys(last).length ? tokens(last, 'codex') : undefined;
-	const before = state.previous;
-	const prior = count(before?.total_tokens);
-	const delta: Row = {};
-	const snapshot: Row = {};
-	for (const key of ['input_tokens','cached_input_tokens','output_tokens','total_tokens']) {
-		const value = count(current[key]);
-		const previous = count(before?.[key]);
-		snapshot[key] = value;
-		if (value != null && previous != null) delta[key] = count(value - previous);
-	}
+	// Codex includes cache reads in input and reasoning in output. A cumulative
+	// snapshot can omit its total while still supplying both complete components.
+	const reported = count(current.total_tokens);
+	const total = reported ?? (current.total_tokens == null ? count(tokens(current,'codex').total) : undefined);
+	if (total == null) return Object.keys(last).length ? {usage:tokens(last,'codex')} : undefined;
+	const before = state.previous, legacy = state.reported;
+	const snapshot = {input_tokens:count(current.input_tokens),output_tokens:count(current.output_tokens),
+		cached_input_tokens:count(current.cached_input_tokens),total_tokens:total};
 	state.previous = snapshot;
-	if (total === prior || total === 0) return;
-	if (count(last.total_tokens) != null) return tokens(last, 'codex');
-	return tokens(prior == null || total < prior ? current : delta, 'codex');
+	if (reported != null) state.reported = snapshot;
+	const step = codexStep(snapshot,before,total);
+	// v4 tracked explicit cumulative totals only. In their absence it persisted
+	// the last components, even when those components omitted total_tokens.
+	const single = count(last.total_tokens) != null;
+	const old = reported == null ? (Object.keys(last).length ? tokens(last,'codex') : undefined)
+		: before !== legacy && total !== legacy?.total_tokens && total > 0
+			? (single ? tokens(last,'codex') : codexStep(snapshot,legacy,total)) : undefined;
+	if (!step) {
+		if (old && total > 0 && state.previousUsageId) return {usage:old, duplicateOf:state.previousUsageId};
+		return;
+	}
+	if (!single) return old ? {usage:step,total,codexLegacy:old} : {usage:step,total};
+	const usage = tokens(last,'codex');
+	// Never assign a multi-request delta to one response or replace an explicit zero.
+	if (usage.total === step.total && (usage.input == null || usage.input === step.input)
+		&& (usage.output == null || usage.output === step.output)) {
+		usage.input ??= step.input;
+		usage.output ??= step.output;
+		if (step.cacheRead != null && usage.input != null && step.cacheRead <= usage.input) usage.cacheRead ??= step.cacheRead;
+	}
+	return {usage,total};
+}
+
+// Keep only call IDs. Several questions can be outstanding in a single session.
+function ask(state: State, id: unknown) {
+	const key = text(id);
+	if (!key) return false;
+	const questions = state.questions ??= new Set();
+	questions.add(key);
+	return true;
+}
+function answered(state: State, id: unknown) {
+	const key = text(id);
+	return key && state.questions?.delete(key) && !state.questions.size;
 }
 
 function decode(tool: string, relative: string, state: State, row: Row, position: number): UsageEvent[] {
@@ -138,6 +192,10 @@ function decode(tool: string, relative: string, state: State, row: Row, position
 		const session = text(h.id);
 		if (session !== state.session) {
 			state.previous = undefined;
+			state.reported = undefined;
+			state.previousUsageId = undefined;
+			state.counterIds = undefined;
+			state.questions = undefined;
 			state.model = undefined;
 		}
 		state.session = session;
@@ -152,6 +210,7 @@ function decode(tool: string, relative: string, state: State, row: Row, position
 		const base = text(row.sessionId)!;
 		const session = agent ? `${base}:${agent}` : base;
 		if (session !== state.session) {
+			state.questions = undefined;
 			state.project = undefined;
 			state.entry = undefined;
 		}
@@ -181,14 +240,62 @@ function decode(tool: string, relative: string, state: State, row: Row, position
 		project: state.project, provider: state.provider, model: state.model, entry: state.entry, request };
 	if (header) return [{ ...event, id: 'session', kind: 'session' }];
 	if (codex && row.type === 'event_msg' && p.type === 'token_count') {
-		const usage = codexUsage(state, object(p.info));
-		if (!usage || inherited) return [];
-		return [{ ...event, ...usage, id: request ?? `tokens-${time}-${count(state.previous?.total_tokens) ?? usage.total}`, kind: 'usage', model: text(p.model) ?? state.model }];
+		const info = object(p.info);
+		const result = codexUsage(state, info);
+		if (!result || inherited) return [];
+		const {usage} = result;
+		let usageId = request;
+		if (!usageId) {
+			const previous = Object.keys(object(info.last_token_usage)).length ? state.reported : state.previous;
+			const counter = count(previous?.total_tokens) ?? usage.total;
+			usageId = `tokens-${time}-${counter}`;
+			// The first observation owns the v4/v7 key. Later equal responses at the
+			// same instant are identified by their distinct cumulative snapshots.
+			if ('total' in result && result.total != null && counter != null) {
+				if (state.counterTime !== time) {
+					state.counterTime = time;
+					state.counterIds?.clear();
+				}
+				const ids = state.counterIds ??= new Map();
+				const first = ids.get(counter);
+				if (first == null) ids.set(counter,result.total);
+				else if (first !== result.total) usageId += `-${result.total}`;
+			}
+		}
+		const measured: UsageEvent = { ...event, ...usage, id:usageId, kind:'usage', model:text(p.model) ?? state.model };
+		if ('duplicateOf' in result && result.duplicateOf) {
+			if (usageId === result.duplicateOf) return [];
+			measured.codexDuplicateOf = result.duplicateOf;
+		} else if ('total' in result && result.total != null) state.previousUsageId = usageId;
+		if ('codexLegacy' in result) measured.codexLegacy = result.codexLegacy;
+		return [measured];
 	}
 	if (inherited) return [];
+	if (codex && row.type === 'response_item') {
+		if (p.type === 'function_call' && (p.name === 'request_user_input' || p.name === 'request_permissions') && ask(state,p.call_id))
+			return [{...event,kind:'waiting'}];
+		if ((p.type === 'function_call_output' || p.type === 'custom_tool_call_output') && answered(state,p.call_id)) return [{...event,kind:'active'}];
+		return [];
+	}
+	if (!claude && !codex && row.type === 'custom' && row.customType === 'tool_execution_start') {
+		const data = object(row.data);
+		if (data.toolName === 'ask' && typeof data.toolCallId === 'string' && !state.questions?.has(data.toolCallId) && ask(state,data.toolCallId))
+			return [{...event,kind:'waiting'}];
+		return [];
+	}
+	if ((tool === 'pi' || tool === 'omp') && row.type === 'session_shutdown' && Number.isFinite(time)) {
+		state.questions = undefined;
+		return [{...event,kind:'exited'}];
+	}
 	if (codex && row.type === 'event_msg') {
 		switch (p.type) {
-			case 'task_started': case 'turn_started': case 'user_message': event.kind = 'active'; break;
+			case 'request_user_input': case 'request_permissions': case 'exec_approval_request': case 'apply_patch_approval_request':
+				if (!ask(state,p.call_id ?? p.id)) return [];
+				return [{...event,kind:'waiting'}];
+			case 'exec_command_begin': case 'patch_apply_begin':
+				return answered(state,p.call_id ?? p.id) ? [{...event,kind:'active'}] : [];
+			case 'user_message': return [{...event,kind:state.questions?.size ? 'waiting' : 'active'}];
+			case 'task_started': case 'turn_started': event.kind = 'active'; break;
 			case 'task_complete': case 'turn_complete': {
 				// This resolves the turn. An independent request error may already have been emitted.
 				const error = object(p.error);
@@ -197,6 +304,7 @@ function decode(tool: string, relative: string, state: State, row: Row, position
 				event.durationMs = count(p.duration_ms);
 				break;
 			}
+			case 'shutdown_complete': event.kind = 'exited'; break;
 			case 'turn_aborted': event.kind = 'exited'; event.errorClass = '中断'; break;
 			case 'error': case 'stream_error': event.kind = 'error'; event.errorClass = classify(p.message); break;
 			case 'patch_apply_end': {
@@ -216,6 +324,9 @@ function decode(tool: string, relative: string, state: State, row: Row, position
 			}
 			default: return [];
 		}
+		if (event.kind === 'tool' || event.kind === 'tool_error') {
+			if (answered(state,p.call_id)) return [event,{...eventBase(event),id:`${id}:resume`,kind:'active'}];
+		} else if (event.kind !== 'error') state.questions = undefined;
 		return [event];
 	}
 	if (codex) return [];
@@ -226,10 +337,18 @@ function decode(tool: string, relative: string, state: State, row: Row, position
 	const role = m.role ?? row.type;
 	if (role === 'user') {
 		const results = Array.isArray(m.content) ? m.content.filter(item => item?.type === 'tool_result') : [];
-		if (results.length) return results.map((item, index) => ({ ...event, id: `${id}:${index}`, kind: item.is_error ? 'tool_error' : 'tool', errorClass: item.is_error ? '工具' : undefined }));
-		return [{ ...event, kind: 'active' }];
+		if (results.length) {
+			const events: UsageEvent[] = results.map((item, index) => ({ ...event, id: `${id}:${index}`, kind: item.is_error ? 'tool_error' : 'tool', errorClass: item.is_error ? '工具' : undefined }));
+			if (results.some(item => answered(state,item.tool_use_id))) events.push({...eventBase(event),id:`${id}:resume`,kind:'active'});
+			return events;
+		}
+		return [{ ...event, kind: state.questions?.size ? 'waiting' : 'active' }];
 	}
-	if (role === 'toolResult') return [{ ...event, kind: m.isError ? 'tool_error' : 'tool', errorClass: m.isError ? '工具' : undefined }];
+	if (role === 'toolResult') {
+		const events: UsageEvent[] = [{ ...event, kind: m.isError ? 'tool_error' : 'tool', errorClass: m.isError ? '工具' : undefined }];
+		if (answered(state,m.toolCallId)) events.push({...eventBase(event),id:`${id}:resume`,kind:'active'});
+		return events;
+	}
 	if (role !== 'assistant' && row.type !== 'model_usage') return [];
 	const u = object(m.usage);
 	// Older Claude transcripts may store a per-response estimate outside message.usage.
@@ -245,7 +364,26 @@ function decode(tool: string, relative: string, state: State, row: Row, position
 	Object.assign(event, tokens(u, tool), { model: text(m.model) ?? state.model, provider: text(m.provider) ?? state.provider,
 		protocol: text(m.api), durationMs: count(m.duration ?? m.durationMs) });
 	const stop = m.stopReason ?? m.stop_reason;
-	if (!error && row.type !== 'model_usage' && (stop === 'stop' || stop === 'end_turn')) return [event, { ...eventBase(event), id: `${event.id}:end`, kind: 'completed' }];
+	if (state.questions?.size && (stop === 'aborted' || stop === 'error')) {
+		state.questions = undefined;
+		return [event,{...eventBase(event),id:`${event.id}:end`,kind:stop === 'aborted' ? 'exited' : 'failed'}];
+	}
+	if (!error && row.type !== 'model_usage') {
+		let waiting = false;
+		if (Array.isArray(m.content)) for (const block of m.content) {
+			if (claude ? block?.type === 'tool_use' && (block.name === 'AskUserQuestion' || block.name === 'ExitPlanMode')
+				: block?.type === 'toolCall' && block.name === 'ask') {
+				if (ask(state,block.id)) waiting = true;
+			}
+		}
+		if (waiting) return [event,{...eventBase(event),id:`${event.id}:waiting`,kind:'waiting'}];
+		if (stop === 'stop' || stop === 'end_turn') {
+			state.questions = undefined;
+			return [event, { ...eventBase(event), id: `${event.id}:end`, kind: 'completed' }];
+		}
+	}
+	if (state.questions?.size && event.kind === 'unknown')
+		return [event,{...eventBase(event),id:`${event.id}:waiting`,kind:'waiting'}];
 	return [event];
 }
 
@@ -258,11 +396,14 @@ export async function read(input: { tool: string; file: string; relative: string
 	if (!matches(tool, relative)) throw Error('unsupported');
 	const events: UsageEvent[] = [];
 	if (offset === size) return { next: offset, events };
-	const compressed = /\.gz$/i.test(relative);
+	const zstd = /\.zst$/i.test(relative);
+	const compressed = zstd || /\.gz$/i.test(relative);
 	const key = `${tool}:${file}`;
 	const cached = cursors.get(key);
 	const state: State = !compressed && offset && cached?.next === offset ? { ...cached } : { next: 0 };
-	// False means the first measured Claude segment still lacks a price.
+	if (state.questions) state.questions = new Set(state.questions);
+	if (state.counterIds) state.counterIds = new Map(state.counterIds);
+	// Measured Claude segments can gain a price and cache writes independently.
 	const seen = new Map(state.recent);
 	let records = 0;
 	function consume(line: Buffer, length: number, pendingTail = false) {
@@ -277,16 +418,23 @@ export async function read(input: { tool: string; file: string; relative: string
 		state.next += length;
 		records++;
 		for (const event of decode(tool, relative, state, row, position)) {
+			if (event.kind === 'active' || event.kind === 'waiting' || event.kind === 'completed' || event.kind === 'failed' || event.kind === 'exited')
+				event.stateOrder = position + 1;
 			if (!Number.isSafeInteger(event.time)) throw Error('malformed');
 			const identity = `${event.session}\0${event.id}`;
-			const complete = seen.get(identity);
-			if (complete === true) continue;
-			if (complete === false) {
-				if (event.kind !== 'usage' || event.amount == null) continue;
-				seen.set(identity,true);
+			const prior = seen.get(identity);
+			if (prior === true) continue;
+			if (prior) {
+				if (event.kind !== 'usage' || (prior.request && event.request && prior.request !== event.request)) continue;
+				const price = prior.amount == null && event.amount != null;
+				const cache = prior.cacheWrite == null && event.cacheWrite != null && prior.time === event.time &&
+					prior.input === event.input && prior.output === event.output && prior.cacheRead === event.cacheRead;
+				if (!price && !cache) continue;
+				if (prior.amount != null) Object.assign(event, {amount: prior.amount, amountType: 'estimated', currency: 'USD'});
+				seen.set(identity, measured(prior, event.amount, cache ? event.cacheWrite : prior.cacheWrite));
 			} else if (tool === 'claude' && (event.kind === 'unknown' || event.kind === 'usage')) {
 				// Text and price-only fragments can precede the first measured usage.
-				if (event.total != null) seen.set(identity,event.amount != null);
+				if (event.total != null) seen.set(identity, measured(event));
 			} else seen.set(identity,true);
 			if (position >= offset) events.push(event);
 		}
@@ -312,7 +460,13 @@ export async function read(input: { tool: string; file: string; relative: string
 	}
 	const block = 512 * 1024;
 	try {
-		if (compressed) {
+		if (zstd) {
+			// A rollout may contain several frames, including separate header and body frames.
+			if (size > archiveLimit) throw Error('malformed');
+			const bytes = await Bun.file(file).slice(0,size).bytes();
+			if (bytes.length !== size) throw Error('malformed');
+			for (const frame of decodeFrames(bytes)) scan(frame);
+		} else if (compressed) {
 			const stream = createReadStream(file, { end: size - 1, highWaterMark: Math.min(block, size) });
 			await pipeline(stream, createGunzip(), async (chunks: AsyncIterable<Buffer>) => {
 				for await (const chunk of chunks) scan(chunk);

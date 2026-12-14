@@ -44,6 +44,7 @@ async function fixture() {
 		frameRounding = 0;
 		visible = false;
 		webContents = Object.assign(new EventEmitter(), {
+			setWindowOpenHandler: (handler: () => unknown) => handlers.set('window-open', handler),
 			setZoomFactor: () => {}, setZoomLevel: () => {}, setVisualZoomLevelLimits: () => Promise.resolve(),
 			send: (channel: string, visible: boolean) => this.emit(channel, visible),
 		});
@@ -66,7 +67,7 @@ async function fixture() {
 	const electron = { app, BrowserWindow: FakeWindow, ipcMain: ipc, screen, shell: {}, desktopCapturer };
 	const source = readFileSync(path.join(import.meta.dir, "main.cjs"), "utf8");
 	runInNewContext(source, {
-		require: (id: string) => id === "electron" ? electron : id === "node:path" ? path : nativeGlass,
+		require: (id: string) => id === "electron" ? electron : id === "@hicccc77/electron-liquid-glass" ? nativeGlass : require(id),
 		process: { platform: "win32", env: {}, pid: 1, on: () => {} },
 		__dirname: import.meta.dir, URL, console, setImmediate, clearImmediate,
 	});
@@ -116,16 +117,22 @@ test("HUD keeps its usual resize anchor and restores the same window after docki
 test("HUD applies the latest content size after the native drop callback and keeps a reachable drop origin", async () => {
 	const { hud, resize, glassCalls } = await fixture();
 	hud.show();
-	hud.emit("will-move");
-	hud.bounds = { x: 1900, y: 900, width: 300, height: 118 };
+	glassCalls.length = 0;
+	for (const x of [1200, 1500, 1900]) {
+		hud.emit("will-move");
+		hud.bounds = { x, y: 900, width: 300, height: 118 };
+		hud.emit("move");
+		expect(glassCalls.at(-1)).toEqual(hud.bounds);
+	}
 	resize(432, 240);
 	hud.emit("moved");
 	expect(hud.changes).toEqual([]);
-	expect(glassCalls.at(-1)).toBe("hide");
+	expect(glassCalls).not.toContain("hide");
 	resize(432, 300);
 	await nextTurn();
 	expect(hud.changes).toEqual([{ x: 1900, y: 900, width: 432, height: 300 }]);
-	expect(glassCalls.slice(-2)).toEqual([{ x: 1900, y: 900, width: 432, height: 300 }, "show"]);
+	expect(glassCalls.at(-1)).toEqual(hud.bounds);
+	expect(glassCalls).not.toContain("show");
 });
 
 test("fractional DPI frame rounding does not turn resize feedback into a second move", async () => {
@@ -164,6 +171,18 @@ test("native glass and desktop capture use physical geometry and scale from the 
 	expect(glassCalls).toContainEqual(expect.objectContaining({ ...bounds, dpr: 1.5, cornerRadius: 30 }));
 	setSources([{ id: "screen:0:0", display_id: "1" }, { id: "screen:1:0", display_id: "2" }]);
 	expect(await capture()).toEqual({ id: "screen:1:0", displayId: 2, version: expect.any(Number), display: { x: 1920, y: 0, width: 1920, height: 1080 }, bounds, scale: 1.5 });
+});
+
+test("native glass switches to the dominant screen even while the HUD straddles the seam", async () => {
+	const { hud, displays, screen, glassCalls } = await fixture();
+	displays.push({ ...primary, id: 2, bounds: { ...primary.bounds, x: 1920 } });
+	screen.emit("display-added");
+	hud.show();
+	for (const [x, left, width] of [[1890, 1920, 270], [1660, 1660, 260], [1300, 1300, 300]]) {
+		hud.bounds = { x, y: 100, width: 300, height: 118 };
+		hud.emit("move");
+		expect(glassCalls.at(-1)).toEqual({ x: left, y: 100, width, height: 118 });
+	}
 });
 
 test("desktop capture refreshes stale IDs and uses an unmapped source only for a single display", async () => {

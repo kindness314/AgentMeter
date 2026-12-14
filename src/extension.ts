@@ -23,15 +23,15 @@ async function openDashboard(ctx: AnyContext): Promise<void> {
 		if (!central.ok) throw new Error(central.error || "dashboard unavailable");
 		const wantHud = process.env.OMP_HUD !== "0";
 		const hud = wantHud ? launchHud(central.url) : { ok: true, message: "HUD disabled" };
-		if (!hud.ok) ctx.ui.notify(`omp HUD: ${hud.message}`, "warning");
-		ctx.ui.notify(`omp dashboard · ${central.url}${central.warning ? ` · ${central.warning}` : ""}`, central.warning ? "warning" : "info");
+		if (!hud.ok) ctx.ui.notify(`AgentMeter HUD: ${hud.message}`, "warning");
+		ctx.ui.notify(`AgentMeter · ${central.url}${central.warning ? ` · ${central.warning}` : ""}`, central.warning ? "warning" : "info");
 	} catch (error) {
-		ctx.ui.notify(`omp dashboard failed: ${error instanceof Error ? error.message : String(error)}`, "error");
+		ctx.ui.notify(`AgentMeter failed: ${error instanceof Error ? error.message : String(error)}`, "error");
 	}
 }
 
 export default function dashboardExtension(pi: ExtensionAPI) {
-	pi.setLabel("omp dashboard");
+	pi.setLabel("AgentMeter");
 	let stopRefresh: (() => void) | undefined;
 	const startRefresh = (ctx: AnyContext) => {
 		stopRefresh?.();
@@ -45,7 +45,7 @@ export default function dashboardExtension(pi: ExtensionAPI) {
 	};
 
 	pi.registerCommand("dashboard", {
-		description: "Open the shared omp HUD (all sessions, usage, models, subagents)",
+		description: "Open the shared AgentMeter HUD (all sessions, usage, models, subagents)",
 		handler: async (_args, commandCtx) => {
 			await openDashboard(commandCtx as unknown as AnyContext);
 		},

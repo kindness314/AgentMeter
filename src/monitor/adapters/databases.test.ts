@@ -3,6 +3,9 @@ import { afterEach, expect, test } from "bun:test";
 import { closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename } from "node:path";
 import { exclude, matches, read } from "./databases";
+import { openHistory } from '../history';
+import { analyze } from '../../../web/analytics.js';
+import { summarize } from '../../../desktop/monitor-hud.cjs';
 
 mkdirSync(".tmp", { recursive: true });
 const dirs: string[] = [];
@@ -56,6 +59,32 @@ test("discovery avoids unrelated OpenCode repository snapshots and dsh cold payl
 });
 
 const openSchema = `CREATE TABLE message(id TEXT, session_id TEXT, data TEXT);`;
+test('OpenCode question parts request attention until the question has an end time', async () => {
+	const sample = fixture('opencode','opencode.db',`${openSchema}
+		CREATE TABLE part(id TEXT, session_id TEXT, message_id TEXT, data TEXT);
+		INSERT INTO part VALUES ('p','s','m','{"type":"tool","tool":"question","callID":"c","state":{"status":"running","time":{"start":${time}}}}'),
+		('other','s','m','{"type":"tool","tool":"read","state":{"status":"running","time":{"start":${time}}}}');`);
+	expect((await sample.collect()).events.map(e=>e.kind)).toEqual(['waiting']);
+	const db = new Database(sample.file);
+	try { db.exec(`UPDATE part SET data=json_set(data,'$.state.status','completed','$.state.time.end',${time+2000}) WHERE id='p'`); }
+	finally { db.close(); }
+	const settled = (await sample.collect()).events;
+	expect(settled.find(e=>e.kind==='active')?.time).toBe(time+2000);
+	expect(settled.find(e=>e.kind==='tool')?.time).toBe(time+2000);
+});
+test('OpenCode keeps the same session waiting when only one of two parallel questions has finished', async () => {
+	const sample = fixture('opencode','opencode.db',`${openSchema}
+		CREATE TABLE part(id TEXT, session_id TEXT, message_id TEXT, data TEXT);
+		INSERT INTO part VALUES ('a','s','m','{"type":"tool","tool":"question","state":{"status":"completed","time":{"start":${time},"end":${time+20}}}}'),
+		('b','s','m','{"type":"tool","tool":"question","state":{"status":"running","time":{"start":${time+10}}}}');`);
+	const pending = async () => analyze((await sample.collect()).events.map(row=>({...row,tool:'opencode',instance:'i'}))).totals.waiting;
+	expect(await pending()).toBe(1);
+	const db = new Database(sample.file);
+	try { db.exec(`UPDATE part SET data=json_set(data,'$.state.status','error','$.state.time.end',${time+30}) WHERE id='b'`); }
+	finally { db.close(); }
+	expect(await pending()).toBe(0);
+});
+
 const assistant = {
 	role: "assistant", modelID: "test-model", providerID: "test-provider", time: { created: time, completed: time + 321 },
 	tokens: { input: 4, output: 7, reasoning: 2, cache: { read: 8, write: 1 } }, cost: 0.12,
@@ -238,6 +267,17 @@ test("Antigravity step usage accepts completed model steps only, with native tim
 	const { events } = await source.collect();
 	expect(events).toHaveLength(1);
 	expect(events[0]).toMatchObject({ kind: "usage", input: 12, output: 7, cacheWrite: 1, cacheRead: 5, total: 25, time });
+	const db = openHistory(':memory:');
+	try {
+		const source = {tool:'antigravity',instance:'default',stream:conversation,generation:1};
+		db.appendBatch(source,{from:0,to:2,events:[events[0],{...events[0],id:'second',time:time+1}]});
+		const group = () => summarize({sources:[],status:'active'},db.overview(time,time+10)).tools[0];
+		expect(group()).toMatchObject({sessionCount:1,sessions:0,unknown:1,total:50});
+		db.appendBatch({...source,stream:'conversation_metadata.json'},{from:0,to:1,events:[
+			{session:events[0].session,id:'modified',kind:'session',time:time+2}]});
+		expect(group().sessionCount).toBe(1);
+		expect(analyze(db.events()).totals).toMatchObject({sessionCount:1,newSessions:0,unknownSessions:1,total:50});
+	} finally { db.close(); }
 	expect(JSON.stringify(events)).not.toContain("PRIVATE_SENTINEL");
 });
 

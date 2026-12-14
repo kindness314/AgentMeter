@@ -43,6 +43,7 @@ async function run(BrowserWindow) {
 	let definitions;
 	let holdDefinitions;
 	let collection;
+	let readOnly = false;
 	const live = () => ({ now: Date.now(), mode: "standalone", pid: 1, today: {}, agents: [] });
 	const fixture = createServer(async (req, res) => {
 		const url = new URL(req.url, "http://127.0.0.1");
@@ -55,7 +56,7 @@ async function run(BrowserWindow) {
 		} else if (url.pathname === "/api/state") {
 			if (collection) return json({ ok: false, collection }, 503);
 			json({
-				live: live(),
+				live: live(), readOnly, controls: !readOnly,
 				models: { available: [] }, providers, sessions: { rows: sessions },
 				catalog: { source: "fixture", count: 1, models: [{ provider: "catalog-only", id: "listed", kind: "chat" }] },
 				settings: { source: "fixture", values: {} }, paths: {}, agentDefs: [],
@@ -83,7 +84,13 @@ async function run(BrowserWindow) {
 	});
 	await new Promise(resolve => fixture.listen(0, "127.0.0.1", resolve));
 	const origin = `http://127.0.0.1:${fixture.address().port}`;
-	const window = new BrowserWindow({ show: false, webPreferences: { backgroundThrottling: false } });
+	const {screen} = require('electron');
+	const secondary = process.env.OMP_SEE_TEST_SECONDARY === '1';
+	const display = secondary ? screen.getAllDisplays().find(d=>d.id!==screen.getPrimaryDisplay().id && d.workArea.width>=800 && d.workArea.height>=600) : screen.getPrimaryDisplay();
+	assert.ok(display, 'Secondary display required');
+	const {x,y} = display.workArea;
+	const window = new BrowserWindow({ x,y, show: false, webPreferences: { backgroundThrottling: false } });
+	assert.equal(screen.getDisplayMatching(window.getBounds()).id, display.id);
 	const page = code => window.webContents.executeJavaScript(code);
 	const click = selector => page(`document.querySelector(${JSON.stringify(selector)}).click()`);
 	const dispatchClick = selector => page(`document.querySelector(${JSON.stringify(selector)}).dispatchEvent(new MouseEvent("click", { bubbles: true }))`);
@@ -132,6 +139,33 @@ async function run(BrowserWindow) {
 		}
 	}
 	try {
+		await test('viewer can browse models without entering credentials or sending writes', async () => {
+			readOnly = true;
+			try {
+				await load('/');
+				await until(() => disabled('#refresh-btn'), 'viewer permissions');
+				await click('[data-tab="providers"]');
+				assert.ok(await disabled('#pv-key'));
+				assert.ok(await disabled('#save-provider'));
+				await click('[data-tab="models"]');
+				assert.ok(await disabled('#ov-save'));
+				assert.equal(await disabled('#catalog-search'),false);
+				await load('/hud.html');
+				await until(() => disabled('#hud-refresh'), 'HUD viewer permissions');
+				assert.ok(await disabled('#hud-save-task'));
+				assert.equal(writes.length,0);
+			} finally { readOnly = false; }
+		});
+		await test('provider credentials clear immediately on submission', async () => {
+			await load('/');
+			await edit('#pv-id','beta');
+			await edit('#pv-base','https://provider.example/v1');
+			await edit('#pv-key','FIXTURE_NEW_ENV');
+			await click('#save-provider');
+			await until(()=>writes.length===1,'provider update');
+			assert.equal(await value('#pv-key'),'');
+			assert.equal(writes[0][1].provider.apiKey,'FIXTURE_NEW_ENV');
+		});
 		await test("dashboard preserves unavailable model draft targets and blocks writes", async () => {
 			await load("/");
 			await click('[data-tab="models"]');
@@ -260,7 +294,11 @@ async function run(BrowserWindow) {
 		});
 		await test("HUD blocks override submission when its selected provider disappears", async () => {
 			await load("/hud.html");
+			window.setContentSize(412, 280);
 			await click("#hud-simple");
+			await afterPaint();
+			assert.ok(await page(`document.querySelector('.brand-title').getBoundingClientRect().width > 0 &&
+				document.querySelector('#hud-conn').getBoundingClientRect().right <= document.querySelector('.hud-actions').getBoundingClientRect().left`), 'Title and connection status must fit before the controls');
 			await click("#hud-expand");
 			await click('[data-hud-tab="providers"]');
 			await until(async () => await value("#hud-ov-provider") === "alpha", "HUD configured providers");

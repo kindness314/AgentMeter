@@ -16,3 +16,10 @@ test('archive export preserves incomplete coverage, real zero, and subscription 
 	expect(digestText(digest,'csv')).toContain('"omp","0","1","2","3","1","0"');
 	expect(JSON.parse(digestText(digest,'json')).tools[1].total).toBeNull();
 });
+
+test('archive totals and per-tool values retain every digit when exported', () => {
+	const report = { ...digest, total: 1234567, tools: [{ ...digest.tools[0], total: 1234567 }] };
+	expect(digestText(report,'md')).toContain('| 全部 | 1234567 |');
+	expect(digestText(report,'csv')).toContain('"omp","1234567"');
+	expect(JSON.parse(digestText(report,'json')).total).toBe(1234567);
+});

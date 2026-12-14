@@ -1,4 +1,5 @@
 import { button, display, el, list, options, time } from './monitor-panel.js';
+import { tokenValue } from './token-format.js';
 
 const kinds = {day:'日报', week:'周报', month:'月报'};
 const fmt = value => value == null ? '—' : value.toLocaleString('zh-CN');
@@ -10,7 +11,7 @@ const span = r => r.kind === 'day' ? date(r.from) : `${date(r.from)} 至 ${date(
 const money = stats => stats.costs.map(c => `${display('amountType',c.amountType)} ${c.currency} ${Number(c.amount.toPrecision(14))}`).join(' / ') || '—';
 const fields = ['工具','已知 Token','已知条数','用量条数','请求','请求错误','未计价','分币种金额'];
 const tool = row => row.tool === 'unknown' ? '未知' : display('tool',row.tool);
-const values = row => [row.total ?? '—', row.known, row.count, row.requests, row.errorCount, row.unpriced, money(row)];
+const values = (row, total = row.total ?? '—') => [total, row.known, row.count, row.requests, row.errorCount, row.unpriced, money(row)];
 
 // The archive contains only fixed tool identifiers, validated currencies and aggregate counts.
 export function digestText(data, format) {
@@ -28,7 +29,7 @@ export function digestText(data, format) {
 
 function preview(data) {
 	const summary = el('dl','metrics');
-	const total = el('dd','',fmt(data.total));
+	const total = el('dd','',tokenValue(data.total));
 	total.id = 'digest-total';
 	summary.append(el('div','',el('dt','','已知 Token'),total));
 	for (const [key,value] of [['已知 / 用量',`${fmt(data.known)} / ${fmt(data.count)}`],['请求',fmt(data.requests)],
@@ -38,7 +39,8 @@ function preview(data) {
 	return el('section','',summary,el('p','',`分币种金额　${money(data)}`),
 		el('p','muted',`生成于 ${time(data.generatedAt)} · 只合计已知用量，— 表示无样本。订阅等价单列。`),
 		el('div','heading',el('h2','','工具明细')),
-		list('自动报告工具明细',fields,data.tools,row => [tool(row), ...values(row).map(n => el('span','numeric',typeof n === 'number' ? fmt(n) : n))]));
+		list('自动报告工具明细',fields,data.tools,row => [tool(row), ...values(row,tokenValue(row.total)).map(n =>
+			el('span','numeric',typeof n === 'number' ? fmt(n) : n))]));
 }
 
 export function openDigests(runAction) {

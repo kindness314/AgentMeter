@@ -56,7 +56,7 @@ function readModelsFile(file: string): string {
 
 function parseOrThrow(text: string) {
 	const doc = parseDocument(text, { keepSourceTokens: true });
-	if (doc.errors.length > 0) throw new Error(doc.errors[0]!.message);
+	if (doc.errors.length > 0) throw new Error("Invalid YAML syntax");
 	if (doc.contents !== null && !isMap(doc.contents)) throw new Error("models.yml root is not a mapping");
 	return doc;
 }
@@ -274,6 +274,47 @@ async function addProviderModelImpl(provider: string, model: NewModelInput, file
 	return { ok: true, message: `Added ${id} to ${provider}.models`, changed: true };
 }
 
+function normalizedEndpoint(value: string): string {
+	try {
+		const url = new URL(value);
+		if (url.protocol === "https:" || url.protocol === "http:") {
+			url.pathname = url.pathname.replace(/\/$/, "");
+			return url.href;
+		}
+	} catch {
+		// Opaque or templated addresses must match literally.
+	}
+	return value;
+}
+
+interface ProviderCredentials {
+	baseUrl?: unknown;
+	apiKey?: unknown;
+	auth?: unknown;
+	headers?: unknown;
+	models?: Array<{ headers?: unknown }>;
+	modelOverrides?: Record<string, { headers?: unknown }>;
+}
+
+function validateEndpointChange(current: ProviderCredentials, baseUrl: string, input: ProviderInput): void {
+	const previous = current.baseUrl;
+	if (typeof previous === "string" && normalizedEndpoint(previous.trim()) === normalizedEndpoint(baseUrl)) return;
+
+	// Custom headers can carry credentials independently of the provider's API key.
+	if (current.headers || current.models?.some(model => model.headers) ||
+		Object.values(current.modelOverrides ?? {}).some(override => override.headers)) {
+		throw new Error("更改 baseUrl 前，请在 models.yml 中检查并移除自定义请求头，或使用新的供应商 id");
+	}
+	const auth = input.auth?.trim() ?? current.auth;
+	if (auth === "oauth") throw new Error("更改 baseUrl 时不能沿用 OAuth 授权，请使用新的供应商 id");
+	const key = input.apiKey?.trim();
+	if (current.apiKey || auth === "apiKey" || current.auth === "apiKey" || current.auth === "oauth") {
+		if (auth === "none" || !key || key === String(current.apiKey ?? "").trim()) {
+			throw new Error("更改 baseUrl 时请提供不同的 apiKey 或环境变量名，或使用新的供应商 id");
+		}
+	}
+}
+
 async function upsertProviderImpl(input: ProviderInput, file: string): Promise<EditResult> {
 	const original = readModelsFile(file);
 	const doc = parseOrThrow(original);
@@ -285,6 +326,7 @@ async function upsertProviderImpl(input: ProviderInput, file: string): Promise<E
 	if (input.baseUrl !== undefined) {
 		const baseUrl = input.baseUrl.trim();
 		if (!baseUrl) throw new Error("baseUrl is required when supplied");
+		if (existing) validateEndpointChange(existing.toJSON(), baseUrl, input);
 		doc.setIn([...base, "baseUrl"], baseUrl);
 	}
 	if (input.api !== undefined) doc.setIn([...base, "api"], enumValue(input.api, PROVIDER_APIS, "provider api"));

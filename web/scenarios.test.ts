@@ -1,5 +1,6 @@
 import { expect, test } from 'bun:test';
 import { simulate, subscription, decimal } from './scenarios.js';
+import { applyPrices, priceBook } from './pricing.js';
 
 const rate = { currency: 'USD', input: 2, output: 5, cacheRead: 1, cacheWrite: 3 };
 const row = Object.freeze({ kind: 'usage', tool: 'omp', input: 1000000, output: 0, cacheRead: 500000, cacheWrite: 100000,
@@ -14,6 +15,25 @@ test('same-currency deltas use only matched events, excluding subscription equiv
 	expect(result.delta).toBeCloseTo(1.6);
 	expect(result.rows[0].event).toBe(row);
 	expect(result.rows[1].cost).toBe(1.5);
+});
+
+test('simulation and reported equivalents retain decimal charges through subtraction', () => {
+	const cents = { ...rate, input: 0.01 };
+	const event = { ...row, cacheRead: 0, cacheWrite: 0, amount: 0.01 };
+	expect(simulate(Array(1000).fill(event), cents)).toMatchObject({ total: 10, baseline: 10, paired: 10, delta: 0 });
+	expect(subscription([{ ...marked, amount: 1e21 }, { ...marked, amount: 1e-20 }], 'omp', 'USD', 1e21, 'reported', rate).delta).toBe(1e-20);
+	expect(simulate([{ ...event, input: 3, output: 1, amount: 5e-6 }], { ...rate, input: 1e-20 }).delta).toBe(3e-26);
+});
+
+test('local comparisons recover exact charges after serialization and retain genuine tiny differences', () => {
+	const tiny = {...rate,tool:'omp',provider:'p',model:'m',input:1e-20};
+	const rows = [{kind:'usage',tool:'omp',provider:'p',model:'m',time:1,input:3,output:1,cacheRead:0,cacheWrite:0}];
+	applyPrices(rows,priceBook([tiny]));
+	const saved = JSON.parse(JSON.stringify(rows));
+	expect(saved[0]).toMatchObject({amount:5e-6,amountType:'local'});
+	expect(simulate(saved,tiny)).toMatchObject({baseline:5e-6,paired:5e-6,delta:0});
+	expect(simulate(saved,{...tiny,input:2e-20}).delta).toBe(3e-26);
+	expect(simulate(saved,{...tiny,input:0}).delta).toBe(-3e-26);
 });
 
 test('incomplete counts and unpriced writes cannot silently become zero', () => {

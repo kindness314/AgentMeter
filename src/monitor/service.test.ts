@@ -55,6 +55,141 @@ test("read-only rows, partial tail, stop in flight and restart without source", 
 	}
 });
 
+test('Claude permission appears without a transcript, ignores menus and separates lost evidence from exit', async () => {
+	const home = mkdtempSync(resolve('.tmp/claude-live-'));
+	const dir = resolve(home,'.claude/sessions');
+	mkdirSync(dir,{recursive:true});
+	const service = startMonitor(resolve(home,'db/history.db'),discover(home));
+	const now = Date.now()-100;
+	const status = (pid:number,waitingFor:string,t:number) => writeFileSync(resolve(dir,`${pid}.json`),JSON.stringify({
+		pid,sessionId:'live-s',status:'waiting',waitingFor,statusUpdatedAt:now+t,cwd:'PRIVATE'}));
+	const read = () => service.overview(now,now+10000).totals;
+	try {
+		status(process.pid,'dialog open',1); await service.refresh(); expect(read().waiting).toBe(0);
+		status(process.pid,'permission prompt',2); await service.refresh(); expect(read().waiting).toBe(1);
+		expect(JSON.stringify(service.events())).not.toContain('PRIVATE');
+		await service.refresh(); expect(read().waiting).toBe(1);
+		status(process.pid,'input needed',3); await service.refresh(); expect(read().waiting).toBe(1);
+		rmSync(resolve(dir,`${process.pid}.json`));
+		await service.refresh(); expect(service.snapshot().uncertain).toEqual([['claude','default','live-s']]);
+		status(2147483647,'permission prompt',4); await service.refresh();
+		expect(read()).toMatchObject({waiting:0,exited:1});
+	} finally {await service.stop();rmSync(home,{recursive:true});}
+});
+
+test('a reused Claude PID cannot reaffirm a previous session across restart', async () => {
+	const home = mkdtempSync(resolve('.tmp/claude-reuse-'));
+	const dir = resolve(home,'.claude/sessions'), db = resolve(home,'db/history.db');
+	mkdirSync(dir,{recursive:true});
+	let service = startMonitor(db,discover(home));
+	const statusUpdatedAt = Date.now()-86401000;
+	const status = (sessionId:string) => writeFileSync(resolve(dir,`${process.pid}.json`),JSON.stringify({
+		pid:process.pid,sessionId,status:'waiting',waitingFor:'permission prompt',statusUpdatedAt}));
+	try {
+		status('first'); await service.refresh(); expect(service.snapshot().uncertain).toEqual([]);
+		status('second'); await service.refresh();
+		expect(service.snapshot().uncertain).toEqual([['claude','default','first']]);
+		await service.stop(); service = startMonitor(db,discover(home)); await service.refresh();
+		expect(service.snapshot().uncertain).toEqual([['claude','default','first']]);
+	} finally { await service.stop(); rmSync(home,{recursive:true}); }
+});
+
+test('Codex same-name approvals survive duplicate, unrelated and ambiguous completions', () => {
+	const home = mkdtempSync(resolve('.tmp/codex-parallel-'));
+	const {observe} = require('../../scripts/monitor-codex-hook.cjs');
+	const file = resolve(home,'.omp-see/codex/session-parallel.json');
+	function send(hook_event_name:string,ids = {}) {
+		observe({session_id:'parallel',turn_id:'t',tool_name:'PRIVATE-tool',hook_event_name,...ids},home);
+		const saved = readFileSync(file,'utf8');
+		expect(saved).not.toContain('PRIVATE');
+		return JSON.parse(saved).status;
+	}
+	try {
+		send('PermissionRequest',{tool_use_id:'PRIVATE-a'});
+		send('PermissionRequest',{call_id:'PRIVATE-b'});
+		expect(send('PostToolUse',{call_id:'PRIVATE-a'})).toBe('waiting');
+		expect(send('PostToolUse',{call_id:'PRIVATE-a'})).toBe('waiting');
+		expect(send('PostToolUse',{call_id:'PRIVATE-other'})).toBe('waiting');
+		expect(send('PostToolUse')).toBe('waiting');
+		expect(send('PostToolUse',{tool_use_id:'PRIVATE-b'})).toBe('active');
+		send('PermissionRequest'); send('PermissionRequest');
+		expect(send('PostToolUse')).toBe('waiting');
+		expect(send('PostToolUse')).toBe('waiting');
+		expect(send('Stop')).toBe('completed');
+	} finally { rmSync(home,{recursive:true}); }
+});
+
+test('Codex hook preserves parallel requests, ignores unrelated results and never saves tool inputs', async () => {
+	const home = mkdtempSync(resolve('.tmp/codex-live-'));
+	const service = startMonitor(resolve(home,'db/history.db'),discover(home));
+	const {observe} = require('../../scripts/monitor-codex-hook.cjs');
+	const send = async (hook_event_name:string,tool_name:string) => {
+		observe({session_id:'test-session',hook_event_name,turn_id:'turn',tool_name,tool_input:{command:'PRIVATE'}},home);
+		await service.refresh();
+		return service.overview(0,Date.now()+10000).totals.waiting;
+	};
+	try {
+		expect(await send('PermissionRequest','Bash')).toBe(1);
+		expect(await send('PermissionRequest','apply_patch')).toBe(1);
+		expect(await send('PostToolUse','Bash')).toBe(1);
+		expect(await send('PostToolUse','read')).toBe(1);
+		expect(await send('PostToolUse','apply_patch')).toBe(0);
+		expect(await send('PermissionRequest','Bash')).toBe(1);
+		expect(await send('SessionEnd','')).toBe(0);
+		expect(readFileSync(resolve(home,'.omp-see/codex/session-test-session.json'),'utf8')).not.toContain('PRIVATE');
+	} finally {await service.stop();rmSync(home,{recursive:true});}
+});
+
+test('a silent older question is still reachable, and removing only one source leaves its peer live', async () => {
+	const home = mkdtempSync(resolve('.tmp/attention-health-'));
+	const service = startMonitor(resolve(home,'db/history.db'),discover(home));
+	const root = resolve(home,'custom'), dir=resolve(home,'.pi/agent/sessions');
+	const now = Date.now();
+	function question(folder:string,id:string,timestamp:number) {
+		mkdirSync(folder,{recursive:true});
+		writeFileSync(resolve(folder,id+'.jsonl'),[{type:'session',id,timestamp},{type:'message',id:'q',timestamp,
+			message:{role:'assistant',content:[{type:'toolCall',id:'q',name:'ask'}]}}].map(row=>JSON.stringify(row)+'\n').join(''));
+	}
+	try {
+		question(dir,'old',now-86401000); question(dir,'recent',now); question(root,'recent',now);
+		expect(await service.add('pi',root)).toBe(true);
+		const custom=service.snapshot().sources.find(r=>r.tool==='pi' && r.custom)!;
+		expect(service.snapshot().uncertain).toEqual([['pi','default','old']]);
+		expect(await service.remove('pi',custom.instance)).toBe(true);
+		expect(service.snapshot().uncertain?.sort()).toEqual([['pi','default','old'],['pi',custom.instance,'recent']].sort());
+		expect(service.overview(0,now+100).totals.waiting).toBe(3);
+	} finally {await service.stop();rmSync(home,{recursive:true});}
+});
+
+test('disappearing individual transcripts move to uncertain and return without new usage', async () => {
+	const home = mkdtempSync(resolve('.tmp/attention-'));
+	const dir = resolve(home,'.pi/agent/sessions'); mkdirSync(dir,{recursive:true});
+	const file = resolve(dir,'a.jsonl'), timestamp = Date.now();
+	const rows = [{type:'session',id:'a',timestamp},{type:'message',id:'q',timestamp,message:{role:'assistant',content:[{type:'toolCall',id:'q',name:'ask'}]}}].map(r=>JSON.stringify(r)+'\n').join('');
+	writeFileSync(file,rows); writeFileSync(resolve(dir,'b.jsonl'),JSON.stringify({type:'session',id:'b',timestamp})+'\n');
+	const db = resolve(home,'db/history.db'), copy = resolve(dir,'copy.jsonl');
+	let service = startMonitor(db,discover(home));
+	try {
+		await service.refresh(); expect(service.snapshot().uncertain).toEqual([]);
+		rmSync(file); await service.refresh(); expect(service.snapshot().uncertain).toEqual([['pi','default','a']]);
+		await service.stop();
+		const legacy = new Database(db);
+		try {
+			legacy.exec(`ALTER TABLE waiting_files RENAME TO saved;
+				CREATE TABLE waiting_files (tool TEXT,instance TEXT,session TEXT,id TEXT,stream TEXT NOT NULL,
+				PRIMARY KEY(tool,instance,session,id)) STRICT, WITHOUT ROWID;
+				INSERT INTO waiting_files SELECT * FROM saved; DROP TABLE saved`);
+		} finally { legacy.close(); }
+		service = startMonitor(db,discover(home)); await service.refresh();
+		expect(service.snapshot().uncertain).toEqual([['pi','default','a']]);
+		writeFileSync(copy,rows); await service.rescan('pi','default'); expect(service.snapshot().uncertain).toEqual([]);
+		writeFileSync(file,rows); await service.refresh(); expect(service.snapshot().uncertain).toEqual([]);
+		await service.stop(); service = startMonitor(db,discover(home)); await service.refresh();
+		rmSync(copy); await service.refresh(); expect(service.snapshot().uncertain).toEqual([]);
+		rmSync(file); await service.refresh(); expect(service.snapshot().uncertain).toEqual([['pi','default','a']]);
+	} finally {await service.stop();rmSync(home,{recursive:true});}
+});
+
 test("Antigravity rereads a changed database once, preserving history on persistent contention", async () => {
 	const root = mkdtempSync(resolve(".tmp/service-"));
 	const file = `${root}/input.db`;
@@ -77,6 +212,36 @@ test("Antigravity rereads a changed database once, preserving history on persist
 		expect(service.snapshot()).toMatchObject({status:"failed",known:1,total:2});
 		expect(reads).toBe(4);
 	} finally { await service.stop(); rmSync(root,{recursive:true}); }
+});
+
+test('desktop restart exposes saved history while the first source is still being checked', async () => {
+	const root = mkdtempSync(resolve('.tmp/service-'));
+	const dir = resolve(root,'input'), path = resolve(root,'history/data.db');
+	mkdirSync(dir);
+	writeFileSync(resolve(dir,'rows'),'12\n');
+	const source = fixtureSource(dir);
+	const paused = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
+	let service = startMonitor(path,source);
+	try {
+		await service.refresh();
+		await service.stop();
+		appendFileSync(resolve(dir,'rows'),'8\n');
+		const reader = source.readers[0], read = reader.read;
+		reader.read = async input => { paused.resolve(); await resume.promise; return read(input); };
+		let readable = false, published = 0;
+		service = startMonitor(path,source,()=>{ readable=true; },()=>{ published++; },desktopWatches(()=>{}).listen);
+		const initial = service.refresh();
+		await paused.promise;
+		expect(readable).toBe(true);
+		expect(service.snapshot()).toMatchObject({status:'scanning',total:12,progress:undefined});
+		const saved = service.sync();
+		expect(Array.from(saved.rows).map(row=>row.total)).toEqual([12]);
+		resume.resolve();
+		await initial;
+		expect(service.snapshot()).toMatchObject({status:'active',total:20});
+		expect(published).toBe(1);
+		expect(Array.from(service.sync(saved.cursor).rows).map(row=>row.total)).toEqual([8]);
+	} finally { resume.resolve(); await service.stop(); rmSync(root,{recursive:true}); }
 });
 
 test('cold import publishes committed batches and isolates a conflicting transcript', async () => {
