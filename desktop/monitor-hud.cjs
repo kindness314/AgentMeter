@@ -2,21 +2,23 @@ const path = require('node:path');
 const { attachGlass } = require('./monitor-glass.cjs');
 const { pathToFileURL } = require('node:url');
 const tools = ['omp','codex','claude','opencode','gemini','cursor','antigravity','pi','dsh'];
-const hoverMode = 4;
+const hoverMode = 4, taskbarMode = 5;
 const modes = [{width: 286,height: 134}, {width: 330,height: 248}, {width: 378,height: 368}, {width: 248,height: 44}, {width:330,height:44}];
-const validMode = mode => Number.isInteger(mode) && mode >= 0 && mode < modes.length;
+const validMode = mode => Number.isInteger(mode) && mode >= 0 && mode <= taskbarMode;
 const tab = {width: 56,height: 64};
 const quickSize = {width: 374,height: 520};
 const ratio = value => Math.max(0, Math.min(1, value));
 const defaults = {metrics:['total','health','rate','alerts','budget','tools'],fontSize:13,opacity:100,locked:false};
 
 function validateLayout(value, displays) {
-	const {metrics,fontSize,opacity,locked,display,mode} = value ?? {};
+	const {metrics,fontSize,opacity,locked,display,mode,taskbarX} = value ?? {};
 	if (!Array.isArray(metrics) || !metrics.length || metrics.length > defaults.metrics.length ||
 		new Set(metrics).size !== metrics.length || metrics.includes(undefined) || !metrics.every(key => defaults.metrics.includes(key)) ||
 		!Number.isInteger(fontSize) || fontSize < 11 || fontSize > 16 || !Number.isInteger(opacity) || opacity < 50 || opacity > 100 ||
+		(taskbarX !== undefined && (!Number.isFinite(taskbarX) || taskbarX < 0 || taskbarX > 1)) ||
 		(mode !== undefined && !validMode(mode)) || typeof locked !== 'boolean' || !displays.some(d => d.id === display)) throw new Error('浮窗布局无效或显示器已断开');
-	return {metrics:[...metrics],fontSize,opacity,locked,display,...(mode === undefined ? {} : {mode})};
+	return {metrics:[...metrics],fontSize,opacity,locked,display,...(mode === undefined ? {} : {mode}),
+		...(mode === taskbarMode && taskbarX !== undefined ? {taskbarX} : {})};
 }
 
 function displayState(settings, displays, preferred = settings.hudPosition?.display) {
@@ -56,11 +58,26 @@ function dropdownBounds(work, bar) {
 	return {...bar,y,height};
 }
 
+// The trigger and the drawer have separate hit areas. The rest of the taskbar stays clickable.
+function taskbarBounds({bounds,workArea:work}, x) {
+	const bottom = work.y + work.height;
+	const inset = bounds.y + bounds.height - bottom;
+	const height = inset >= 32 ? Math.min(inset,40) : 40;
+	const width = Math.min(136,work.width);
+	const bar = {x:work.x+Math.round((work.width-width)*ratio(x)),
+		y:inset >= 32 ? bottom+Math.floor((inset-height)/2) : bottom-height-2,width,height};
+	const top = Math.min(bottom,bar.y)-4;
+	const size = {width:Math.min(work.width,modes[2].width),height:Math.min(440,top-work.y)};
+	const point = confinedPoint(work,size,{x:bar.x+Math.round((width-size.width)/2),y:top-size.height});
+	return {bar,drawer:{...point,...size}};
+}
+
 function stats(group) {
 	const sessions = (group?.sessions ?? 0) - (group?.exitedMain ?? 0);
 	const children = (group?.children ?? 0) - (group?.exitedChildren ?? 0);
 	const unknown = (group?.unknownSessions ?? 0) - (group?.exited ?? 0) + (group?.exitedMain ?? 0) + (group?.exitedChildren ?? 0);
 	return {total: group?.total ?? null, sessions, children, unknown, sessionCount:sessions+children+unknown,
+		occupied:group?.occupied ?? 0, occupiedChildren:group?.occupiedChildren ?? 0,
 		active: group?.active ?? 0, waiting: group?.waiting ?? 0, unverified:0, failed: group?.failed ?? 0,
 		errors: group?.errorCount ?? 0, count: group?.count ?? 0, known: group?.known ?? 0,
 		requests: group?.requests ?? 0,
@@ -98,6 +115,7 @@ function summarize(snapshot, result, now = Date.now()) {
 		summary.live = {five,fiveOutput,hour,day,speed,perMinute,alerts,top:tools.includes(top) ? top : null,known,count,
 			costs:costs.map(({currency,amount}) => ({currency,amount}))};
 	}
+	if (snapshot.periods) Object.defineProperty(summary,'periods',{value:snapshot.periods});
 	return summary;
 }
 
@@ -192,7 +210,7 @@ function createSurfaces({snapshot,charges,open,settings,save,testDisplay}) {
 	const {BrowserWindow,ipcMain,screen} = require('electron');
 	const file = path.join(__dirname,'../web/monitor-hud.html');
 	const url = pathToFileURL(file).href;
-	let hud, quick, drag, lens;
+	let hud, quick, pin, drag, lens, drawerTimer, hoveredWindow;
 	let mode = validMode(settings.hudMode) ? settings.hudMode : hoverMode;
 	let dropdown = false;
 	function available() {
@@ -209,7 +227,28 @@ function createSurfaces({snapshot,charges,open,settings,save,testDisplay}) {
 		catch { style = defaults; }
 	}
 	const display = () => displays.find(d => d.id === position?.display);
-	const bounds = () => place(display().workArea,position.side ? tab : modes[mode],position);
+	function taskbarX(id) {
+		const x = settings.taskbarPositions?.[id];
+		return Number.isFinite(x) ? ratio(x) : 0.14;
+	}
+	const taskbar = () => taskbarBounds(display(),taskbarX(position.display));
+	const bounds = () => mode === taskbarMode ? taskbar().drawer : place(display().workArea,position.side ? tab : modes[mode],position);
+	function hideDrawer() {
+		clearTimeout(drawerTimer);
+		hoveredWindow = null;
+		if (mode === taskbarMode && hud?.isVisible()) {
+			hud.webContents.send('surface:dropdown','');
+			hud.hide();
+		}
+	}
+	function showDrawer() {
+		clearTimeout(drawerTimer);
+		if (!pin?.isVisible() || drag || hud.isVisible()) return;
+		hud.setBounds(bounds());
+		hud.webContents.send('surface:layout',surfaceLayout(hud));
+		hud.showInactive();
+		lens?.sync();
+	}
 	// Only the bar is persisted. Hover never changes the saved display, position or mode.
 	function setDropdown(expand) {
 		if (dropdown === expand) return;
@@ -229,11 +268,13 @@ function createSurfaces({snapshot,charges,open,settings,save,testDisplay}) {
 	}
 	function layout() {
 		return {...style,mode,metrics:[...style.metrics],display:position?.display ?? null,
-			displays:displays.map(({id,label,workArea},i) => ({id,label:`${i+1} · ${label || '显示器'} (${workArea.width}×${workArea.height})`}))};
+			displays:displays.map(({id,label,workArea},i) => ({id,taskbarX:taskbarX(id),label:`${i+1} · ${label || '显示器'} (${workArea.width}×${workArea.height})`}))};
 	}
 	function configureLayout(value) {
-		const {mode:nextMode = mode,...next} = validateLayout(value,displays);
+		const {mode:nextMode = mode,taskbarX:x,...next} = validateLayout(value,displays);
 		setDropdown(false);
+		hideDrawer();
+		if (x !== undefined) (settings.taskbarPositions ??= {})[next.display] = x;
 		settings.hudMode = mode = nextMode;
 		drag = null;
 		remember(displayState(settings,displays,next.display));
@@ -250,7 +291,7 @@ function createSurfaces({snapshot,charges,open,settings,save,testDisplay}) {
 	}
 	const budget = createBudgetReader(charges);
 	const today = createTodayReader(snapshot, () => {
-		for (const win of [hud,quick]) {
+		for (const win of [hud,quick,pin]) {
 			if (win && !win.isDestroyed() && win.isVisible()) win.webContents.send('surface:refresh');
 		}
 	}, budget);
@@ -275,27 +316,42 @@ function createSurfaces({snapshot,charges,open,settings,save,testDisplay}) {
 		win.webContents.on('did-finish-load', sendVisibility);
 		win.on('close', e => {
 			e.preventDefault();
-			if (win === hud) toggleHud(); else win.hide();
+			if (win === hud || win === pin) toggleHud(); else win.hide();
 		});
 		win.loadFile(file);
 		return win;
 	}
-	function showHud() {
-		if (!position) return;
+	function refreshHud(reset = false) {
+		if (!position || !settings.hud) return;
 		if (!hud) {
 			hud = make(bounds());
 			const glassScreen = testDisplay ? {getAllDisplays:available,dipToScreenRect:(win,rect) => screen.dipToScreenRect(win,rect)} : screen;
-			lens = attachGlass(hud,glassScreen,() => !!drag,() => mode === 3 || !!position?.side);
+			lens = attachGlass(hud,glassScreen,() => !!drag,() => mode === 3 || (mode !== taskbarMode && !!position?.side));
 		}
-		hud.setBounds(bounds());
-		hud.showInactive();
-		lens?.sync();
+		if (mode === taskbarMode) {
+			hideDrawer();
+			const {bar} = taskbar();
+			if (!pin) {
+				pin = make(bar);
+				pin.setAlwaysOnTop(true,'pop-up-menu');
+			}
+			pin.setBounds(bar);
+			if (!pin.isVisible()) pin.showInactive();
+			pin.webContents.send('surface:layout',surfaceLayout(pin));
+		} else {
+			pin?.hide();
+			hud.setBounds(bounds());
+			if (!hud.isVisible()) hud.showInactive();
+		}
+		lens?.sync(reset);
+		hud.webContents.send('surface:layout',surfaceLayout(hud));
 	}
 	function toggleHud() {
 		setDropdown(false);
 		settings.hud = !settings.hud;
 		drag = null;
-		if (settings.hud) showHud(); else hud?.hide();
+		if (settings.hud) refreshHud();
+		else { hideDrawer(); pin?.hide(); hud?.hide(); }
 		save();
 		return settings.hud;
 	}
@@ -321,10 +377,11 @@ function createSurfaces({snapshot,charges,open,settings,save,testDisplay}) {
 	}
 	function sender(event) {
 		if (event.senderFrame?.url !== url || event.senderFrame !== event.sender.mainFrame) return;
-		return [hud,quick].find(win => win && !win.isDestroyed() && win.webContents === event.sender);
+		return [hud,quick,pin].find(win => win && !win.isDestroyed() && win.webContents === event.sender);
 	}
 	function surfaceLayout(win) {
-		return {mode,docked:!!position?.side,layout:win === hud ? style : defaults,glass:win === hud ? lens?.state() : null};
+		return {mode,trigger:win === pin,docked:mode !== taskbarMode && !!position?.side,
+			layout:win === quick ? defaults : style,glass:win === hud ? lens?.state() : null};
 	}
 	ipcMain.handle('surface:read', async event => {
 		const win = sender(event);
@@ -334,10 +391,43 @@ function createSurfaces({snapshot,charges,open,settings,save,testDisplay}) {
 	function command(event,action,value) {
 		const win = sender(event);
 		if (!position || !win?.isVisible()) return;
+		if (mode === taskbarMode && win !== quick) {
+			if (action === 'over' && typeof value === 'boolean') {
+				// A delayed leave from the other renderer must not cancel a newer entry.
+				if (!value && hoveredWindow && hoveredWindow !== win) return;
+				hoveredWindow = value ? win : null;
+				clearTimeout(drawerTimer);
+				if (!drag && value !== hud.isVisible()) drawerTimer = setTimeout(value ? showDrawer : hideDrawer,value ? 160 : 320);
+				return;
+			}
+			if (action === 'dropdown') return value === true ? showDrawer() : hideDrawer();
+			if (win === pin) {
+				if (action === 'hide') return toggleHud();
+				if (action === 'start') {
+					clearTimeout(drawerTimer);
+					if (!style.locked) drag = {x:screen.getCursorScreenPoint().x-pin.getBounds().x};
+				} else if (drag && action === 'move') {
+					hideDrawer();
+					const {workArea:work} = display();
+					const {bar} = taskbar();
+					drag.fraction = ratio((screen.getCursorScreenPoint().x-drag.x-work.x)/Math.max(1,work.width-bar.width));
+					pin.setBounds(taskbarBounds(display(),drag.fraction).bar);
+				} else if (drag && action === 'end') {
+					if (drag.fraction !== undefined) {
+						(settings.taskbarPositions ??= {})[position.display] = drag.fraction;
+						save();
+					}
+					drag = null;
+				}
+				return;
+			}
+			if (action !== 'mode' && action !== 'open' && action !== 'hide') return;
+		}
 		if (action === 'open' && typeof value === 'string' && (['','budget','sessions','24h','waiting','unverified','failed'].includes(value) || tools.includes(value)
 			|| (/^(waiting|unverified|active|failed):[^:]+$/.test(value) && tools.includes(value.split(':')[1])))) {
 			quick?.hide();
 			setDropdown(false);
+			hideDrawer();
 			open(value);
 		} else if (action === 'hide') {
 			if (win === hud) toggleHud(); else quick.hide();
@@ -371,7 +461,13 @@ function createSurfaces({snapshot,charges,open,settings,save,testDisplay}) {
 				const target = testDisplay ? display() : screen.getDisplayNearestPoint(cursor);
 				remember({...drop(target.workArea,modes[mode],{x:point.x,y:point.y+drag.barOffset}),display:target.id});
 				drag = null;
-			} else if (action === 'mode' && validMode(value) && mode !== value) settings.hudMode = mode = value;
+			} else if (action === 'mode' && validMode(value) && mode !== value) {
+				setDropdown(false);
+				clearTimeout(drawerTimer);
+				hoveredWindow = null;
+				drag = null;
+				settings.hudMode = mode = value;
+			}
 			else if (action === 'restore') remember({...position,side:null});
 			else if (action === 'dock') {
 				const x = Math.round(position.x);
@@ -383,38 +479,35 @@ function createSurfaces({snapshot,charges,open,settings,save,testDisplay}) {
 		}
 	}
 	ipcMain.on('surface:command',command);
-	function refreshHud(reset = false) {
-		const visible = hud?.isVisible();
-		if (visible) hud.setBounds(bounds());
-		lens?.sync(reset);
-		if (visible) hud.webContents.send('surface:layout',surfaceLayout(hud));
-	}
 	function reposition() {
 		setDropdown(false);
+		hideDrawer();
 		drag = null;
 		displays = available();
 		position = displayState(settings,displays);
 		if (!position) {
 			hud?.hide();
+			pin?.hide();
 			quick?.hide();
 			lens?.sync(true);
 			return;
 		}
-		if (settings.hud && !hud?.isVisible()) showHud();
 		refreshHud(true);
 		if (quick?.isVisible()) quick.setBounds(quickBounds());
 	}
 	const changes = ['display-added','display-removed','display-metrics-changed'];
 	for (const name of changes) screen.on(name,reposition);
-	if (settings.hud) showHud();
+	refreshHud();
 	return {toggleHud,toggleQuick,trayClick,configureBudget,layout,configureLayout,readToday:today.read,changed:today.changed,destroy() {
 		for (const name of changes) screen.off(name,reposition);
 		ipcMain.removeHandler('surface:read');
 		ipcMain.off('surface:command',command);
 		lens?.release();
 		if (lens) require('@hicccc77/electron-liquid-glass').shutdown();
+		clearTimeout(drawerTimer);
+		pin?.destroy();
 		hud?.destroy();
 		quick?.destroy();
 	}};
 }
-module.exports = {createSurfaces,createTodayReader,createBudgetReader,place,drop,dropdownBounds,summarize,validateLayout,displayState,confinedPoint,tools};
+module.exports = {createSurfaces,createTodayReader,createBudgetReader,place,drop,dropdownBounds,taskbarBounds,summarize,validateLayout,displayState,confinedPoint,tools};

@@ -3,7 +3,8 @@ import { dimensions, measures, type Batch, type StreamKey, type UsageEvent } fro
 import { win32 } from "node:path";
 import { liveUsage, type LiveConfig } from './live';
 import { failedUsage } from './attempts';
-import { range } from '../../web/analytics.js';
+import { range, requiresOwner } from '../../web/analytics.js';
+import type { SessionKey as Occupant } from './occupancy';
 
 const fields = ["time", "kind", ...dimensions, ...measures] as const;
 const streamArgs = (s: StreamKey) => [s.tool, s.instance, s.stream, s.generation] as const;
@@ -26,6 +27,11 @@ export interface History {
 	record(key: StreamKey, batch: Batch, stamp: string, anchor: string): boolean;
 	recordMany(files: Parameters<History['record']>[], fail: (error: unknown) => void): boolean;
 	markSuccess(source: Registration, time: number): void;
+}
+
+export interface LeaseHistory {
+	ompIds():string[];
+	recentOmp(from:number): Iterable<{session:string}>;
 }
 
 const stateKinds = "'active','waiting','completed','exited','failed','unknown'";
@@ -62,10 +68,11 @@ function prepareSummary(db: Database) {
 
 // The HUD needs per-tool totals and prior state for today's sessions, never the full event stream.
 function prepareOverview(prepare: <T, P extends SQLQueryBindings[]>(sql: string) => Statement<T, P>) {
-	const counts = ['count','known','requests','errorCount','sessions','children','unknownSessions','active','waiting','failed','exited','exitedMain','exitedChildren'] as const;
+	const counts = ['count','known','requests','errorCount','sessions','children','unknownSessions','active','trackedActive','waiting','failed','exited','exitedMain','exitedChildren'] as const;
 	const usage = ['total','input','output','cacheRead','cacheWrite'] as const;
 	type Metrics = Record<typeof counts[number], number> & Record<typeof usage[number], number | null>;
 	type Key = [string,string,string];
+	type Overview = {groups:(Metrics & {key:string})[]; totals:Metrics; pending:Key[]; carried:number[]};
 	type Daily = Pick<Metrics,'count'|'known'|'requests'|'errorCount'|typeof usage[number]> & {
 		tool:string; instance:string; session:string; first:number; role:number; state:string|null;
 	};
@@ -126,7 +133,7 @@ function prepareOverview(prepare: <T, P extends SQLQueryBindings[]>(sql: string)
 		yield* cache.sessions.values();
 		if (cache.sessions.size > limit) cache = undefined;
 	}
-	const empty = (): Metrics => ({count:0,known:0,requests:0,errorCount:0,sessions:0,children:0,unknownSessions:0,active:0,failed:0,
+	const empty = (): Metrics => ({count:0,known:0,requests:0,errorCount:0,sessions:0,children:0,unknownSessions:0,active:0,trackedActive:0,failed:0,
 		waiting:0,exited:0,exitedMain:0,exitedChildren:0,total:null,input:null,output:null,cacheRead:null,cacheWrite:null});
 	function read(from:number,to:number) {
 		const tools = new Map<string,{first:number; stats:Metrics & {key:string}}>();
@@ -153,6 +160,7 @@ function prepareOverview(prepare: <T, P extends SQLQueryBindings[]>(sql: string)
 			stats.errorCount += row.errorCount;
 			stats[row.role === 2 ? 'sessions' : row.role === 0 ? 'unknownSessions' : 'children']++;
 			if (row.state === 'active' || row.state === 'failed') stats[row.state]++;
+			if (row.state === 'active' && requiresOwner(row)) stats.trackedActive++;
 			if (row.state === 'exited') {
 				stats.exited++;
 				if (row.role === 2) stats.exitedMain++;
@@ -170,6 +178,22 @@ function prepareOverview(prepare: <T, P extends SQLQueryBindings[]>(sql: string)
 	}
 	return {
 		read,
+		// Ownership is ephemeral. Never write these counts to the saved daily rollup.
+		withOwners(day:Overview, from:number, to:number, owners:Occupant[]) {
+			const groups = day.groups.map(group=>({...group,active:group.active-group.trackedActive,occupied:0,occupiedChildren:0}));
+			const totals = {...day.totals,active:day.totals.active-day.totals.trackedActive,occupied:0,occupiedChildren:0};
+			for (const key of owners) {
+				const group = groups.find(g=>g.key===key[0]);
+				if (!group) continue;
+				const row = cache?.from === from && cache.to === to && !cache.dirty.size
+					? cache.sessions.get(JSON.stringify(key)) : one.get(from,to,...key);
+				if (!row || row.first < from || row.state === 'exited') continue;
+				group.occupied++; totals.occupied++;
+				if (row.role === 1 || row.role === 3) { group.occupiedChildren++; totals.occupiedChildren++; }
+				if (row.state === 'active' && requiresOwner(row)) { group.active++; totals.active++; }
+			}
+			return {...day,groups,totals};
+		},
 		insert({tool,instance}: StreamKey, {session,time,kind}: UsageEvent) {
 			if (!cache || time >= cache.to) return;
 			const key: Key = [tool,instance,session];
@@ -268,6 +292,9 @@ export function openHistory(path: string) {
 		db.exec(`CREATE TABLE IF NOT EXISTS omp_log_sessions (instance TEXT, stream TEXT, session TEXT NOT NULL,
 			PRIMARY KEY(instance,stream)) STRICT, WITHOUT ROWID`);
 		const logSessions = prepare<{stream:string,session:string},[string]>("SELECT stream,session FROM omp_log_sessions WHERE instance=?");
+		const ompIds = prepare<{session:string},[]>("SELECT DISTINCT session FROM omp_log_sessions WHERE instance='default' ORDER BY session");
+		const recentOmp = prepare<{session:string},[number]>(`SELECT DISTINCT session FROM events INDEXED BY events_by_time
+			WHERE time>=? AND tool='omp' AND instance='default' ORDER BY time DESC`);
 		const rememberLog = prepare("INSERT OR REPLACE INTO omp_log_sessions VALUES (?,?,?)");
 		// Only transcript batches contribute. A header-only log has no cutoff yet.
 		db.exec(`CREATE TABLE IF NOT EXISTS omp_log_bounds (instance TEXT, session TEXT, first_time INTEGER,
@@ -447,7 +474,7 @@ export function openHistory(path: string) {
 			}
 			if (day) {
 				const saved = JSON.parse(day);
-				if (saved.recoveryVersion === 1 && saved.pending !== undefined && saved.totals.cacheWrite !== undefined && saved.totals.requests !== undefined) {
+				if (saved.recoveryVersion === 1 && saved.pending !== undefined && saved.totals.cacheWrite !== undefined && saved.totals.requests !== undefined && saved.totals.trackedActive !== undefined) {
 					delete saved.recoveryVersion;
 					pendingDay = undefined;
 					return saved;
@@ -732,14 +759,60 @@ export function openHistory(path: string) {
 		}
 		// Pin both views to the same SQLite read transaction and local day. No renderer or billing cursor moves.
 		const usageVersion = prepare<{revision:number},[]>('SELECT revision FROM usage_summary WHERE id=1');
+		type PeriodRow = {
+			tool:string; total:number|null; input:number|null; output:number|null;
+			requests:number; errors:number; sessions:number;
+		};
+		const periodSql = (where: string) => `
+			SELECT tool,
+				sum(total) FILTER (WHERE kind='usage') AS total,
+				sum(input) FILTER (WHERE kind='usage') AS input,
+				sum(output) FILTER (WHERE kind='usage') AS output,
+				count(*) FILTER (WHERE kind IN ('usage','error') AND NOT (${failedUsage})) AS requests,
+				count(*) FILTER (WHERE kind='error') AS errors,
+				count(DISTINCT instance || ':' || session) AS sessions
+			FROM events ${where} GROUP BY tool`;
+		const periodRange = prepare<PeriodRow,[number,number]>(periodSql('WHERE time>=?1 AND time<?2'));
+		const periodAll = prepare<PeriodRow,[]>(periodSql(''));
+		function summarizePeriod(rows: PeriodRow[], from: number | null, to: number) {
+			let total: number | null = null, input: number | null = null, output: number | null = null;
+			let requests = 0, errors = 0, sessions = 0;
+			const tools: Record<string, Omit<PeriodRow, 'tool'>> = {};
+			for (const r of rows) {
+				if (r.total !== null) total = (total ?? 0) + r.total;
+				if (r.input !== null) input = (input ?? 0) + r.input;
+				if (r.output !== null) output = (output ?? 0) + r.output;
+				requests += r.requests;
+				errors += r.errors;
+				sessions += r.sessions;
+				tools[r.tool] = { total: r.total, input: r.input, output: r.output, requests: r.requests, errors: r.errors, sessions: r.sessions };
+			}
+			return { from, to, total, input, output, requests, errors, sessions, tools };
+		}
 		let cached: (TimeRange & {revision:number} & ReturnType<typeof readOverview>) | undefined;
-		const today = db.transaction((generatedAt:number, config:LiveConfig, importing:boolean) => {
+		let cachedPeriods: {revision:number; from:number; value:{week:ReturnType<typeof summarizePeriod>; month:ReturnType<typeof summarizePeriod>; all:ReturnType<typeof summarizePeriod>}} | undefined;
+		let occupants:Occupant[] | undefined;
+		const today = db.transaction((generatedAt:number, config:LiveConfig, importing:boolean, occupied?:Occupant[]) => {
 			const {from,to} = range('today',generatedAt);
 			const {revision} = usageVersion.get()!;
-			if (!cached || cached.revision !== revision || cached.from !== from || cached.to !== to) {
-				cached = {from,to,revision,...readOverview(from,to)};
+			if (!cached || cached.revision !== revision || cached.from !== from || cached.to !== to || occupants !== occupied) {
+				const day = readOverview(from,to);
+				cached = {from,to,revision,...(occupied ? overview.withOwners(day,from,to,occupied) : day)};
+				occupants = occupied;
 			}
-			return {generatedAt, overview:cached, live:importing ? undefined : live(generatedAt,config)};
+			if (!cachedPeriods || cachedPeriods.revision !== revision || cachedPeriods.from !== from) {
+				const d7 = from - 6 * 86_400_000;
+				const d30 = from - 29 * 86_400_000;
+				cachedPeriods = {
+					revision, from,
+					value: {
+						week: summarizePeriod(periodRange.all(d7, to), d7, to),
+						month: summarizePeriod(periodRange.all(d30, to), d30, to),
+						all: summarizePeriod(periodAll.all(), null, to),
+					},
+				};
+			}
+			return {generatedAt, overview:cached, periods:cachedPeriods.value, live:importing ? undefined : live(generatedAt,config)};
 		});
 		const roots = prepare<Registration, []>("SELECT * FROM roots");
 		const success = prepare<{ time: number }, [string, string]>("SELECT time FROM successes WHERE tool=? AND instance=?");
@@ -750,6 +823,8 @@ export function openHistory(path: string) {
 			},
 			event, position, reconcileOmp, events: () => rows.all(),
 			sessionEvents: (tool:string, instance:string, session:string) => sessionRows.iterate(tool,instance,session),
+			ompIds: () => ompIds.all().map(row=>row.session),
+			recentOmp: (from:number) => recentOmp.iterate(from),
 			ompSessions(instance: string) {
 				const sessions = new Map<string,string>();
 				for (const row of logSessions.iterate(instance)) sessions.set(row.stream,row.session);

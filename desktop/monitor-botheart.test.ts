@@ -107,7 +107,7 @@ test('BotHeart receives today’s safe totals across tools, independent request 
 	const stream = {tool:'pi',instance:'PRIVATE',stream:'PRIVATE',generation:0};
 	const config = {book:new Map(),perMinute:20,spike:2};
 	const reader = createTodayReader(async () => ({status:'active',sources:[{tool:'pi',root:'PRIVATE',status:'active'}],
-		...db.today(time,config,false),uncertain:[['codex','PRIVATE','PRIVATE']]}),()=>{});
+		...db.today(time,config,false,[['codex','PRIVATE','PRIVATE']]),uncertain:[['codex','PRIVATE','PRIVATE']]}),()=>{});
 	const api = await serve(reader.read);
 	try {
 		db.appendBatch(stream,{from:0,to:1,events:[{...base,input:4,cacheRead:5,cacheWrite:3,output:2,total:14},
@@ -123,8 +123,13 @@ test('BotHeart receives today’s safe totals across tools, independent request 
 		const {services} = JSON.parse(text);
 		expect(services.llm.usage).toEqual({pi:{prompt:12,completion:2,cached_prompt:5,calls:1,errors:1},
 			codex:{prompt:10,completion:0,cached_prompt:7,calls:1,errors:0}});
-		expect(services.omp_see.today).toMatchObject({total:24,failed:1,waiting:0,unverified:1,requests:3,errors:1});
+		expect(services.omp_see.today).toMatchObject({total:24,failed:1,waiting:0,unverified:1,requests:3,errors:1,sessions:2,occupied:1,occupied_children:0});
+		expect(services.omp_see.tools.pi.occupied).toBe(0);
+		expect(services.omp_see.tools.codex.occupied).toBe(1);
 		expect(services.omp_see.live).toMatchObject({output_5m:2,output_per_second:null});
+		expect(services.omp_see.periods['7d']).toMatchObject({total:524,requests:4,errors:1});
+		expect(services.omp_see.periods['30d'].total).toBe(524);
+		expect(services.omp_see.periods.all.total).toBe(524);
 		db.appendBatch(stream,{from:1,to:2,events:[{...base,id:'later',input:0,output:4,durationMs:2000,total:4}]});
 		const next = await (await api.get()).json();
 		expect(next.services.omp_see.today.total).toBe(28);
