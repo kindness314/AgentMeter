@@ -4,7 +4,23 @@ AgentMeter 在本机统计多种 AI 工具的用量、费用和会话状态，�
 
 ## Windows 独立只读监控
 
-解压 Windows x64 安装包后双击 `Install.cmd`，从桌面的 `AgentMeter` 启动。首次安装到当前用户的 `%LOCALAPPDATA%\Programs\AgentMeter`，旧版升级沿用原安装目录和历史数据，不需要安装 omp、Bun 或 Node.js。升级前从托盘退出，再运行新包的安装脚本。本版使用 v5 历史库，保留同毫秒状态顺序和被替换的用量标识。升级时会重新核对可读取的 Codex 日志，修正能从原记录确认的旧累计差值。已删除的源文件无法复算。旧版无法打开升级后的库。如需回退，请在退出后先备份历史目录。初版未签名，使用前请核对压缩包随附的 SHA-256。
+**[下载 AgentMeter v0.1.2 · Windows x64](https://github.com/kindness314/AgentMeter/releases/download/v0.1.2/AgentMeter-0.1.2-win-x64.zip)** · [SHA-256 校验文件](https://github.com/kindness314/AgentMeter/releases/download/v0.1.2/AgentMeter-0.1.2-win-x64.zip.sha256) · [更新日志](CHANGELOG.md) · [omp 插件安装](#omp-插件快速开始)
+
+独立版无需安装 omp、Bun 或 Node.js。请下载上方的 Windows 安装包，GitHub 自动生成的 Source code 压缩包仅包含源码。
+
+1. 将安装包和校验文件保存到同一目录。本版未签名，请在该目录打开 PowerShell，运行下方命令。只有结果为 `True` 时才继续。
+2. 如果已安装旧版，先从托盘退出 AgentMeter 或 OmpSeeMonitor。升级前请复制整个 `%APPDATA%\omp-see-monitor\history` 目录到安全位置，供回退使用。
+3. 将 ZIP 完整解压到新目录，双击 `Install.cmd`，再从桌面启动 `AgentMeter`。首次安装到 `%LOCALAPPDATA%\Programs\AgentMeter`，升级沿用原安装目录和历史数据。
+
+```powershell
+$zip = 'AgentMeter-0.1.2-win-x64.zip'
+$expected = ((Get-Content -LiteralPath "$zip.sha256" -Raw) -split '\s+')[0]
+(Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -eq $expected
+```
+
+本版使用 v5 历史库，保留同毫秒状态顺序和被替换的用量标识。首次启动会重新核对可读取的 Codex 日志，修正能从原记录确认的旧累计差值。已删除的源文件无法复算。使用旧版库格式的程序无法打开升级后的库，回退时需配合升级前的备份。
+
+### 采集与历史记录
 
 独立版会扫描当前用户下的已知来源，按本地自然日统计。已有历史时，重启后可先查看本机记录，来源核对完成后自动更新。首次导入大量日志时，主面板显示当前来源的文件进度和已入库用量，扫描结束后自动显示完整明细。关闭窗口后进程留在托盘，单击图标恢复，右键选择“退出”停止采集。在“设置”中可添加会话目录、移除自定义目录、重扫索引、启用桌面浮窗和托盘速览。速览的占比以今日已知 Token 为分母，不代表剩余额度。
 
