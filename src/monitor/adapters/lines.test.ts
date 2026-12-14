@@ -57,11 +57,29 @@ test('omp helper usage, tool failures and error metadata stay separate', async (
 	const { events } = await parse('omp', lines(header, { type: 'model_usage', id: 'helper', timestamp, usage, duration: 49 },
 		{ type: 'message', timestamp, id: 'b', message: { role: 'toolResult', isError: true } },
 		{ type: 'message', timestamp, id: 'c', message: { role: 'assistant', stopReason: 'error', errorMessage: '429 private' } }));
-	expect(events.map(e => e.kind)).toEqual(['session','usage','tool_error','error']);
+	expect(events.map(e => e.kind)).toEqual(['session','usage','tool_error','error','failed']);
 	expect(events[1].durationMs).toBe(49);
 	expect(events[3].errorClass).toBe('限流');
 	expect(JSON.stringify(events)).not.toContain('private');
 });
+for (const tool of ['omp','pi']) test(`${tool} ordinary terminal errors and aborts clear active without an open question`,async()=>{
+	const start = {type:'message',timestamp,id:'start',message:{role:'user'}};
+	for (const [stopReason,status] of [['error','failed'],['aborted','exited']]) {
+		const done={...message,message:{...message.message,stopReason}};
+		const {events}=await parse(tool,lines(header,start,done));
+		const db=openHistory(':memory:');
+		try {
+			const key={tool,instance:'test',stream:'log',generation:1};
+			db.appendBatch(key,{from:0,to:3,events});
+			const summary=()=>db.overview(0,Date.parse(timestamp)+1).totals;
+			expect(summary()).toMatchObject({active:0,[status]:1,total:18,requests:1,errorCount:1});
+			const resumed=await parse(tool,lines(header,start,done,{...start,id:'restart'}));
+			db.record({...key,generation:2},{from:0,to:4,events:resumed.events},'replay','');
+			expect(summary()).toMatchObject({active:1,failed:0,exited:0,total:18,requests:1});
+		} finally {db.close();}
+	}
+});
+
 test('Codex handles repeated cumulative counts across resume, cache inclusion and reset', async () => {
 	const count = (input: number, sec: number) => ({ timestamp: `2026-01-02T03:00:0${sec}Z`, type: 'event_msg', payload: { type: 'token_count', info: { total_token_usage: { input_tokens: input, cached_input_tokens: 2, output_tokens: sec, total_tokens: input + sec } } } });
 	const prefix = lines({ timestamp, type: 'session_meta', payload: { id: 's', source: { subagent: { thread_spawn: { parent_thread_id: 'p' } } } } }, { timestamp, type: 'turn_context', payload: { model: 'm' } }, count(10,1));
@@ -164,6 +182,34 @@ test('Codex retains the legacy last-usage identity once across equal same-time i
 	} finally { db.close(); }
 });
 
+test('Codex keeps fork ownership across embedded parent metadata and excludes restamped prior turns',async()=>{
+	const started=Date.parse(timestamp)/1000;
+	const fork={type:'session_meta',timestamp,payload:{id:'child',forked_from_id:'parent',cwd:'child-project'}};
+	const parent={type:'session_meta',timestamp,payload:{id:'parent',cwd:'old-project'}};
+	const turn=(seconds:number)=>({type:'event_msg',timestamp,payload:{type:'task_started',started_at:seconds}});
+	const usage=(total:number)=>({type:'event_msg',timestamp,payload:{type:'token_count',info:{total_token_usage:{total_tokens:total}}}});
+	const prefix=lines(fork,parent,turn(started-60),usage(100));
+	const data=prefix+lines(turn(started),usage(107));
+	for(const offset of [0,Buffer.byteLength(prefix)]) {
+		const {events}=await parse('codex',data,offset);
+		expect(events.map(e=>[e.session,e.kind,e.total])).toEqual([
+			...offset?[]:[['child','session',undefined]],['child','active',undefined],['child','usage',7]]);
+		expect(events.at(-1)?.project).toBe('child-project');
+	}
+});
+
+test('Codex streams a frame beyond 64 MiB, consumes the next frame and rejects truncated data',async()=>{
+	const prefix=lines(codexHeader);
+	const data=Buffer.alloc(64*1024*1024+1,10);
+	data.write(prefix);
+	for(let offset=prefix.length;offset<data.length;offset+=1024) data.fill(32,offset,Math.min(offset+1023,data.length));
+	const large=Bun.zstdCompressSync(data);
+	const tail=Bun.zstdCompressSync(lines({timestamp,type:'event_msg',payload:{type:'token_count',info:{last_token_usage:{total_tokens:19}}}}));
+	const result=await parse('codex',Buffer.concat([large,tail]),0,'session.jsonl.zst');
+	expect(result.events.map(e=>e.total)).toEqual([undefined,19]);
+	await expect(parse('codex',large.subarray(0,-1),0,'session.jsonl.zst')).rejects.toThrow('malformed');
+});
+
 test('a new Codex header resets cumulative usage and model context in a joined archive', async () => {
 	const session = (id: string) => ({ timestamp, type: 'session_meta', payload: { id } });
 	const tokens = { timestamp, type:'event_msg', payload:{type:'token_count',info:{total_token_usage:{total_tokens:7}}} };
@@ -255,7 +301,7 @@ test('Codex terminal failures preserve replay IDs and stay separate from request
 test('Codex patch outcomes use the call identity and never import patch contents or duplicate response usage', async () => {
 	const patch = (call_id: string, status: string, turn_id = 't') => ({timestamp,type:'event_msg',payload:{type:'patch_apply_end',
 		turn_id,call_id,status,success:status==='completed',changes:{'private':{}},stdout:'private',stderr:'private'}});
-	const usage = {input_tokens:12,cached_input_tokens:7,output_tokens:3,total_tokens:15};
+	const usage = {input_tokens:12,cached_input_tokens:7,output_tokens:3,total_tokens:15,prompt_cache_retention:'24h'};
 	const {events} = await parse('codex',lines({timestamp,type:'session_meta',payload:{id:'s'}},
 		patch('a','completed'),patch('a','completed'),patch('b:c','failed'),patch('c','declined','t:b'),
 		{timestamp,type:'token_usage_record',payload:{thread_id:'s',turn_id:'t',session_id:'s',root_turn_id:'t',response_id:'r',
@@ -264,6 +310,7 @@ test('Codex patch outcomes use the call identity and never import patch contents
 	expect(events.map(e=>e.kind)).toEqual(['session','tool','tool_error','tool_error','usage']);
 	expect(events[2].errorClass).toBe('工具');
 	expect(events[4]).toMatchObject({total:15,cacheRead:7});
+	expect(events[4].cacheWriteLong).toBeUndefined();
 	expect(JSON.stringify(events)).not.toContain('private');
 });
 
@@ -273,17 +320,20 @@ test('Claude subagent segments share one request and split cache accounting', as
 	expect(events.filter(e => e.kind === 'usage')).toHaveLength(1);
 	expect(events.find(e => e.kind === 'usage')).toMatchObject({ parent: 's', origin: 'child', request: 'req', total: 15 });
 });
-test('Claude uses cache creation TTLs only when no aggregate is reported and keeps recorded costs', async () => {
+test('Claude keeps aggregate writes and prices, accepting only consistent explicit one-hour counts', async () => {
 	const row = (id: string, usage: object) => ({type:'assistant',timestamp,sessionId:'s',costUSD:0.25,
 		message:{id,usage:{input_tokens:2,output_tokens:3,cache_read_input_tokens:4,...usage}}});
 	const split = {cache_creation:{ephemeral_5m_input_tokens:5,ephemeral_1h_input_tokens:6}};
 	const prefix = lines(row('a',split));
 	const data = prefix + lines(row('a',split),row('b',{...split,cache_creation_input_tokens:0}),
 		row('c',{...split,cache_creation_input_tokens:17}),row('d',{...split,total_tokens:31}),
-		row('e',{cache_creation:{ephemeral_1h_input_tokens:2}}),row('f',{cache_creation:{ephemeral_5m_input_tokens:0}}));
+		row('e',{cache_creation:{ephemeral_1h_input_tokens:2}}),row('f',{cache_creation:{ephemeral_5m_input_tokens:0}}),
+		row('g',{cache_creation_input_tokens:11,...split}),row('h',{cache_creation_input_tokens:11}),
+		row('i',{cache_creation_input_tokens:5,cache_creation:{ephemeral_5m_input_tokens:5,ephemeral_1h_input_tokens:0}}));
 	const {events} = await parse('claude',data);
-	expect(events.map(e=>[e.cacheWrite,e.total,e.amount])).toEqual([
-		[11,20,0.25],[0,9,0.25],[17,26,0.25],[11,31,0.25],[2,11,0.25],[0,9,0.25],
+	expect(events.map(e=>[e.cacheWrite,e.cacheWriteLong,e.total,e.amount])).toEqual([
+		[11,6,20,0.25],[0,undefined,9,0.25],[17,undefined,26,0.25],[11,6,31,0.25],[2,2,11,0.25],
+		[0,undefined,9,0.25],[11,6,20,0.25],[11,undefined,20,0.25],[5,0,14,0.25],
 	]);
 	expect((await parse('claude',data,Buffer.byteLength(prefix))).events).toEqual(events.slice(1));
 	expect((await parse('claude',data,0,'log.jsonl.gz')).events).toEqual(events);
@@ -296,7 +346,7 @@ test('Claude rejects partial malformed or overflowing cache splits without inven
 	const rows = splits.map((cache_creation,i)=>({type:'assistant',timestamp,sessionId:'s',
 		message:{id:`m${i}`,usage:{input_tokens:2,output_tokens:3,cache_creation}}}));
 	const {events} = await parse('claude',lines(...rows));
-	expect(events.map(e=>[e.cacheWrite,e.total])).toEqual(splits.map(()=>[undefined,5]));
+	expect(events.map(e=>[e.cacheWrite,e.cacheWriteLong,e.total])).toEqual(splits.map(()=>[undefined,undefined,5]));
 	const overflow = {input_tokens:1,output_tokens:1,cache_creation:{ephemeral_1h_input_tokens:Number.MAX_SAFE_INTEGER}};
 	const batch = await parse('claude',lines({...rows[0],message:{id:'overflow',usage:overflow}}));
 	expect(batch.events[0].total).toBeUndefined();
@@ -328,19 +378,20 @@ test('Claude project and entry metadata never cross session boundaries', async (
 test('Claude fills cache writes once across batches, hot and cold resumes, and archives', async () => {
 	const row = (id: string, usage: object, costUSD?: number) => ({type:'assistant',timestamp,sessionId:'s',costUSD,
 		message:{id,usage:{input_tokens:2,output_tokens:3,...usage}}});
-	const prefix = lines(row('a',{},0),row('b',{}),row('c',{cache_creation_input_tokens:0}));
+	const prefix = lines(row('a',{},0),row('b',{}),row('c',{cache_creation_input_tokens:0}),row('d',{cache_creation_input_tokens:6},0));
 	const aggregate = {cache_creation_input_tokens:7};
 	const ttl = {cache_creation:{ephemeral_5m_input_tokens:2,ephemeral_1h_input_tokens:4}};
 	const data = prefix + lines({...row('a',aggregate),timestamp:'2026-01-02T03:00:01Z'},
 		row('a',{...aggregate,input_tokens:9}),row('a',aggregate,1),row('a',aggregate),
-		row('b',ttl),row('b',ttl),row('b',ttl,0.25),row('c',aggregate));
+		row('b',ttl),row('b',ttl),row('b',ttl,0.25),row('c',aggregate),
+		row('d',{cache_creation:{ephemeral_1h_input_tokens:7}}),row('d',ttl,1),row('d',ttl));
 	const {events} = await parse('claude',data);
-	expect(events.map(e=>[e.id,e.cacheWrite,e.total,e.amount])).toEqual([
-		['a',undefined,5,0],['b',undefined,5,undefined],['c',0,5,undefined],
-		['a',7,12,0],['b',6,11,undefined],['b',6,11,0.25],
+	expect(events.map(e=>[e.id,e.cacheWrite,e.cacheWriteLong,e.total,e.amount])).toEqual([
+		['a',undefined,undefined,5,0],['b',undefined,undefined,5,undefined],['c',0,undefined,5,undefined],['d',6,undefined,11,0],
+		['a',7,undefined,12,0],['b',6,4,11,undefined],['b',6,4,11,0.25],['d',6,4,11,0],
 	]);
 	const offset = Buffer.byteLength(prefix);
-	expect((await parse('claude',data,offset)).events).toEqual(events.slice(3));
+	expect((await parse('claude',data,offset)).events).toEqual(events.slice(4));
 	expect((await parse('claude',data,0,'log.jsonl.gz')).events).toEqual(events);
 	const dir = await mkdtemp('.tmp/lines-');
 	const input = {tool:'claude',file:`${dir}/log`,relative:'log.jsonl',offset:0,modified:0,size:offset};

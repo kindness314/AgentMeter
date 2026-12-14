@@ -1,8 +1,8 @@
 import { Database, type SQLQueryBindings, type Statement } from "bun:sqlite";
-import { dimensions, measures, type Batch, type StreamKey, type UsageEvent } from "./events";
+import { dimensions, fillsClaudeCache, historyVersion, measures, type Batch, type StreamKey, type UsageEvent } from "./events";
 import { win32 } from "node:path";
 import { liveUsage, type LiveConfig } from './live';
-import { failedUsage } from './attempts';
+import { attempts, failedUsage, hasUsage, measuredFailure, metered } from './attempts';
 import { range, requiresOwner } from '../../web/analytics.js';
 import type { SessionKey as Occupant } from './occupancy';
 
@@ -78,25 +78,25 @@ function prepareOverview(prepare: <T, P extends SQLQueryBindings[]>(sql: string)
 	};
 	const query = (scope: string) => `
 		WITH prior AS (
-			SELECT tool,instance,session,max(time) AS lastWait FROM events INDEXED BY pending_sessions
-			WHERE kind='waiting' AND time<?1 ${scope} GROUP BY tool,instance,session
+			SELECT tool,instance,session,max(time) AS lastSignal FROM events ${scope ? '' : 'INDEXED BY pending_sessions'}
+			WHERE ${scope ? "kind IN ('waiting','active')" : "kind='waiting'"} AND time<?1 ${scope} GROUP BY tool,instance,session
 		), daily AS (
 			SELECT tool, instance, session, min(time) AS first,
-				count(*) FILTER (WHERE kind='usage') AS count,
-				count(total) FILTER (WHERE kind='usage') AS known,
+				count(*) FILTER (WHERE ${metered}) AS count,
+				count(total) FILTER (WHERE ${metered}) AS known,
 				count(*) FILTER (WHERE kind='error') AS errorCount,
 				count(*) FILTER (WHERE kind IN ('usage','error') AND NOT (${failedUsage})) AS requests,
-				sum(total) FILTER (WHERE kind='usage') AS total,
-				sum(input) FILTER (WHERE kind='usage') AS input,
-				sum(output) FILTER (WHERE kind='usage') AS output,
-				sum(cacheRead) FILTER (WHERE kind='usage') AS cacheRead,
-				sum(cacheWrite) FILTER (WHERE kind='usage') AS cacheWrite
+				sum(total) FILTER (WHERE ${metered}) AS total,
+				sum(input) FILTER (WHERE ${metered}) AS input,
+				sum(output) FILTER (WHERE ${metered}) AS output,
+				sum(cacheRead) FILTER (WHERE ${metered}) AS cacheRead,
+				sum(cacheWrite) FILTER (WHERE ${metered}) AS cacheWrite
 			FROM events WHERE time>=?1 AND time<?2 ${scope} GROUP BY tool,instance,session
 			UNION ALL
-			-- Carry a pending decision past midnight without importing yesterday's metrics.
-			SELECT tool,instance,session,lastWait,0,0,0,0,NULL,NULL,NULL,NULL,NULL FROM prior w
+			-- Only a targeted lookup can carry a running session across midnight.
+			SELECT tool,instance,session,lastSignal,0,0,0,0,NULL,NULL,NULL,NULL,NULL FROM prior w
 			WHERE NOT EXISTS (SELECT 1 FROM events e WHERE e.tool=w.tool AND e.instance=w.instance AND e.session=w.session
-				AND e.time>w.lastWait AND e.time<?2 AND (e.time>=?1 OR e.kind IN ('active','completed','exited','failed','unknown')))
+				AND e.time>w.lastSignal AND e.time<?2 AND (e.time>=?1 OR e.kind IN ('active','completed','exited','failed','unknown')))
 		)
 		SELECT d.*,
 				(SELECT max(CASE WHEN origin='child' THEN 3 WHEN origin='main' THEN 2
@@ -176,18 +176,32 @@ function prepareOverview(prepare: <T, P extends SQLQueryBindings[]>(sql: string)
 		}
 		return {groups,totals,pending,carried};
 	}
+	function ownedSession(from:number,to:number,key:Key) {
+		// The daily scan indexes prior waits only. Probe the exact key for any
+		// confirmed owner that had no events during this period.
+		const cached = cache?.from === from && cache.to === to && !cache.dirty.size
+			? cache.sessions.get(JSON.stringify(key)) : undefined;
+		return cached ?? one.get(from,to,...key);
+	}
 	return {
-		read,
+		read, ownedSession,
 		// Ownership is ephemeral. Never write these counts to the saved daily rollup.
 		withOwners(day:Overview, from:number, to:number, owners:Occupant[]) {
 			const groups = day.groups.map(group=>({...group,active:group.active-group.trackedActive,occupied:0,occupiedChildren:0}));
 			const totals = {...day.totals,active:day.totals.active-day.totals.trackedActive,occupied:0,occupiedChildren:0};
 			for (const key of owners) {
-				const group = groups.find(g=>g.key===key[0]);
-				if (!group) continue;
-				const row = cache?.from === from && cache.to === to && !cache.dirty.size
-					? cache.sessions.get(JSON.stringify(key)) : one.get(from,to,...key);
-				if (!row || row.first < from || row.state === 'exited') continue;
+				const row = ownedSession(from,to,key);
+				if (!row || row.state === 'exited' || (row.first < from && row.state !== 'active')) continue;
+				let group = groups.find(g=>g.key===key[0]);
+				if (!group) {
+					group = {key:key[0],...empty(),occupied:0,occupiedChildren:0};
+					groups.push(group);
+				}
+				// Running is a live signal. Daily ownership requires a record today.
+				if (row.first < from) {
+					group.active++; totals.active++;
+					continue;
+				}
 				group.occupied++; totals.occupied++;
 				if (row.role === 1 || row.role === 3) { group.occupiedChildren++; totals.occupiedChildren++; }
 				if (row.state === 'active' && requiresOwner(row)) { group.active++; totals.active++; }
@@ -225,7 +239,7 @@ export function openHistory(path: string) {
 	}
 	try {
 		const version = prepare<{ user_version: number }, []>("PRAGMA user_version").get()!.user_version;
-		if (version > 5) throw new Error("Unsupported history version");
+		if (version > historyVersion) throw new Error("Unsupported history version");
 		if (version === 0) db.transaction(() => db.exec(`
 			CREATE TABLE events (
 				tool TEXT NOT NULL, instance TEXT NOT NULL, session TEXT NOT NULL, id TEXT NOT NULL,
@@ -265,6 +279,11 @@ export function openHistory(path: string) {
 			if (!db.query("SELECT 1 FROM pragma_table_info('events') WHERE name='stateOrder'").get())
 				db.exec('ALTER TABLE events ADD COLUMN stateOrder INTEGER');
 			db.exec('PRAGMA user_version=5');
+		})();
+		if (version < 6) db.transaction(() => {
+			if (!db.query("SELECT 1 FROM pragma_table_info('events') WHERE name='cacheWriteLong'").get())
+				db.exec('ALTER TABLE events ADD COLUMN cacheWriteLong INTEGER');
+			db.exec('PRAGMA user_version=6');
 		})();
 		const createWaiting = `CREATE TABLE IF NOT EXISTS waiting_files (
 			tool TEXT,instance TEXT,session TEXT,id TEXT,stream TEXT NOT NULL,
@@ -356,12 +375,19 @@ export function openHistory(path: string) {
 			}
 			if (copies.length) invalidate();
 		});
-		const insert = prepare(`INSERT INTO events VALUES (?,?,?,?,${fields.map(() => "?").join(",")}) ON CONFLICT DO NOTHING`);
+		// ALTER TABLE appends new counters, so upgraded databases may have a different physical column order.
+		const insert = prepare(`INSERT INTO events (tool,instance,session,id,${fields.join(',')})
+			VALUES (?,?,?,?,${fields.map(() => "?").join(",")}) ON CONFLICT DO NOTHING`);
 		type Summary = { count: number; known: number; total: number | null };
-		const totals = prepare<Summary, []>(`SELECT count,known,CASE WHEN known>0 THEN tokens END AS total FROM usage_summary`);
+		// Keep v5 counters and original events intact. The small covering index also
+		// recovers metered failures whose source files are no longer available.
+		db.exec(`CREATE INDEX IF NOT EXISTS measured_errors ON events(total) WHERE ${measuredFailure} AND total IS NOT NULL`);
+		const totals = prepare<Summary, []>(`SELECT count,known+n AS known,CASE WHEN known+n>0 THEN tokens+extra END AS total
+			FROM usage_summary CROSS JOIN (SELECT count(*) AS n,coalesce(sum(total),0) AS extra FROM events INDEXED BY measured_errors
+			WHERE ${measuredFailure} AND total IS NOT NULL)`);
 		const enrich = prepare(`UPDATE events SET ${fields.map(k => `${k}=coalesce(${k},?)`).join(",")}
 			WHERE tool=? AND instance=? AND session=? AND id=?`);
-		const fillClaudeCache = prepare(`UPDATE events SET cacheWrite=?,total=coalesce(?,total)
+		const fillClaudeCache = prepare(`UPDATE events SET cacheWrite=?,cacheWriteLong=?,total=coalesce(?,total)
 			WHERE tool='claude' AND instance=? AND session=? AND id=?`);
 		const fillClaudeCost = prepare(`UPDATE events SET amount=?, amountType=?, currency=?
 			WHERE tool='claude' AND instance=? AND session=? AND id=?`);
@@ -397,12 +423,13 @@ export function openHistory(path: string) {
 			} else additions.push(wholeSession ? [tool,instance,session] : [tool,instance,session,id]);
 		}
 		// Billing has its own cursor. The panel may be hidden or looking at another period.
-		const chargeColumns = 'time,kind,tool,model,provider,input,output,cacheRead,cacheWrite,amount,currency,amountType';
-		type Charge = Pick<HistoryRow, 'time'|'kind'|'tool'|'model'|'provider'|'input'|'output'|'cacheRead'|'cacheWrite'|'amount'|'currency'|'amountType'>;
-		const chargeRange = prepare<Charge,[number,number]>(`SELECT ${chargeColumns} FROM events INDEXED BY events_by_time
-			WHERE time>=? AND time<? AND kind='usage' ORDER BY time`);
-		const chargeByKey = prepare<Charge,EventKey>(`SELECT ${chargeColumns} FROM events WHERE tool=? AND instance=? AND session=? AND id=?`);
-		const nextCharge = prepare<{time:number|null},[number]>('SELECT min(time) AS time FROM events INDEXED BY events_by_time WHERE time>=? AND kind=\'usage\'');
+		const chargeFields = 'tool,model,provider,input,output,cacheRead,cacheWrite,cacheWriteLong,amount,currency,amountType';
+		type Charge = Pick<HistoryRow, 'time'|'kind'|'tool'|'model'|'provider'|'input'|'output'|'cacheRead'|'cacheWrite'|'cacheWriteLong'|'amount'|'currency'|'amountType'>;
+		const billableColumns = `time,'usage' AS kind,${chargeFields}`;
+		const chargeRange = prepare<Charge,[number,number]>(`SELECT ${billableColumns} FROM events INDEXED BY events_by_time
+			WHERE time>=? AND time<? AND ${metered} ORDER BY time`);
+		const chargeByKey = prepare<Charge,EventKey>(`SELECT ${billableColumns} FROM events WHERE tool=? AND instance=? AND session=? AND id=?`);
+		const nextCharge = prepare<{time:number|null},[number]>(`SELECT min(time) AS time FROM events INDEXED BY events_by_time WHERE time>=? AND ${metered}`);
 		const chargeVersion = prepare<{data_version:number},[]>('PRAGMA data_version');
 		let billing: (TimeRange & { late: EventKey[]; version: number }) | undefined;
 		let billingSequence = 0;
@@ -417,7 +444,7 @@ export function openHistory(path: string) {
 			return { cursor: ++billingSequence, append: !!prior, nextAt: nextCharge.get(to)!.time,
 				rows: chargeRows(prior?.to ?? from, to, prior?.late) };
 		}
-		const recent = prepare<Omit<HistoryRow,'id'>,[number,number]>(`SELECT ${chargeColumns},instance,session,total,durationMs,${failedUsage} AS failedUsage
+		const recent = prepare<Omit<HistoryRow,'id'>,[number,number]>(`SELECT time,kind,${chargeFields},instance,session,total,durationMs,${failedUsage} AS failedUsage
 			FROM events INDEXED BY events_by_time WHERE time>? AND time<=? AND kind IN ('usage','error')`);
 		const upcoming = prepare<{time:number|null},[number]>(`SELECT min(time) AS time FROM events INDEXED BY events_by_time
 			WHERE time>? AND kind IN ('usage','error')`);
@@ -425,9 +452,9 @@ export function openHistory(path: string) {
 		// hourly pricing and alert calculations independent of this token total.
 		const dayMs = 86400000;
 		const dayUsage = prepare<{known:number; tokens:number},[number,number]>(`SELECT count(*) AS known,coalesce(sum(total),0) AS tokens
-			FROM events INDEXED BY events_by_time WHERE time>? AND time<=? AND kind='usage' AND total IS NOT NULL`);
+			FROM events INDEXED BY events_by_time WHERE time>? AND time<=? AND ${metered} AND total IS NOT NULL`);
 		const oldestUsage = prepare<{time:number},[number,number]>(`SELECT time FROM events INDEXED BY events_by_time
-			WHERE time>? AND time<=? AND kind='usage' AND total IS NOT NULL ORDER BY time LIMIT 1`);
+			WHERE time>? AND time<=? AND ${metered} AND total IS NOT NULL ORDER BY time LIMIT 1`);
 		let windowDay: {at:number; known:number; tokens:number; expires:number} | undefined;
 		function rollingDay(now:number) {
 			const start = now - dayMs;
@@ -451,7 +478,7 @@ export function openHistory(path: string) {
 		let pulse: {data:ReturnType<typeof liveUsage>['data'] & {day:number|null}; next:number; asOf:number; config:LiveConfig} | undefined;
 		function live(now: number, config: LiveConfig) {
 			if (pulse && pulse.config === config && now >= pulse.asOf && now < pulse.next) return pulse.data;
-			const reading = liveUsage(recent.iterate(now - 3600000, now), now, config);
+			const reading = liveUsage(attempts(recent.iterate(now - 3600000, now)), now, config);
 			const day = rollingDay(now);
 			pulse = { data:{...reading.data, day:day.known ? day.tokens : null}, asOf:now, config,
 				next:Math.min(reading.next, day.expires, upcoming.get(now)!.time ?? Infinity) };
@@ -462,7 +489,7 @@ export function openHistory(path: string) {
 		const savedDay = prepare<{revision:number;day:string|null;data_version:number},[number,number]>(
 			`SELECT revision, CASE WHEN day_from=? AND day_to=? THEN day END AS day, data_version
 			 FROM usage_summary, pragma_data_version`);
-		const saveDay = prepare("UPDATE usage_summary SET day_from=?, day_to=?, day=json_set(?, '$.recoveryVersion', 1) WHERE id=1 AND revision=?");
+		const saveDay = prepare("UPDATE usage_summary SET day_from=?, day_to=?, day=json_set(?, '$.recoveryVersion', 2) WHERE id=1 AND revision=?");
 		let pendingDay: (TimeRange & {revision:number; day:string}) | undefined;
 		let dataVersion: number | undefined;
 		function readOverview(from:number,to:number): ReturnType<typeof overview.read> {
@@ -474,7 +501,7 @@ export function openHistory(path: string) {
 			}
 			if (day) {
 				const saved = JSON.parse(day);
-				if (saved.recoveryVersion === 1 && saved.pending !== undefined && saved.totals.cacheWrite !== undefined && saved.totals.requests !== undefined && saved.totals.trackedActive !== undefined) {
+				if (saved.recoveryVersion === 2 && saved.pending !== undefined && saved.totals.cacheWrite !== undefined && saved.totals.requests !== undefined && saved.totals.trackedActive !== undefined) {
 					delete saved.recoveryVersion;
 					pendingDay = undefined;
 					return saved;
@@ -581,7 +608,8 @@ export function openHistory(path: string) {
 						pulse = undefined;
 						overview.clear();
 					} else queueAddition(s,row);
-					if (windowDay && row.kind === 'usage' && row.total != null && row.time <= windowDay.at && row.time > windowDay.at-dayMs) {
+					const billable = hasUsage(s.tool,row);
+					if (windowDay && billable && row.total != null && row.time <= windowDay.at && row.time > windowDay.at-dayMs) {
 						windowDay.known++;
 						windowDay.tokens += row.total;
 						windowDay.expires = Math.min(windowDay.expires,row.time+dayMs);
@@ -592,7 +620,7 @@ export function openHistory(path: string) {
 						else pulse.next = Math.min(pulse.next, row.time);
 					}
 					// Newer timestamps are already covered by the next indexed range scan.
-					if (billing && row.kind === 'usage' && row.time >= billing.from && row.time < billing.to) {
+					if (billing && billable && row.time >= billing.from && row.time < billing.to) {
 						if (billing.late.length >= 4096) billing = undefined;
 						else billing.late.push([s.tool, s.instance, row.session, row.id]);
 					}
@@ -601,6 +629,11 @@ export function openHistory(path: string) {
 					continue;
 				}
 				const old = event(s, row.session, row.id);
+				// Moving a transcript can rewrite its cwd on every row. Preserve the
+				// original project, and still compare identity, time, usage and cost.
+				if (allowEnrichment && s.tool === 'omp' && !index && old?.project != null && row.project != null) {
+					values[fields.indexOf('project')] = old.project;
+				}
 				if (allowEnrichment && s.tool === 'dsh' && old?.request && row.request === `compaction:${row.id.split(':')[1]}:${old.request}` &&
 					fields.every((key,i) => key === 'request' || old[key] === values[i])) {
 					correctCompaction.run(row.request,s.instance,row.session,row.id);
@@ -641,6 +674,27 @@ export function openHistory(path: string) {
 					changed = true;
 					continue;
 				}
+				if (allowEnrichment && s.tool === 'claude' && old && (!old.request || !row.request || old.request === row.request)) {
+					// Replaying a text fragment must never downgrade a terminal response.
+					if (old.kind === 'error' && row.kind === 'unknown') continue;
+					if (old.kind === 'unknown' && row.kind === 'error' && row.errorClass &&
+						fields.every((k,i)=> k==='kind' || k==='time' || old[k]==null || values[i]==null || old[k]===values[i])) {
+						settle.run(...values,s.tool,s.instance,row.session,row.id);
+						invalidate();
+						changed = true;
+						continue;
+					}
+				}
+				// A legacy reader only recognized camelCase stopReason. The same
+				// response can now carry explicit terminal failure evidence.
+				if (allowEnrichment && (s.tool === 'claude' || s.tool === 'omp' || s.tool === 'pi') &&
+					(old?.kind === 'usage' || old?.kind === 'unknown') && row.kind === 'error' && row.errorClass &&
+					old.time === row.time && fields.every((k,i) => k === 'kind' || old[k] == null || old[k] === values[i])) {
+					settle.run(...values,s.tool,s.instance,row.session,row.id);
+					invalidate();
+					changed = true;
+					continue;
+				}
 				// Earlier Codex readers treated every turn completion as successful.
 				if (allowEnrichment && s.tool === 'codex' && old?.kind === 'completed' && row.kind === 'failed'
 					&& old.time === row.time && old.request === (row.request ?? null) && row.errorClass
@@ -662,15 +716,14 @@ export function openHistory(path: string) {
 						settle.run(...values, s.tool, s.instance, row.session, row.id);
 					} else {
 						const price = old.amount == null && row.amount != null;
-						const cache = old.cacheWrite == null && row.cacheWrite != null && old.time === row.time &&
-							old.input === (row.input ?? null) && old.output === (row.output ?? null) && old.cacheRead === (row.cacheRead ?? null);
+						const cache = fillsClaudeCache(old,row);
 						if (!price && !cache) continue;
 						if (price) fillClaudeCost.run(row.amount!,row.amountType ?? null,row.currency ?? null,s.instance,row.session,row.id);
 						if (cache) {
 							// Only correct a derived total when both versions match the exact component sums.
-							const derived = old.input != null && old.output != null && old.total === old.input + old.output + (old.cacheRead ?? 0)
-								&& row.total === old.total + row.cacheWrite!;
-							fillClaudeCache.run(row.cacheWrite!,derived ? row.total! : null,s.instance,row.session,row.id);
+							const derived = old.cacheWrite == null && old.input != null && old.output != null &&
+								old.total === old.input + old.output + (old.cacheRead ?? 0) && row.total === old.total + row.cacheWrite!;
+							fillClaudeCache.run(row.cacheWrite!,row.cacheWriteLong ?? null,derived ? row.total! : null,s.instance,row.session,row.id);
 						}
 					}
 					invalidate();
@@ -693,8 +746,41 @@ export function openHistory(path: string) {
 		const checkpoint = prepare<Checkpoint, [string, string, string]>(`SELECT generation, stamp, anchor, offset
 			FROM checkpoints JOIN positions USING(tool,instance,stream,generation) WHERE tool=? AND instance=? AND stream=?`);
 		const save = prepare("INSERT OR REPLACE INTO checkpoints VALUES (?,?,?,?,?,?)");
+		// The latest CLI step is a mutable snapshot. Retire only our own marker,
+		// in the same transaction as the successful re-read and its checkpoint.
+		const clearStep = prepare(`DELETE FROM events WHERE tool='antigravity' AND instance=? AND session=?
+			AND id='step:running' AND kind='active' AND entry='CLI' AND time IS NOT ?`);
+		const removeReplay = prepare("DELETE FROM events WHERE tool='codex' AND instance=? AND session=? AND id=?");
+		function retireParentReplay(s:StreamKey, batch:Batch) {
+			if (s.tool !== 'codex' || !batch.parentReplay?.length) return false;
+			const child = batch.events[0], parent = batch.parentReplay[0];
+			if (child?.kind !== 'session' || child.parent !== parent.session || parent.kind !== 'session' ||
+				event(s,child.session,'session')?.time !== child.time || event(s,parent.session,'session')?.time !== parent.time) return false;
+			// Identical inherited rows can also belong to the original transcript.
+			// Require a post-fork replacement actually stored for this child.
+			let removed = false;
+			for (const row of batch.parentReplay) {
+				if (row.session !== parent.session || row.kind === 'session' || row.time <= child.time) continue;
+				const replacement = event(s,child.session,row.id);
+				if (replacement?.time !== row.time || replacement.kind !== row.kind || replacement.total !== (row.total ?? null)) continue;
+				const old = event(s,row.session,row.id);
+				if (!old || !fields.every(k=>old[k] === (row[k] ?? null))) continue;
+				removeReplay.run(s.instance,row.session,row.id);
+				removed = true;
+			}
+			if (removed) invalidate();
+			return removed;
+		}
 		const saveBatch = db.transaction((s: StreamKey, batch: Batch, stamp: string, anchor: string) => {
-			const changed = writeEvents(s, batch, true);
+			const cli = s.tool === 'antigravity' && /[\\/]antigravity-cli[\\/]conversations[\\/]([\da-f-]{36})\.db$/i.exec(s.stream);
+			let retired = false;
+			if (cli) {
+				const step = batch.events.find(row=>row.kind === 'active');
+				retired = !!clearStep.run(s.instance,cli[1],step?.time ?? null).changes;
+				if (retired) invalidate();
+			}
+			const written = writeEvents(s, batch, true);
+			const changed = retireParentReplay(s,batch) || written || retired;
 			if (s.tool === 'omp' && /\.jsonl(?:\.gz)?$/i.test(s.stream)) {
 				const times = new Map<string,number|null>();
 				for (const row of batch.events) {
@@ -765,9 +851,9 @@ export function openHistory(path: string) {
 		};
 		const periodSql = (where: string) => `
 			SELECT tool,
-				sum(total) FILTER (WHERE kind='usage') AS total,
-				sum(input) FILTER (WHERE kind='usage') AS input,
-				sum(output) FILTER (WHERE kind='usage') AS output,
+				sum(total) FILTER (WHERE ${metered}) AS total,
+				sum(input) FILTER (WHERE ${metered}) AS input,
+				sum(output) FILTER (WHERE ${metered}) AS output,
 				count(*) FILTER (WHERE kind IN ('usage','error') AND NOT (${failedUsage})) AS requests,
 				count(*) FILTER (WHERE kind='error') AS errors,
 				count(DISTINCT instance || ':' || session) AS sessions
@@ -821,8 +907,8 @@ export function openHistory(path: string) {
 				try { return appendBatch(s,batch); }
 				catch (error) { invalidate(); throw error; }
 			},
-			event, position, reconcileOmp, events: () => rows.all(),
-			sessionEvents: (tool:string, instance:string, session:string) => sessionRows.iterate(tool,instance,session),
+			event, position, reconcileOmp, events: () => Array.from(attempts(rows.iterate())),
+			sessionEvents: (tool:string, instance:string, session:string) => attempts(sessionRows.iterate(tool,instance,session)),
 			ompIds: () => ompIds.all().map(row=>row.session),
 			recentOmp: (from:number) => recentOmp.iterate(from),
 			ompSessions(instance: string) {
@@ -840,13 +926,23 @@ export function openHistory(path: string) {
 				// The failure callback can read an earlier savepoint before the outer transaction aborts.
 				catch (error) { checkpoints.clear(); invalidate(); throw error; }
 			},
-			sync(previous?: number, ranges?: TimeRange[]) {
+			sync(previous?: number, ranges?: TimeRange[], owners?: Occupant[]) {
 				const delta = previous === sequence && sameRanges(ranges,selection?.ranges) ? additions : undefined;
 				const cursor = ++sequence;
 				additions = [];
-				if (delta) return {cursor,append:true,rows:readKeys(delta)};
-				selection = undefined;
-				return {cursor,append:false,rows:ranges ? readKeys(selectSessions(ranges)) : rows.iterate()};
+				if (!delta) selection = undefined;
+				const keys = delta ?? (ranges && selectSessions(ranges));
+				// A lease can appear after the range was loaded, without any new events.
+				if (keys && selection && owners) {
+					const {from,to} = selection.ranges[0];
+					for (const key of owners) {
+						const id = JSON.stringify(key);
+						if (selection.firstCursor.has(id) || overview.ownedSession(from,to,key)?.state !== 'active') continue;
+						selection.firstCursor.set(id,sequence);
+						keys.push(key);
+					}
+				}
+				return {cursor,append:!!delta,rows:attempts(keys ? readKeys(keys) : rows.iterate())};
 			},
 			overview: readOverview, charges, live, today,
 			waitingFiles: () => waitingFiles.all(),

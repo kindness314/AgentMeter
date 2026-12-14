@@ -82,7 +82,7 @@ export function showLive(live, active) {
 	if (signature === lastLive) return;
 	lastLive = signature;
 	if (!live.count && live.day == null && !live.alerts.length) {
-		section.replaceChildren(el('div','line',el('h2','','实时用量'),el('span','muted','全部工具 · 近 24 小时暂无已知用量')));
+		section.replaceChildren(el('div','line',el('h2','','实时用量'),el('span','muted','全部工具 · 近 24 小时暂无已知用量，不随筛选变化')));
 		return;
 	}
 	const value = (label, content) => el('div','',el('dt','',label),el('dd','',content));
@@ -98,7 +98,7 @@ export function showLive(live, active) {
 	const line = el('dl','live-values',value('近 5 分钟',tokenValue(live.five)),value('近 5 分钟用量最高',live.top ? display('tool',live.top) : '—'),
 		output,rate,value('近 1 小时',tokenValue(live.hour)),value('近 24 小时',day));
 	const costs = live.costs.map(c => `${c.currency}\u00a0${c.amount.toLocaleString('zh-CN',{maximumSignificantDigits:12})}`).join(' · ');
-	section.replaceChildren(el('div','line',el('h2','','实时用量'),el('span','muted','全部工具 · Token')),line,
+	section.replaceChildren(el('div','line',el('h2','','实时用量'),el('span','muted','全部工具 · 不随筛选变化')),line,
 		el('p','muted','近 5 分钟平均消耗 ',tokenValue(live.five == null ? null : live.five/300),' Token/秒'),
 		el('p','muted',`近 1 小时用量 ${live.known} / ${live.count} 条`,el('span','live-priced',`已计价 ${live.priced} / ${live.count} 条`)),
 		el('p','muted',costs ? `近 1 小时${live.priced < live.count ? '部分' : ''}费用 ${costs}（含估算）` : '近 1 小时暂无计价'));
@@ -113,11 +113,30 @@ export function healthReport(sources) {
 
 export function setupControls(runAction, notify) {
 	const layout = byId('layout-dialog'), list = byId('hud-metrics');
+	const mode = byId('hud-mode'), display = byId('hud-display'), position = byId('taskbar-position');
+	position.oninput = () => {
+		const percent = `${position.valueAsNumber/10}%`;
+		byId('taskbar-percent').value = percent;
+		position.setAttribute('aria-valuetext',percent);
+	};
+	mode.onchange = () => {
+		const pinned = mode.value === '5';
+		byId('taskbar-control').hidden = !pinned;
+		byId('hud-help').textContent = pinned
+			? '任务栏显示今日 Token 和运行中会话数，优先提示待处理、待核实和异常。保存后可左右拖动，悬停或点击向上展开。每块屏幕单独记住位置。'
+			: '悬停展开时，鼠标移入查看明细，移开自动收起。收起时和极简模式一样，优先提示待处理会话。默认同时显示运行中数量和今日用量。浮窗位置按显示器保存。';
+	};
 	byId('cancel-layout').onclick = () => layout.close();
 	byId('edit-layout').onclick = () => runAction(async () => {
 		const config = await monitor.layout();
-		byId('hud-display').replaceChildren(...config.displays.map(({label,id}) => new Option(label, id, false, id === config.display)));
-		byId('hud-mode').value = config.mode;
+		display.replaceChildren(...config.displays.map(({label,id}) => new Option(label, id, false, id === config.display)));
+		display.onchange = () => {
+			position.value = Math.round(config.displays[display.selectedIndex].taskbarX*1000);
+			position.oninput();
+		};
+		display.onchange();
+		mode.value = config.mode;
+		mode.onchange();
 		byId('hud-size').value = config.fontSize;
 		byId('hud-opacity').value = config.opacity;
 		byId('hud-lock').checked = config.locked;
@@ -132,8 +151,9 @@ export function setupControls(runAction, notify) {
 		if (!selected.length) { error.textContent = '请至少选择一项内容。'; return; }
 		void runAction(async () => {
 			try {
-				await monitor.configureLayout({metrics:selected,display:Number(byId('hud-display').value),locked:byId('hud-lock').checked,
-					mode:Number(byId('hud-mode').value),fontSize:byId('hud-size').valueAsNumber,opacity:byId('hud-opacity').valueAsNumber});
+				await monitor.configureLayout({metrics:selected,display:Number(display.value),locked:byId('hud-lock').checked,
+					mode:Number(mode.value),taskbarX:mode.value === '5' ? position.valueAsNumber/1000 : undefined,
+					fontSize:byId('hud-size').valueAsNumber,opacity:byId('hud-opacity').valueAsNumber});
 				layout.close();
 				notify('已保存浮窗布局');
 			} catch { error.textContent = '无法保存布局，请重新打开并检查显示器与设置。'; }

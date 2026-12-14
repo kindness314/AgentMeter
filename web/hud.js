@@ -17,6 +17,7 @@ const state = {
 };
 
 const compact = value => {
+	if (value == null) return "—";
 	const n = Number(value);
 	if (!Number.isFinite(n)) return "—";
 	if (Math.abs(n) >= 1e9) return (n / 1e9).toFixed(2) + "B";
@@ -39,6 +40,8 @@ const costText = (cost, unpriced) => {
 	return money(amount) + (unknown > 0 ? "*" : "");
 };
 const modelLabel = model => (model ? model.provider + "/" + model.id : "—");
+const modeLabel = mode => mode === "standalone" ? "汇总模式" : mode ? "插件模式" : "—";
+const agentStatus = { running: "运行中", idle: "空闲", completed: "已完成", failed: "失败", error: "出错", stopped: "已停止", aborted: "已中止", pending: "待处理" };
 
 function duration(ms) {
 	if (!ms || ms < 0) return "0s";
@@ -101,7 +104,7 @@ async function api(path, body) {
 		body: JSON.stringify(body || {}),
 	});
 	const payload = await response.json().catch(() => ({ ok: false, message: response.statusText }));
-	if (!payload.ok) throw new Error(payload.message || "request failed");
+	if (!payload.ok) throw new Error(payload.message || "请求失败");
 	return payload;
 }
 
@@ -109,13 +112,14 @@ function busy(button, task, canSubmit = () => true) {
 	const original = button.textContent;
 	button.dataset.saving = "true";
 	button.disabled = true;
-	button.textContent = "";
-	button.append(el("span", { class: "spin" }));
+	button.textContent = "…";
+	button.setAttribute("aria-busy", "true");
 	Promise.resolve()
 		.then(task)
 		.catch(error => toast(error.message || String(error), "error"))
 		.finally(() => {
 			delete button.dataset.saving;
+			button.removeAttribute("aria-busy");
 			button.disabled = !canSubmit();
 			button.textContent = original;
 		});
@@ -142,7 +146,10 @@ async function copyText(text) {
 
 function resizeToContent() {
 	if (!bridge) return;
-	const rect = $("hud").getBoundingClientRect();
+	// The native host fits to content up to the work area, even when expanding from a short strip.
+	const hud = $("hud");
+	if (state.expanded) hud.style.setProperty("--hud-limit", `${screen.availHeight - 16}px`);
+	const rect = hud.getBoundingClientRect();
 	bridge.resize(state.simple ? 300 : state.expanded ? 432 : 412, Math.ceil(rect.height));
 }
 
@@ -157,6 +164,7 @@ function scheduleResize() {
 
 if (bridge && typeof ResizeObserver === "function") {
 	new ResizeObserver(() => scheduleResize()).observe($("hud"));
+	window.addEventListener("resize", scheduleResize);
 }
 
 // ───────────────────────── compact view ─────────────────────────
@@ -185,7 +193,7 @@ function usageStatus(live) {
 
 function renderUsageStatus() {
 	const live = state.live;
-	setText("m-tokens-sub", usageStatus(live) || `${live.today.sessions} 会话 · ${live.today.requests} 请求`);
+	setText("m-tokens-sub", usageStatus(live) || `${compact(live.today?.sessions)} 会话 · ${compact(live.today?.requests)} 请求`);
 }
 
 function renderCompact() {
@@ -206,15 +214,15 @@ function renderCompact() {
 	setText(
 		"hud-session",
 		liveCount > 1
-			? `全部 ${integer(allTime.sessions ?? rows.length)} 会话 · ${live.mode === "standalone" ? "聚合" : live.mode}`
-			: `${titleOf(liveRow ? liveRow.title : session.name || session.id || "session")} · ${live.mode}`,
+			? `全部 ${integer(allTime.sessions ?? rows.length)} 会话 · ${modeLabel(live.mode)}`
+			: `${titleOf(liveRow ? liveRow.title : session.name || session.id)} · ${modeLabel(live.mode)}`,
 	);
 	setText("m-tokens", compact(today.total));
 	renderUsageStatus();
 	const unpriced = today.unpriced ?? 0;
 	setText("m-cost", costText(today.cost, unpriced));
 	setText("m-cost-sub", unpriced > 0 ? `未知 ${compact(unpriced)}` : "价格估算");
-	$("m-cost-sub").title = unpriced > 0 ? `${integer(unpriced)} 次请求有 tokens 但记录费用为零，可能免费或未报价。` : "模型价格估算，并非供应商账单。";
+	$("m-cost-sub").title = unpriced > 0 ? `${integer(unpriced)} 次请求有 Token 但记录费用为零，可能免费或未报价。` : "模型价格估算，并非供应商账单。";
 	const currentSpeed = live.speed ?? today.avgTps;
 	$("speed-card").hidden = currentSpeed == null;
 	setText("m-speed", speed(currentSpeed));
@@ -294,7 +302,7 @@ function renderSimple() {
 	}
 	for (const key of ["problem", "pending"]) $("filter-" + key).disabled = !(summary?.[key] > 0);
 	const total = state.live?.today?.total;
-	setText("simple-total", total == null ? "—" : `${compact(total)} tokens`);
+	setText("simple-total", total == null ? "—" : `${compact(total)} Token`);
 	const turnNote = summary?.unknown ? `${integer(summary.unknown)} 个会话的轮次状态未知` : "";
 	setText("simple-note", [summary?.reason, turnNote, usageStatus(state.live)].filter(Boolean).join(" · "));
 }
@@ -320,10 +328,8 @@ async function loadSimpleSummary() {
 function setSimpleMode(simple) {
 	state.simple = simple;
 	document.body.classList.toggle("simple", simple);
-	$("hud-simple").classList.toggle("active", simple);
 	$("hud-simple").setAttribute("aria-pressed", String(simple));
 	$("hud-simple").title = simple ? "切换标准模式" : "切换简洁模式";
-	$("hud-simple").setAttribute("aria-label", $("hud-simple").title);
 	if (simple) state.sessionFilter = null;
 	if (simple && state.expanded) setExpanded(false);
 	void loadSimpleSummary();
@@ -336,22 +342,22 @@ function setSimpleMode(simple) {
 function switchTab(tab) {
 	state.tab = tab;
 	for (const button of document.querySelectorAll("#hud-tabs button")) {
-		button.classList.toggle("active", button.dataset.hudTab === tab);
+		const selected = button.dataset.hudTab === tab;
+		button.setAttribute("aria-selected", String(selected));
+		button.tabIndex = selected ? 0 : -1;
 	}
 	for (const panel of document.querySelectorAll(".hud-panel")) {
 		panel.hidden = panel.id !== "hud-panel-" + tab;
 	}
-	renderDetails();
+	if (tab === "sessions") renderSessionsPanel();
+	else if (tab === "link") renderLinkPanel();
+	else if (state.full) {
+		if (tab === "agents") renderAgentsPanel();
+		if (tab === "models") renderModelsPanel();
+		if (tab === "providers") renderProvidersPanel();
+	}
+	$("tab-" + tab).focus();
 	scheduleResize();
-}
-
-function renderDetails() {
-	if (!state.full) return;
-	renderSessionsPanel();
-	renderAgentsPanel();
-	renderModelsPanel();
-	renderProvidersPanel();
-	renderLinkPanel();
 }
 
 let displayedFiles = null;
@@ -389,6 +395,7 @@ function renderSessionsPanel() {
 		filter ? `${filter === "problem" ? "异常" : "待处理"}会话 · ${displayedFiles ? rows.length : "—"}` : `近期会话 ${rows.length}${rows.length > 2 ? " · 滚动查看更多" : ""}`,
 	);
 	const list = $("session-list");
+	const focusedFile = list.contains(document.activeElement) ? document.activeElement.dataset.file : null;
 	clear(list);
 	if (!rows.length) {
 		const message = filter ? (displayedFiles ? "当前没有符合此状态的会话" : "会话状态暂不可用") : "stats.db 中还没有会话记录";
@@ -401,6 +408,7 @@ function renderSessionsPanel() {
 				"button",
 				{
 					class: "session-item" + (selected ? " selected" : ""),
+					"data-file": row.file,
 					"aria-pressed": String(selected),
 					onclick: () => {
 						const scrollTop = list.scrollTop;
@@ -419,7 +427,7 @@ function renderSessionsPanel() {
 						el("span", { class: "session-name", title: titleOf(row.title || row.folder) }, titleOf(row.title || row.folder)),
 						row.active ? el("span", { class: "live-badge", title: "最近 5 分钟有更新" }, "近期更新") : null,
 					),
-					el("i", {}, row.unindexed ? row.file : `累计 ${compact(row.total)} tokens · ${integer(row.requests)} 次请求`),
+					el("i", {}, row.unindexed ? row.file : `累计 ${compact(row.total)} Token · ${integer(row.requests)} 次请求`),
 				),
 				row.unindexed ? null : el(
 					"span",
@@ -431,7 +439,13 @@ function renderSessionsPanel() {
 		);
 	}
 
+	if (focusedFile) {
+		const focused = [...list.children].find(item => item.dataset.file === focusedFile);
+		(focused || $("tab-sessions")).focus({ preventScroll: true });
+	}
 	const detail = $("session-detail");
+	const focusedSection = document.activeElement.closest("details")?.dataset.section;
+	const copyFocused = detail.querySelector("button") === document.activeElement;
 	const modelOpen = Boolean(detail.querySelector('[data-section="models"]')?.open);
 	const toolsOpen = Boolean(detail.querySelector('[data-section="tools"]')?.open);
 	clear(detail);
@@ -456,6 +470,7 @@ function renderSessionsPanel() {
 			),
 		),
 	);
+	if (copyFocused) detail.querySelector("button").focus({ preventScroll: true });
 	if (row.unindexed) {
 		detail.append(el("div", { class: "hud-hint" }, "该会话暂无近期用量明细"));
 		return;
@@ -469,12 +484,12 @@ function renderSessionsPanel() {
 		);
 	detail.append(
 		metrics("今日", [
-			["用量", compact(row.todayTokens) + " tokens"],
+			["用量", compact(row.todayTokens) + " Token"],
 			["请求", integer(row.todayRequests) + " 次"],
 			["费用", costText(row.todayCost, row.todayUnpriced)],
 		]),
 		metrics("累计", [
-			["用量", compact(row.total) + " tokens"],
+			["用量", compact(row.total) + " Token"],
 			["请求", integer(row.requests) + " 次"],
 			["费用", costText(row.cost, row.unpriced)],
 		]),
@@ -482,7 +497,7 @@ function renderSessionsPanel() {
 	);
 
 	if (row.unpriced > 0) {
-		detail.append(el("div", { class: "hud-hint" }, "部分请求有 tokens 但记录费用为零，可能免费或未报价；— 无法估算，* 为不完整估算。"));
+		detail.append(el("div", { class: "hud-hint" }, "部分请求有 Token 但记录费用为零，可能免费或未报价；— 无法估算，* 为不完整估算。"));
 	}
 	const models = row.models || [];
 	const modelDetails = el("details", { class: "detail-disclosure", "data-section": "models", open: modelOpen ? "" : null },
@@ -492,7 +507,7 @@ function renderSessionsPanel() {
 		for (const model of models) {
 			modelDetails.append(el("div", { class: "detail-row" },
 				el("b", { title: model.model }, `${model.model} · ${model.provider}`),
-				el("span", {}, `${integer(model.requests)} 次 · ${compact(model.tokens)} tokens`),
+				el("span", {}, `${integer(model.requests)} 次 · ${compact(model.tokens)} Token`),
 			));
 		}
 	} else {
@@ -515,6 +530,7 @@ function renderSessionsPanel() {
 		toolDetails.append(el("div", { class: "hud-hint" }, row.live ? "实时工具明细待入库" : "暂无工具调用"));
 	}
 	detail.append(toolDetails);
+	if (focusedSection) detail.querySelector(`[data-section="${focusedSection}"] summary`).focus({ preventScroll: true });
 }
 
 function renderAgentsList() {
@@ -540,7 +556,7 @@ function renderAgentsList() {
 				"div",
 				{ class: "hud-agent" },
 				el("b", { title: agent.id }, agent.name || agent.id),
-				el("span", { class: "st-" + agent.status }, agent.status),
+				el("span", { class: "st-" + agent.status }, agentStatus[agent.status] || agent.status),
 				el("span", {}, agent.currentTool || modelLabel(agent.model)),
 			),
 		);
@@ -585,7 +601,7 @@ function renderModelsPanel() {
 	}
 	for (const role of entries) {
 		const selector = roles[role];
-		const input = el("input", { disabled: state.full.readOnly, value: roleDrafts.get(role)?.value ?? (typeof selector === "string" ? selector : "") });
+		const input = el("input", { "aria-label": `${role} 的模型`, disabled: state.full.readOnly, value: roleDrafts.get(role)?.value ?? (typeof selector === "string" ? selector : "") });
 		input.addEventListener("input", () => roleDrafts.set(role, { value: input.value }));
 		container.append(
 			el(
@@ -597,7 +613,8 @@ function renderModelsPanel() {
 					"button",
 					{
 						class: "hud-icon",
-						title: "保存角色",
+						title: `保存角色 ${role}`,
+						"aria-label": `保存角色 ${role}`,
 						disabled: state.full.readOnly,
 						onclick: event => {
 							const draft = roleDrafts.get(role);
@@ -637,8 +654,8 @@ function renderProvidersPanel() {
 				"div",
 				{ class: "hud-provider" },
 				el("b", { title: provider.id }, provider.id),
-				el("span", {}, `${provider.catalogCount || 0} catalog`),
-				el("span", {}, `${provider.modelCount || 0} custom`),
+				el("span", {}, `目录 ${provider.catalogCount || 0}`),
+				el("span", {}, `自定义 ${provider.modelCount || 0}`),
 				el("em", { title: provider.baseUrl || "" }, provider.baseUrl || "—"),
 			),
 		);
@@ -672,7 +689,7 @@ function renderLinkPanel() {
 		liveRow ? titleOf(liveRow.title) : `${titleOf(session.name || session.id || "—")} (${session.id || "—"})`,
 	);
 	setText("link-session-file", currentFile || "—");
-	setText("link-mode", `${live.mode || "—"} · pid ${live.pid ?? "—"}`);
+	setText("link-mode", `${modeLabel(live.mode)} · PID ${live.pid ?? "—"}`);
 	setText(
 		"link-sse",
 		state.sse === "live" ? "已连接 · /api/events" : state.sse === "down" ? "已断开" : "重连中 · /api/events",
@@ -818,14 +835,16 @@ function openFull() {
 	else window.open(location.origin + "/", "_blank");
 }
 
-function setExpanded(expanded) {
+function setExpanded(expanded, tab = state.tab) {
+	if (!expanded && $("hud-details").contains(document.activeElement)) $(state.simple ? "hud-simple" : "hud-expand").focus();
 	state.expanded = expanded;
 	document.body.classList.toggle("expanded", expanded);
 	$("hud-details").hidden = !expanded;
-	$("hud-expand").title = "收起详情";
+	$("hud-expand").title = expanded ? "收起详情" : "展开详情";
+	$("hud-expand").setAttribute("aria-label", $("hud-expand").title);
 	$("hud-expand").setAttribute("aria-expanded", String(expanded));
 	$("open-sessions").setAttribute("aria-expanded", String(expanded));
-	if (expanded) renderDetails();
+	if (expanded) switchTab(tab);
 	scheduleResize();
 }
 
@@ -834,9 +853,7 @@ $("hud-close").addEventListener("click", () => bridge && bridge.close());
 $("hud-pin").addEventListener("click", async () => {
 	if (!bridge) return;
 	state.pinned = await bridge.togglePin();
-	$("hud-pin").classList.toggle("active", state.pinned);
 	$("hud-pin").title = state.pinned ? "取消置顶" : "置顶浮窗";
-	$("hud-pin").setAttribute("aria-label", $("hud-pin").title);
 	$("hud-pin").setAttribute("aria-pressed", String(state.pinned));
 });
 $("hud-full").addEventListener("click", openFull);
@@ -847,18 +864,28 @@ for (const filter of ["problem", "pending"]) {
 	$("filter-" + filter).addEventListener("click", () => {
 		state.sessionFilter = filter;
 		if (state.simple) setSimpleMode(false);
-		setExpanded(true);
-		switchTab("sessions");
-		renderSessionsPanel();
-		$("session-list-head").scrollIntoView({ block: "nearest" });
+		setExpanded(true, "sessions");
 	});
 }
 $("open-sessions").addEventListener("click", () => {
 	state.sessionFilter = null;
-	setExpanded(true);
-	switchTab("sessions");
+	setExpanded(true, "sessions");
 });
 $("open-sessions").title = "查看会话列表与用量明细";
+$("hud-tabs").addEventListener("keydown", event => {
+	const tabs = event.currentTarget.children;
+	const index = Array.prototype.indexOf.call(tabs, event.target);
+	let next;
+	switch (event.key) {
+		case "ArrowLeft": next = (index + tabs.length - 1) % tabs.length; break;
+		case "ArrowRight": next = (index + 1) % tabs.length; break;
+		case "Home": next = 0; break;
+		case "End": next = tabs.length - 1; break;
+		default: return;
+	}
+	event.preventDefault();
+	switchTab(tabs[next].dataset.hudTab);
+});
 $("hud-tabs").addEventListener("click", event => {
 	const button = event.target.closest("button[data-hud-tab]");
 	if (button) switchTab(button.dataset.hudTab);
@@ -908,7 +935,7 @@ $("hud-save-task").addEventListener("click", event => {
 	busy(event.currentTarget, async () => {
 		await api("/api/settings", { values });
 		for (const [id, draft] of submitted) if (taskDrafts.get(id) === draft) taskDrafts.delete(id);
-		toast("task 设置已保存");
+		toast("子智能体设置已保存");
 		await loadFull();
 		if (state.expanded && state.tab === "agents") renderAgentsPanel();
 	});
@@ -921,7 +948,7 @@ $("hud-ov-save").addEventListener("click", event => {
 	const provider = select.value;
 	const id = $("hud-ov-id").value.trim();
 	if (!configuredProvider(provider)) return toast("请选择已配置的供应商", "warn");
-	if (!id) return toast("model id 必填", "warn");
+	if (!id) return toast("请填写模型 ID", "warn");
 	const patch = {};
 	const context = $("hud-ov-context").value.trim();
 	const max = $("hud-ov-max").value.trim();
@@ -955,9 +982,7 @@ document.addEventListener("keydown", event => {
 			const info = await bridge.state();
 			if (!visibilityReceived) updateVisibility(info.visible ?? !document.hidden);
 			state.pinned = Boolean(info.pinned);
-			$("hud-pin").classList.toggle("active", state.pinned);
-			$("hud-pin").title = state.pinned ? "取消置顶" : "置顶";
-			$("hud-pin").setAttribute("aria-label", $("hud-pin").title);
+			$("hud-pin").title = state.pinned ? "取消置顶" : "置顶浮窗";
 			$("hud-pin").setAttribute("aria-pressed", String(state.pinned));
 		} catch {
 			if (!visibilityReceived) updateVisibility(!document.hidden);

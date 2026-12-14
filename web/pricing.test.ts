@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test';
-import { applyPrices, priceBook } from './pricing.js';
+import { applyPrices, equivalentSummary, priceBook, validCatalog } from './pricing.js';
 import { simulate } from './scenarios.js';
-import { mergeCatalog, readCatalog } from '../desktop/monitor-prices.cjs';
+import { mergeCatalog, readCatalog } from '../desktop/monitor-prices.mjs';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { analyze, prepareHistory, report, summarizeHistory } from './analytics.js';
@@ -12,6 +12,78 @@ const usage = { tool: 'omp', provider: 'p', model: 'm', instance: 'a', session: 
 
 const catalogData = (input: number) => ({p:{models:{m:{cost:{input,output:5,cache_read:1,cache_write:3,
 	tiers:[{tier:{type:'context',size:150},input:4,output:10,cache_read:2,cache_write:6}]}}}}});
+
+const published = (provider:string,model:string,rule:object[],updated=Date.UTC(2026,11,14)) => ({updated,count:1,
+	prices:{[JSON.stringify([provider,model])]:[{from:0,rule,official:true,checked:updated,conflict:false}]}});
+const standard = {above:0,input:3,output:15,cacheRead:0.3,cacheWrite:3.75,cacheWriteLong:6};
+
+test('equivalent costs split cache writes by duration without replacing the reported USD estimate',()=>{
+	const row={...usage,provider:'anthropic',model:'claude-sonnet-4-6',cacheWriteLong:4,amountType:'estimated',currency:'USD',amount:2};
+	const catalog=published(row.provider,row.model,[standard]);
+	const book=priceBook([{...rate,provider:row.provider,model:row.model,currency:'USD'}],catalog);
+	expect(equivalentSummary([row],book)).toMatchObject({amount:0.0006585,officialAmount:0.0006585,supplementAmount:0,sourceAmount:2,priced:1,officialCount:1});
+	const charges=[row];
+	applyPrices(charges,priceBook([],catalog));
+	expect(charges[0]).toMatchObject({amount:2,cacheEstimate:{withCache:658.5,writePremium:16.5}});
+	const bad=[{...row,cacheWriteLong:null},{...row,cacheWriteLong:11,total:null}];
+	expect(equivalentSummary(bad,book)).toMatchObject({priced:0,unpricedTokens:170,unknownTokens:1,sourceAmount:4});
+	expect(validCatalog(published('anthropic','m',[{...standard,cacheWriteLong:-1}]))).toBe(false);
+});
+
+test('an official quote missing the required cache price permits a complete manual USD rate',()=>{
+	const book=priceBook([{...rate,currency:'USD'}],published('p','m',[{...standard,cacheWrite:null,cacheWriteLong:null}]));
+	for (const latest of [false,true]) {
+		expect(equivalentSummary([{...usage,amountType:'estimated',amount:4,currency:'USD'}],book,latest))
+			.toMatchObject({priced:1,supplementAmount:0.00041,sourceAmount:4,officialCount:0});
+		expect(equivalentSummary([{...usage,cacheWrite:0}],book,latest).officialCount).toBe(1);
+	}
+});
+
+test('latest revaluation uses the last observed standard price and the original request size',()=>{
+	const first={...standard,cacheWriteLong:undefined};
+	const catalog=published('google','gemini-test',[first]);
+	Object.values(catalog.prices)[0].push({from:10,official:true,checked:10,conflict:true,rule:[{...first,input:4},{...first,input:8,above:100}]});
+	const row={...usage,provider:null,model:'gemini-test',tool:'antigravity',input:60,cacheWrite:0,output:0};
+	const rows=[row,{...row,input:61}];
+	const book=priceBook([],JSON.parse(JSON.stringify(catalog)));
+	expect(equivalentSummary(rows,book).amount).toBe(0.000387);
+	expect(equivalentSummary(rows,book,true).amount).toBe(0.000752);
+	expect(rows[0]).not.toHaveProperty('amount');
+	expect(equivalentSummary([usage],priceBook([{...rate,currency:'USD'}]))).toMatchObject({supplementAmount:0.00041,officialAmount:0});
+	expect(equivalentSummary([usage],priceBook([rate]))).toMatchObject({priced:0,unpricedTokens:170});
+});
+
+test('routed models use only exact publisher IDs or verified aliases and keep unknown cache reads unpriced',()=>{
+	const rule={above:0,input:0.15,cacheRead:0.003,output:0.6,cacheWrite:null,peakFactor:2};
+	const book=priceBook([],published('deepseek','deepseek-flash',[rule]));
+	const row={...usage,tool:'dsh',model:'deepseek-v4-flash-vision-exp',time:Date.UTC(2026,11,14,2),cacheWrite:null};
+	const other={...row,tool:'omp',model:'router/vendor/deepseek-v4-1-flash-261017',cacheWrite:0};
+	const routed={...row,model:'router/vendor/deepseek-v4.1-flash-1214'};
+	for(const latest of [false,true]) {
+		expect(equivalentSummary([routed],book,latest)).toEqual(equivalentSummary([row],book,latest));
+		expect(equivalentSummary([{...routed,cacheRead:null}],book,latest).priced).toBe(0);
+	}
+	expect(equivalentSummary([row,other],book,true)).toMatchObject({officialCount:2,amount:0.00010848});
+	expect(equivalentSummary([{...row,cacheRead:null},{...other,model:'deepseek-v4-1-flash-000000'}],book,true).priced).toBe(0);
+	const openai=priceBook([],published('openai','gpt-6.3-astra',[{...standard,cacheWrite:10,cacheWriteLong:20}]));
+	const short={...usage,model:'codex/gpt-6.3-astra',cacheWriteLong:0};
+	expect(equivalentSummary([short,{...short,cacheWriteLong:10}],openai)).toMatchObject({officialCount:2,amount:0.001524});
+	expect(equivalentSummary([{...short,model:'codex/gpt-6.3-astra-custom'}],openai).priced).toBe(0);
+	const glm=priceBook([],mergeCatalog({zai:{models:{'glm-5.3':{cost:{input:1,output:2,cache_read:0.1}}}}},null,10));
+	expect(equivalentSummary([{...usage,model:'glm-5.3',cacheWrite:0}],glm)).toMatchObject({officialCount:0,supplementAmount:0.000144});
+});
+
+test('DeepSeek peak rates use UTC half-open windows, weekends, holidays and the pricing start date',()=>{
+	const rule={above:0,input:0.66,cacheRead:0.022,output:1.98,cacheWrite:null,peakFactor:2};
+	const book=priceBook([],published('deepseek','deepseek-v4-pro',[rule]));
+	const quote=(time:string,latest=false)=>equivalentSummary([{...usage,model:'deepseek-v4-pro',provider:'deepseek',input:1000000,output:0,cacheRead:0,cacheWrite:0,time:Date.parse(time+'Z')}],book,latest);
+	for (const hour of ['01:00','03:59','06:00','09:59']) expect(quote('2026-12-14T'+hour).amount).toBe(1.32);
+	for (const hour of ['00:59','04:00','05:59','10:00']) expect(quote('2026-12-14T'+hour).amount).toBe(0.66);
+	for (const date of ['2026-12-13','2026-10-01','2027-02-09']) expect(quote(date+'T02:00').amount).toBe(0.66);
+	expect(quote('2026-08-14T02:00').priced).toBe(0);
+	expect(quote('2026-08-14T02:00',true).amount).toBe(1.32);
+	expect(quote('2028-01-04T02:00').priced).toBe(0);
+});
 
 test('damaged downloads leave manual pricing available and a fresh download replaces invalid history', () => {
 	const directory = mkdtempSync(join(process.cwd(), '.price-test-'));

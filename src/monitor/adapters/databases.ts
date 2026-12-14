@@ -524,6 +524,16 @@ function antigravity(db: Database, file: string) {
 	const archived = new Map<number, {time:number; response:string; generation:number|null; counters:number[]}>();
 	const fields = [2,3,4,5,9,10];
 	if (hasSteps) {
+		// CortexStepStatus RUNNING / GENERATING. Earlier steps may remain marked
+		// running after cancellation. Never turn provisional counters into usage.
+		if (entry === 'CLI') {
+			const latest = db.query<Row, []>('SELECT status, metadata FROM steps ORDER BY idx DESC LIMIT 1').get();
+			if ((latest?.status === 2 || latest?.status === 8) && latest.metadata) {
+				const meta = wire(latest.metadata);
+				const started = protoTime(meta.get(32)) ?? protoTime(meta.get(1));
+				if (started && !meta.has(8)) events.push({...context,id:'step:running',kind:'active',time:started});
+			}
+		}
 		const eligible = generations ? "(status=3 OR (step_type=15 AND status IN (5,6)))" : "status=3";
 		const steps = db.query<Row, []>(`SELECT idx, step_type, status, metadata FROM steps WHERE step_type IN (15,23) AND ${eligible} AND metadata IS NOT NULL ORDER BY idx`);
 		for (const row of steps.iterate()) {

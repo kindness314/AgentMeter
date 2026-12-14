@@ -2,7 +2,6 @@ const { existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } = requ
 const { randomUUID } = require('node:crypto');
 const { writeFile } = require("node:fs/promises");
 const { createSurfaces } = require("./monitor-hud.cjs");
-const { readCatalog, updateCatalog } = require('./monitor-prices.cjs');
 const { spawn } = require("node:child_process");
 const { createInterface } = require("node:readline");
 const path = require("node:path");
@@ -237,6 +236,7 @@ async function startDesktop(directory, command = file => [worker, file, '--deskt
 			} else console.warn('BotHeart 接口端口无效');
 		}
 		handle("snapshot", snapshot);
+		const { readCatalog, updateCatalog } = await import('./monitor-prices.mjs');
 		let catalog, downloading;
 		try { catalog = readCatalog(directory); } catch { catalog = false; }
 		handle('catalog', () => catalog);

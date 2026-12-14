@@ -250,7 +250,7 @@ async function run() {
 			assert.match(await stripText(), /— Token\/秒/);
 			assert.match(await hud.webContents.executeJavaScript('document.querySelector("#strip").title'), /2,402\.4 Token\/分/);
 			assert.equal(await hud.webContents.executeJavaScript(`document.querySelector('#handle').dataset.locked==='true' && document.body.scrollWidth <= innerWidth`),true);
-			for (const [metric,expected] of [['health',/活跃.*异常/],['tools',/Codex 12\.01K/],['alerts',/提醒|实时数据/],['budget',/本月|预算|计价/]]) {
+			for (const [metric,expected] of [['health',/运行中 0/],['tools',/Codex 12\.01K/],['alerts',/提醒|实时数据/],['budget',/本月|预算|计价/]]) {
 				await evaluate(`window.monitor.configureLayout({...${JSON.stringify(custom)},mode:3,metrics:['${metric}']})`);
 				for (let i=0;i<40 && !expected.test(await stripText());i++) await delay(50);
 				assert.match(await stripText(),expected);
@@ -332,7 +332,7 @@ async function run() {
 	await quick.webContents.executeJavaScript('document.querySelector("#all").click()');
 	for (let i = 0; i < 30 && await evaluate('document.body.dataset.page') !== 'stats'; i++) await delay(100);
 	assert.equal(await evaluate('document.querySelector("#filter-tool").value'), 'codex');
-	assert.equal(await evaluate('document.querySelector("#preset").value'), 'today');
+	assert.equal(await evaluate(`document.querySelector('.periods [aria-pressed=true]').dataset.period`), 'today');
 	assert.equal(desktop.win.isVisible(), true);
 	assert.equal(quick.isVisible(), false);
 	await click('[data-tab="settings"]');

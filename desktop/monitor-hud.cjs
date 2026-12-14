@@ -90,7 +90,7 @@ function summarize(snapshot, result, now = Date.now()) {
 	const rows = new Map();
 	for (const group of result.groups) {
 		const row = stats(group);
-		if (row.waiting || row.sessionCount || row.count || row.errors || row.total > 0) rows.set(group.key,{tool:group.key,...row,status:'missing'});
+		if (row.active || row.waiting || row.sessionCount || row.count || row.errors || row.total > 0) rows.set(group.key,{tool:group.key,...row,status:'missing'});
 	}
 	for (const {tool,status,lastSuccess} of snapshot.sources) {
 		const row = rows.get(tool);
@@ -423,7 +423,7 @@ function createSurfaces({snapshot,charges,open,settings,save,testDisplay}) {
 			}
 			if (action !== 'mode' && action !== 'open' && action !== 'hide') return;
 		}
-		if (action === 'open' && typeof value === 'string' && (['','budget','sessions','24h','waiting','unverified','failed'].includes(value) || tools.includes(value)
+		if (action === 'open' && typeof value === 'string' && (['','budget','active','24h','waiting','unverified','failed'].includes(value) || tools.includes(value)
 			|| (/^(waiting|unverified|active|failed):[^:]+$/.test(value) && tools.includes(value.split(':')[1])))) {
 			quick?.hide();
 			setDropdown(false);

@@ -70,6 +70,25 @@ test('exit hides a single session until new activity while preserving its histor
 	expect(analyze(history,{to:6}).totals.exited).toBe(2);
 });
 
+test('current occupancy respects identity, child roles, exits and period filters without changing historical charges', () => {
+	const id = '12345678-1234-4567-890a-123456789abc';
+	const events = [row(1,{session:id,instance:'default',kind:'active'}),row(2,{session:id,instance:'default',total:40}),
+		row(3,{kind:'completed',origin:'child'}),row(4,{tool:'codex',kind:'completed'}),row(5,{instance:'b',total:9}),
+		row(6,{tool:'antigravity',origin:null,total:8})];
+	const held = [['omp','a','s'],['antigravity','a','s']];
+	const history = prepareHistory(events,[],held);
+	const view = () => analyze(history,{currentWindow:true});
+	expect(view().totals).toMatchObject({occupied:2,occupiedChildren:1,sessionCount:5,active:0,total:57});
+	expect(view().sessions.filter(s=>s.occupied).map(s=>s.tool)).toEqual(['antigravity','omp']);
+	expect(analyze(history,{currentWindow:true,filters:{tool:'codex'}}).totals.occupied).toBe(0);
+	expect(analyze(history,{currentWindow:false}).totals.active).toBe(1);
+	history.append([row(7,{kind:'exited',origin:'child'})]);
+	expect(view().totals).toMatchObject({occupied:1,occupiedChildren:0,exited:1});
+	history.append([row(8,{origin:'child',total:1})]);
+	expect(view().totals).toMatchObject({occupied:2,occupiedChildren:1,total:58});
+	expect(analyze(prepareHistory(events,[],[['omp','default',id]]),{currentWindow:true}).totals).toMatchObject({active:1,occupied:1});
+});
+
 test('waiting drilldown keeps one row per tool, instance and session until answered or closed', () => {
 	const history = prepareHistory([row(1,{kind:'waiting'}),row(2,{kind:'waiting'}),row(3,{kind:'waiting',instance:'b'}),
 		row(4,{tool:'pi',kind:'waiting'}),row(5,{session:'failed',kind:'failed'}),row(6,{session:'user',kind:'active'})]);
@@ -88,6 +107,7 @@ test('delayed rolling views use current health only for the primary period, incl
 	expect(analyze(history,span).totals.waiting).toBe(1);
 	const result = summarizeHistory(history,rolling);
 	expect(result.totals.waiting).toBe(0);
+	expect(result.totals.unverified).toBe(1);
 	expect(result.comparison.waiting).toBe(1);
 	history.append([row(span.to - 1,{kind:'waiting'})]);
 	expect(analyze(history,rolling).sessions[0].status).toBe('unverified');
@@ -99,6 +119,9 @@ test('uncertain attention is isolated by session and instance without losing his
 	expect(analyze(history,{filters:{status:'waiting'}}).sessions.map(r=>r.instance)).toEqual(['b']);
 	expect(analyze(history,{filters:{status:'unverified'}}).totals.total).toBe(42);
 	expect(analyze(history).totals.total).toBe(42);
+	expect(summarizeHistory(history).totals).toMatchObject({ waiting: 1, unverified: 1 });
+	history.append([row(5,{kind:'completed'})]);
+	expect(summarizeHistory(history).totals).toMatchObject({ waiting: 1, unverified: 0 });
 });
 
 test('failed turn keeps its evidence under a usage filter and clears on recovery', () => {

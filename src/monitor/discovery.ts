@@ -10,8 +10,8 @@ export interface Reader {
 	incremental?: boolean;
 	matches(tool: string, relative: string): boolean;
 	read(input: { tool: string; file: string; relative: string; offset: number; size: number; modified: number;
-		ompSessions?: ReadonlyMap<string,string>; ompCutoff?: (session: string) => number }):
-		Promise<{ next: number; events: UsageEvent[] }>;
+		ompSessions?: ReadonlyMap<string,string>; ompCutoff?: (session: string) => number; checkParentReplay?:boolean }):
+		Promise<{ next: number; events: UsageEvent[]; parentReplay?:UsageEvent[] }>;
 	exclude?(tool: string, dir: string): boolean;
 }
 

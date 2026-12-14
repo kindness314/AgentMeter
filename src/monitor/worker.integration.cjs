@@ -2,13 +2,22 @@
 const { spawn, spawnSync, execFileSync } = require("node:child_process");
 const { createInterface } = require("node:readline");
 const { resolve } = require("node:path");
-const { analyze, decodePage } = require('../../web/analytics.js');
+const { analyze, decodeHistoryPage, decodePage } = require('../../web/analytics.js');
 const { mkdtempSync, rmSync, mkdirSync, writeFileSync, appendFileSync, renameSync } = require("node:fs");
 const assert = require("node:assert/strict");
 const dir = mkdtempSync(resolve(".tmp/protocol-"));
 process.on("exit", () => rmSync(dir, { recursive: true }));
 mkdirSync(resolve(dir, "history"));
 const file = resolve(dir, "history/history.db");
+// Exercise the source-mode module graph with a separate, valid history directory.
+mkdirSync(resolve(dir, 'source'));
+const source = spawnSync('bun', [resolve('src/monitor/worker.ts'), resolve(dir,'source/history.db'), '--desktop-watch'], {
+	input:'{"type":"shutdown"}\n', encoding:'utf8', timeout:10000,
+	env:{PATH:process.env.PATH, HOME:dir, USERPROFILE:dir, TEMP:dir, TMP:dir, SystemRoot:process.env.SystemRoot},
+});
+assert.ifError(source.error);
+assert.equal(source.status,0,source.stderr);
+assert.deepEqual(source.stdout.trim().split(/\r?\n/).map(line=>JSON.parse(line).type),['ready','stopped']);
 execFileSync("bun", ["src/monitor/testing/seed.ts", file]);
 const routes = ["model", "setting", "settings", "role", "agent-model", "agent-disabled", "agent-settings", "refresh-models",
 	"models/override", "models/add", "providers/upsert", "session-refresh/events", "session-refresh/result", "config"];
@@ -47,7 +56,7 @@ for (const shutdown of [false, true]) {
 	const { sources, revision, ...summary } = messages.pop();
 	assert.equal(new Set(sources.map(source => source.tool)).size, 9);
 	assert.ok(sources.every(source => source.root.startsWith(dir)));
-	assert.deepEqual(summary, { type: "summary", status: "empty", count: 1, known: 1, total: 0, uncertain: [] });
+	assert.deepEqual(summary, { type: "summary", status: "empty", count: 1, known: 1, total: 0, uncertain: [], occupied: [] });
 	assert.deepEqual(messages, [{ type: "ready" }, ...invalid.map(() => ({ type: "invalid" }))]);
 }
 const sessions = resolve(dir, '.pi/agent/sessions');
@@ -156,14 +165,26 @@ assert.equal(usage.reduce((sum,row)=>sum+row.total,0),541184);
 		}
 		db.close();
 	`]);
+	const projects = resolve(home,'.claude/projects');
+	mkdirSync(projects,{recursive:true});
+	writeFileSync(resolve(projects,'cache.jsonl'),[undefined,0,4].map((long,i)=>JSON.stringify({
+		type:'assistant',timestamp:10+i,sessionId:'writes',message:{id:`c${i}`,usage:{input_tokens:1,output_tokens:2,
+			cache_creation_input_tokens:5,cache_creation:long === undefined ? undefined : {ephemeral_5m_input_tokens:5-long,ephemeral_1h_input_tokens:long}}},
+	})+'\n').join(''));
 	const ranges = [{from:7,to:8},{from:4,to:5}];
 	const run = spawnSync(resolve('.tmp/monitor-worker.exe'),[database],{cwd:home,encoding:'utf8',timeout:10000,
-		input:[{type:'events'},{type:'events',ranges},{type:'shutdown'}].map(r=>JSON.stringify(r)).join('\n')+'\n',
+		input:[{type:'events'},{type:'events',ranges},{type:'charges',from:10,to:13},{type:'shutdown'}].map(r=>JSON.stringify(r)).join('\n')+'\n',
 		env:{PATH:home,HOME:home,USERPROFILE:home,TEMP:home,TMP:home,SystemRoot:process.env.SystemRoot}});
 	assert.ifError(run.error);
 	assert.equal(run.status,0,run.stderr);
-	const [full,compressed] = run.stdout.trim().split(/\r?\n/).map(line=>JSON.parse(line)).filter(Array.isArray).map(decodePage);
-	assert.ok(compressed.length < full.length);
+	const [all,subset,bill] = run.stdout.trim().split(/\r?\n/).map(line=>JSON.parse(line)).filter(Array.isArray);
+	const full = decodePage(all), compressed = decodePage(subset);
+	const durations = rows => rows.map(row=>[row.cacheWrite,row.cacheWriteLong]);
+	const writes = decodeHistoryPage(all).filter(row=>row.tool==='claude');
+	assert.deepEqual(durations(writes),[[5,undefined],[5,0],[5,4]]);
+	assert.deepEqual(durations(decodePage(bill)),durations(writes));
+	assert.deepEqual(durations(JSON.parse(JSON.stringify(writes))),durations(writes));
+	assert.ok(compressed.length < full.length - writes.length);
 	for (const span of ranges) {
 		const expected = analyze(full,span);
 		assert.deepEqual(expected.sessions.map(s=>s.status),['unknown','unknown']);

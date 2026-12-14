@@ -8,6 +8,11 @@ const textFields = ['tool', 'instance', 'session', 'id', 'kind', 'project', 'par
 const searchFields = [...textFields, 'attempt', 'time', 'input', 'output', 'cacheRead', 'cacheWrite', 'total', 'durationMs', 'amount'];
 const dimensions = new Set([...searchFields, 'pricing']);
 const states = new Set(['active', 'waiting', 'completed', 'exited', 'failed', 'unknown']);
+// A turn can be left active indefinitely when the owning application is closed.
+export function requiresOwner({tool,instance,session}) {
+	return tool === 'antigravity' || (instance === 'default' && (tool === 'claude' ||
+		((tool === 'omp' || tool === 'codex') && /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(session))));
+}
 // Match the history query for tied timestamps, including legacy rows without source order.
 function stateOrder(row) { return row.stateOrder ?? 0; }
 function laterState(row,prior) {
@@ -91,8 +96,8 @@ function accumulator(from, to = endOfTime) {
 		from, to, seen: new Set(), output: 0, milliseconds: 0, stats: {
 			count: 0, known: 0, total: null, input: null, output: null, cacheRead: null, cacheWrite: null,
 			cacheSamples: 0, cacheSampleRead: null, cacheSampleInput: null,
-			requests: 0, active: 0, waiting: 0, failed: 0, sessions: 0, children: 0, newSessions: 0, unknownSessions: 0,
-			exited: 0, exitedMain: 0, exitedChildren: 0,
+			requests: 0, active: 0, waiting: 0, unverified: 0, failed: 0, sessions: 0, children: 0, newSessions: 0, unknownSessions: 0,
+			exited: 0, exitedMain: 0, exitedChildren: 0, occupied: 0, occupiedChildren: 0,
 			speed: null, errorRate: null, errorCount: 0, recovered: 0, finalFailures: 0, unresolved: 0,
 			costs: [], unpriced: 0, unpricedKnown: 0, unpricedTokens: null,
 		},
@@ -100,8 +105,14 @@ function accumulator(from, to = endOfTime) {
 }
 
 function countState(stats, session, status, delta) {
-	if (status === 'active' || status === 'waiting' || status === 'failed') stats[status] += delta;
-	if (status !== 'exited') return;
+	if (status === 'active' || status === 'waiting' || status === 'unverified' || status === 'failed') stats[status] += delta;
+	if (status !== 'exited') {
+		if (session.held) {
+			stats.occupied += delta;
+			if (session.sessionType === 'child') stats.occupiedChildren += delta;
+		}
+		return;
+	}
 	stats.exited += delta;
 	if (session.sessionType === 'main') stats.exitedMain += delta;
 	if (session.sessionType === 'child') stats.exitedChildren += delta;
@@ -206,7 +217,7 @@ class HistoryRow {
 }
 for (const key of ['tool','instance','session','id','time','kind','project','parent','request','model','provider',
 	'access','protocol','origin','entry','errorClass','metering','amountType','currency','attempt','input','output',
-	'cacheRead','cacheWrite','total','durationMs','amount','stateOrder','partial','failedUsage']) {
+	'cacheRead','cacheWrite','cacheWriteLong','total','durationMs','amount','stateOrder','partial','failedUsage']) {
 	Object.defineProperty(HistoryRow.prototype, key, { get() {
 		const column = this.columns[key];
 		return Array.isArray(column) ? column[this.index] ?? undefined : column;
@@ -319,15 +330,17 @@ function mergeRows(rows, batch) {
 }
 
 // A changed end date can change status and parent evidence. Retain only the two displayed periods.
-export function prepareHistory(rows, uncertain = []) {
+export function prepareHistory(rows, uncertain = [], occupied) {
 	const unavailable = new Set(uncertain.map(key=>JSON.stringify(key)));
+	const owners = occupied && new Set(occupied.map(key=>JSON.stringify(key)));
+	const evidence = owners || unavailable.size ? {unavailable,owners} : undefined;
 	let current, comparison;
 	function period(previous, from, to, health) {
 		return previous?.from === from && previous.to === to && previous.health === health
 			? previous : indexPeriod(rows, from, to, undefined, health);
 	}
 	function periods({ from, to, comparisonRange, currentWindow }) {
-		current = period(current, from, to, currentWindow && unavailable.size ? unavailable : undefined);
+		current = period(current, from, to, currentWindow ? evidence : undefined);
 		comparison = comparisonRange && period(comparison, comparisonRange.from, comparisonRange.to);
 	}
 	return {
@@ -367,7 +380,7 @@ function resumedByUsage(tool, status) {
 	return status === 'exited' || (tool === 'dsh' && (status === 'waiting' || status === 'unverified'));
 }
 
-function indexPeriod(rows, from, to, previous, unavailable) {
+function indexPeriod(rows, from, to, previous, health) {
 	const latest = previous?.latest ?? new Map();
 	const histories = previous?.histories ?? new Map(), priorStates = previous?.priorStates ?? new Map();
 	const candidates = [], parents = [];
@@ -378,6 +391,7 @@ function indexPeriod(rows, from, to, previous, unavailable) {
 		// Late records and ties may change the order or evidence of earlier buckets.
 		if (previous && (row.time <= last || row.time < from)) return;
 		session = sessionFor(histories, row, session);
+		if (health?.owners && session.held === undefined) session.held = health.owners.has(JSON.stringify([row.tool,row.instance,row.session]));
 		if (previous && (session.startTime <= last || session.startTime < from)) {
 			// Earlier rows may inherit this metadata, including under filters and drilldown.
 			if (row.kind === 'session' || (row.project != null && row.project !== session.project) ||
@@ -400,7 +414,8 @@ function indexPeriod(rows, from, to, previous, unavailable) {
 		if (state || (resumedByUsage(row.tool,session.status) && session.lastUsage > session.statusTime)) {
 			if (state) { session.statusTime = row.time; latest.set(session,row); }
 			let status = !state || (resumedByUsage(row.tool,row.kind) && session.lastUsage > row.time) ? 'unknown' : row.kind;
-			if (status === 'waiting' && unavailable?.has(JSON.stringify([row.tool,row.instance,row.session]))) status = 'unverified';
+			if (status === 'waiting' && health?.unavailable.has(JSON.stringify([row.tool,row.instance,row.session]))) status = 'unverified';
+			if (status === 'active' && session.held === false && requiresOwner(session)) status = 'unknown';
 			if (previous?.search && session.status !== status) previous.search = undefined;
 			if (rollup?.total.seen.has(session) && session.status !== status) {
 				for (const target of [rollup.total, rollup.groups.get(field(row, session, 'tool')), rollup.sessions?.get(session)]) {
@@ -450,7 +465,13 @@ function indexPeriod(rows, from, to, previous, unavailable) {
 		previous.summary = undefined;
 		return previous;
 	}
-	return { from, to, health: unavailable, candidates, outcomes, priorStates, histories, pending, latest };
+	// Carry state only for sessions still held by a live process. A late in-range
+	// event will take over the same session without copying yesterday's charges.
+	const carried = [];
+	if (health?.owners?.size) for (const [session,row] of priorStates) {
+		if (session.held && session.status === 'active' && session.lastTime < from) carried.push([session,row]);
+	}
+	return { from, to, health, candidates, outcomes, priorStates, histories, pending, latest, carried };
 }
 
 function searchMatcher(query) {
@@ -602,6 +623,24 @@ function select(index, options, mode, visit) {
 	let eventCount = saved?.length ?? 0;
 	const selection = searchSelection(index, search, filters);
 	const hour = !totalsOnly && bucket === 'hour' ? new Date(0) : null;
+	// These rows establish session membership, never a new event or a trend point.
+	if (!saved && !activity && !visit && index.carried.length) {
+		const match = search && searchMatcher(search.toLowerCase());
+		for (const [held,row] of index.carried) {
+			if (held.lastTime >= from || held.status !== 'active') continue;
+			if (criteria.some(([name,value])=>field(row,held,name) !== value) || (match && !match(row,held))) continue;
+			add(total,row,held);
+			if (totalsOnly) continue;
+			const key = field(row,held,groupBy);
+			if (!groups.has(key)) groups.set(key,accumulator(from));
+			add(groups.get(key),row,held);
+			if (detail) {
+				const item = accumulator(from);
+				add(item,row,held);
+				sessions.set(held,item);
+			}
+		}
+	}
 	let point, offset, date, session;
 	for (let i = saved?.length ?? 0; i < candidates.length; i++) {
 		const row = candidates[i];

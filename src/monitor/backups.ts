@@ -2,6 +2,7 @@ import { Database } from "bun:sqlite";
 import { createHash, randomUUID } from "node:crypto";
 import { closeSync, constants, copyFileSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join } from "node:path";
+import { historyVersion } from "./events";
 
 export type BackupInfo = {
 	id: string;
@@ -66,7 +67,7 @@ function version(db: Database) {
 function inspect(path: string) {
 	return withDb(path, db => {
 		const v = version(db);
-		check(v >= 1 && v <= 5 && db.query("PRAGMA integrity_check").values()[0]?.[0] === "ok");
+		check(v >= 1 && v <= historyVersion && db.query("PRAGMA integrity_check").values()[0]?.[0] === "ok");
 		db.query("SELECT tool, instance, stream, generation, offset FROM positions LIMIT 0").get();
 		return db.query<{ n: number }, []>("SELECT count(*) AS n FROM events").get()!.n;
 	});
@@ -161,7 +162,7 @@ export function protectBeforeUpgrade(dbPath: string, target: string, ui?: string
 	location(dbPath);
 	if (!exists(dbPath)) return null;
 	const v = withDb(dbPath, version);
-	const next = Math.min(Number(target), 5);
+	const next = Math.min(Number(target), historyVersion);
 	if (v < 1 || v >= next) return null;
 	onMaintenance?.();
 	const root = location(dbPath, true), marker = join(root, `upgrade-${v}-${next}.json`);

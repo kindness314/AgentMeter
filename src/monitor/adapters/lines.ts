@@ -2,8 +2,8 @@ import { closeSync, createReadStream, openSync, readSync } from 'node:fs';
 import { pipeline } from 'node:stream/promises';
 import { setImmediate } from 'node:timers/promises';
 import { createGunzip } from 'node:zlib';
-import { archiveLimit, decodeFrames } from './zstd';
-import type { UsageEvent } from '../events';
+import { scanArchive } from './zstd';
+import { fillsClaudeCache, type PendingUsage, type UsageEvent } from '../events';
 
 export const roots: Record<string, string[]> = {
 	omp: ['.omp/agent/sessions'], pi: ['.pi/agent/sessions'],
@@ -61,11 +61,11 @@ function codexFailure(error: Row) {
 	return connection ? '网络' : classify(error.message);
 }
 
-type PendingUsage = Pick<UsageEvent, 'time' | 'request' | 'input' | 'output' | 'cacheRead' | 'cacheWrite' | 'amount'>;
-function measured(usage: PendingUsage, amount = usage.amount, cacheWrite = usage.cacheWrite): PendingUsage | true {
-	if (cacheWrite != null && amount != null) return true;
+function measured(usage: PendingUsage, amount = usage.amount, cache = usage): PendingUsage | true {
+	const {cacheWrite, cacheWriteLong} = cache;
+	if (cacheWriteLong != null && amount != null) return true;
 	const {time, request, input, output, cacheRead} = usage;
-	return {time, request, input, output, cacheRead, cacheWrite, amount};
+	return {time, request, input, output, cacheRead, cacheWrite, cacheWriteLong, amount};
 }
 
 interface State {
@@ -79,6 +79,8 @@ interface State {
 	entry?: string;
 	start?: number;
 	forkedAt?: string;
+	embeddedParent?: boolean;
+	inheritedTurn?: boolean;
 	previous?: Row;
 	reported?: Row;
 	previousUsageId?: string;
@@ -90,27 +92,31 @@ interface State {
 // Cold resume replays metadata only. Keep hot append cursors bounded and free of message content.
 const cursors = new Map<string, State>();
 const split = '输入、输出、缓存读写分列';
-function claudeCacheWrite(value: unknown) {
-	if (value == null) return;
-	const { ephemeral_5m_input_tokens: short, ephemeral_1h_input_tokens: long } = object(value);
-	if (short === undefined) return count(long);
-	if (long === undefined) return count(short);
-	const fiveMinutes = count(short), oneHour = count(long);
-	return fiveMinutes != null && oneHour != null ? count(fiveMinutes + oneHour) : undefined;
-}
 function tokens(u: Row, tool: string) {
 	const codex = tool === 'codex';
 	const input = count(u.input ?? u.input_tokens);
 	const output = count(u.output ?? u.output_tokens);
 	const cacheRead = count(u.cacheRead ?? u.cache_read_input_tokens ?? u.cached_input_tokens);
 	// Claude's TTL buckets describe cache creation, never an additional charge on top of its aggregate.
-	const cacheWrite = count(u.cacheWrite ?? u.cache_creation_input_tokens ?? (tool === 'claude' ? claudeCacheWrite(u.cache_creation) : undefined));
+	const aggregate = u.cacheWrite ?? u.cache_creation_input_tokens;
+	let cacheWrite = count(aggregate), cacheWriteLong: number | undefined;
+	if (tool === 'claude' && u.cache_creation != null) {
+		const {ephemeral_5m_input_tokens: short, ephemeral_1h_input_tokens: long} = object(u.cache_creation);
+		const fiveMinutes = count(short), oneHour = count(long);
+		if (aggregate == null) {
+			if (short === undefined) cacheWrite = oneHour;
+			else if (long === undefined) cacheWrite = fiveMinutes;
+			else if (fiveMinutes != null && oneHour != null) cacheWrite = count(fiveMinutes + oneHour);
+		}
+		if (oneHour != null && cacheWrite != null && oneHour <= cacheWrite &&
+			(short === undefined || fiveMinutes === cacheWrite - oneHour)) cacheWriteLong = oneHour;
+	}
 	let total = count(u.totalTokens ?? u.total_tokens);
 	if (total == null && input != null && output != null) {
 		const sum = input + output + (codex ? 0 : (cacheRead ?? 0) + (cacheWrite ?? 0));
 		total = tool === 'claude' ? count(sum) : sum;
 	}
-	return { input, output, cacheRead, cacheWrite, total, metering: codex ? '输入包含缓存读取，输出包含推理' : split };
+	return { input, output, cacheRead, cacheWrite, cacheWriteLong, total, metering: codex ? '输入包含缓存读取，输出包含推理' : split };
 }
 
 function codexStep(snapshot: Row, before: Row | undefined, total: number) {
@@ -184,6 +190,7 @@ function decode(tool: string, relative: string, state: State, row: Row, position
 	const header = codex ? row.type === 'session_meta' : !claude && row.type === 'session';
 	if (header) {
 		const h = codex ? p : row;
+		state.embeddedParent = state.inheritedTurn = undefined;
 		const source = object(h.source);
 		const spawn = object(object(source.subagent).thread_spawn);
 		const parent = text(spawn.parent_thread_id ?? h.parentSessionId ?? h.parentSession ?? h.forked_from_id ?? h.branchOf);
@@ -233,7 +240,18 @@ function decode(tool: string, relative: string, state: State, row: Row, position
 		if (row.id === state.forkedAt) state.forkedAt = undefined;
 		return [];
 	}
-	const inherited = state.parent && state.start != null && time < state.start;
+	// Codex can rewrite outer timestamps when copying an ancestor's transcript.
+	// Native turn times are in whole seconds, so keep the entire fork second.
+	if (codex && state.embeddedParent && row.type === 'event_msg' && state.start != null) {
+		const started = count(p.started_at);
+		if (p.type === 'task_started' || p.type === 'turn_started') {
+			state.inheritedTurn = started != null && started < Math.floor(state.start/1000);
+			if (!state.inheritedTurn) state.embeddedParent = false;
+		} else if (started != null && (p.type === 'task_complete' || p.type === 'turn_complete')) {
+			state.inheritedTurn = started < Math.floor(state.start/1000);
+		}
+	}
+	const inherited = state.inheritedTurn || (state.parent && state.start != null && time < state.start);
 	const request = text(row.requestId ?? m.requestId ?? p.request_id);
 	const id = text(row.id ?? row.uuid ?? p.event_id) ?? `line-${position}`;
 	const event: UsageEvent = { session: state.session, id, time, kind: 'unknown', parent: state.parent, origin: state.origin,
@@ -352,21 +370,23 @@ function decode(tool: string, relative: string, state: State, row: Row, position
 	if (role !== 'assistant' && row.type !== 'model_usage') return [];
 	const u = object(m.usage);
 	// Older Claude transcripts may store a per-response estimate outside message.usage.
-	const error = row.isApiErrorMessage || m.stopReason === 'error' || m.stopReason === 'aborted' || m.errorMessage;
-	const recorded = claude && !error && row.type === 'assistant' && typeof row.costUSD === 'number'
+	const stop = m.stopReason ?? m.stop_reason;
+	const error = row.isApiErrorMessage || stop === 'error' || stop === 'aborted' || m.errorMessage;
+	const recorded = claude && !row.isApiErrorMessage && row.type === 'assistant' && typeof row.costUSD === 'number'
 		&& Number.isFinite(row.costUSD) && row.costUSD >= 0 ? row.costUSD : undefined;
 	const nested = object(u.cost).total;
 	const cost = recorded ?? (typeof nested === 'number' && Number.isFinite(nested) && nested > 0 ? nested : undefined);
 	if (claude) event.id = text(m.id) ?? request ?? id;
 	event.kind = error ? 'error' : (recorded != null || Object.keys(u).length) ? 'usage' : 'unknown';
-	if (error) event.errorClass = classify(m.errorMessage ?? row.error ?? m.stopReason);
+	if (error) event.errorClass = classify(m.errorMessage ?? row.error ?? stop);
 	if (cost != null) Object.assign(event, { amount: cost, amountType: 'estimated', currency: 'USD' });
 	Object.assign(event, tokens(u, tool), { model: text(m.model) ?? state.model, provider: text(m.provider) ?? state.provider,
 		protocol: text(m.api), durationMs: count(m.duration ?? m.durationMs) });
-	const stop = m.stopReason ?? m.stop_reason;
-	if (state.questions?.size && (stop === 'aborted' || stop === 'error')) {
+	// Only an explicit assistant stop ends a turn. Helper usage and retryable API
+	// failures can occur while the parent is still executing or awaiting input.
+	if (row.type !== 'model_usage' && (stop === 'aborted' || stop === 'error')) {
 		state.questions = undefined;
-		return [event,{...eventBase(event),id:`${event.id}:end`,kind:stop === 'aborted' ? 'exited' : 'failed'}];
+		return [event,{...eventBase(event),id:`${event.id}:end`,kind:stop === 'aborted' ? 'exited' : 'failed',errorClass:event.errorClass}];
 	}
 	if (!error && row.type !== 'model_usage') {
 		let waiting = false;
@@ -387,11 +407,16 @@ function decode(tool: string, relative: string, state: State, row: Row, position
 	return [event];
 }
 
+function orderState(event:UsageEvent, position:number) {
+	if (event.kind === 'active' || event.kind === 'waiting' || event.kind === 'completed' || event.kind === 'failed' || event.kind === 'exited')
+		event.stateOrder = position + 1;
+}
+
 function eventBase({ session, time, project, parent, origin }: UsageEvent) {
 	return { session, time, project, parent, origin };
 }
 
-export async function read(input: { tool: string; file: string; relative: string; offset: number; modified: number; size: number }) {
+export async function read(input: { tool: string; file: string; relative: string; offset: number; modified: number; size: number; checkParentReplay?:boolean }) {
 	const { tool, file, relative, offset, size } = input;
 	if (!matches(tool, relative)) throw Error('unsupported');
 	const events: UsageEvent[] = [];
@@ -406,6 +431,7 @@ export async function read(input: { tool: string; file: string; relative: string
 	// Measured Claude segments can gain a price and cache writes independently.
 	const seen = new Map(state.recent);
 	let records = 0;
+	let legacy: State | undefined, parentReplay: UsageEvent[] | undefined;
 	function consume(line: Buffer, length: number, pendingTail = false) {
 		const position = state.next;
 		const raw = line.toString('utf8').trim();
@@ -417,9 +443,21 @@ export async function read(input: { tool: string; file: string; relative: string
 		}
 		state.next += length;
 		records++;
+		// A fork can embed the parent's session_meta immediately after its own.
+		// A genuinely unrelated session_meta still starts a new transcript.
+		const header = tool === 'codex' && row.type === 'session_meta';
+		const embedded = header && !!state.parent && object(row.payload).id === state.parent;
+		if (header) {
+			legacy = embedded && input.checkParentReplay && !parentReplay ? {next:0} : undefined;
+			if (legacy) parentReplay = [];
+		}
+		if (legacy) for (const event of decode(tool,relative,legacy,row,position)) {
+			orderState(event,position);
+			parentReplay!.push(event);
+		}
+		if (embedded) { state.embeddedParent = true; return; }
 		for (const event of decode(tool, relative, state, row, position)) {
-			if (event.kind === 'active' || event.kind === 'waiting' || event.kind === 'completed' || event.kind === 'failed' || event.kind === 'exited')
-				event.stateOrder = position + 1;
+			orderState(event,position);
 			if (!Number.isSafeInteger(event.time)) throw Error('malformed');
 			const identity = `${event.session}\0${event.id}`;
 			const prior = seen.get(identity);
@@ -427,11 +465,10 @@ export async function read(input: { tool: string; file: string; relative: string
 			if (prior) {
 				if (event.kind !== 'usage' || (prior.request && event.request && prior.request !== event.request)) continue;
 				const price = prior.amount == null && event.amount != null;
-				const cache = prior.cacheWrite == null && event.cacheWrite != null && prior.time === event.time &&
-					prior.input === event.input && prior.output === event.output && prior.cacheRead === event.cacheRead;
+				const cache = fillsClaudeCache(prior,event);
 				if (!price && !cache) continue;
 				if (prior.amount != null) Object.assign(event, {amount: prior.amount, amountType: 'estimated', currency: 'USD'});
-				seen.set(identity, measured(prior, event.amount, cache ? event.cacheWrite : prior.cacheWrite));
+				seen.set(identity, measured(prior, event.amount, cache ? event : prior));
 			} else if (tool === 'claude' && (event.kind === 'unknown' || event.kind === 'usage')) {
 				// Text and price-only fragments can precede the first measured usage.
 				if (event.total != null) seen.set(identity, measured(event));
@@ -461,11 +498,7 @@ export async function read(input: { tool: string; file: string; relative: string
 	const block = 512 * 1024;
 	try {
 		if (zstd) {
-			// A rollout may contain several frames, including separate header and body frames.
-			if (size > archiveLimit) throw Error('malformed');
-			const bytes = await Bun.file(file).slice(0,size).bytes();
-			if (bytes.length !== size) throw Error('malformed');
-			for (const frame of decodeFrames(bytes)) scan(frame);
+			await scanArchive(file,size,scan);
 		} else if (compressed) {
 			const stream = createReadStream(file, { end: size - 1, highWaterMark: Math.min(block, size) });
 			await pipeline(stream, createGunzip(), async (chunks: AsyncIterable<Buffer>) => {
@@ -503,5 +536,5 @@ export async function read(input: { tool: string; file: string; relative: string
 		}
 		cursors.set(key, state);
 	}
-	return { next: compressed ? size : state.next, events };
+	return { next: compressed ? size : state.next, events, parentReplay };
 }

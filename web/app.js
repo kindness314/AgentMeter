@@ -106,7 +106,7 @@ async function api(path, body) {
 	} catch {
 		payload = { ok: false, message: response.status + " " + response.statusText };
 	}
-	if (!payload.ok) throw new Error(payload.message || "request failed");
+	if (!payload.ok) throw new Error(payload.message || "请求失败");
 	return payload;
 }
 
@@ -157,13 +157,29 @@ function acknowledgeOnSuccess(keys) {
 
 // ───────────────────────────── tabs ─────────────────────────────
 
-document.querySelectorAll(".tab").forEach(button => {
+const tabs = document.querySelectorAll('.tab');
+tabs.forEach((button, index) => {
+	button.addEventListener('keydown', event => {
+		if (event.altKey || event.metaKey || event.ctrlKey) return;
+		let next;
+		switch (event.key) {
+			case 'ArrowLeft': next = (index + tabs.length - 1) % tabs.length; break;
+			case 'ArrowRight': next = (index + 1) % tabs.length; break;
+			case 'Home': next = 0; break;
+			case 'End': next = tabs.length - 1; break;
+			default: return;
+		}
+		event.preventDefault();
+		switchTab(tabs[next].dataset.tab);
+		tabs[next].focus();
+	});
 	button.addEventListener("click", () => switchTab(button.dataset.tab));
 });
 
 function switchTab(name) {
 	state.tab = name;
-	for (const button of document.querySelectorAll(".tab")) {
+	for (const button of tabs) {
+		button.tabIndex = button.dataset.tab === name ? 0 : -1;
 		button.setAttribute("aria-selected", String(button.dataset.tab === name));
 	}
 	for (const panel of document.querySelectorAll(".tab-panel")) {
@@ -187,17 +203,52 @@ function renderHeader() {
 	if (!live) return;
 	const session = live.session || {};
 	const model = session.model || (full && full.models && full.models.current);
+	const mode = live.mode === "standalone" ? "汇总模式" : "会话模式";
 	const chip = $("model-chip");
 	clear(chip);
-	chip.append(h("span", {}, "model"), h("strong", {}, modelLabel(model)));
-	const name = session.name || session.id || "session";
-	setText("session-line", `${name} · ${session.cwd || "—"} · ${live.mode} · pid ${live.pid}`);
-	setText("foot-version", `omp ${live.mode} · pid ${live.pid} · ${clock(live.now)}`);
+	chip.append(h("span", {}, "模型"), h("strong", {}, modelLabel(model)));
+	const name = session.name || session.id || "会话";
+	setText("session-line", `${name} · ${session.cwd || "—"} · ${mode} · 进程 ${live.pid}`);
+	setText("foot-version", `omp ${mode} · 进程 ${live.pid} · ${clock(live.now)}`);
 }
 
 // ────────────────────────── overview ──────────────────────────
 
-let chartSignature = "";
+const chart = $("series-chart");
+const minutes = 60;
+let chartPoints = [];
+let selectedMinute = minutes - 1;
+
+function inspectMinute(index) {
+	chart.children[selectedMinute].classList.remove("selected");
+	selectedMinute = Math.max(0, Math.min(minutes - 1, index));
+	chart.children[selectedMinute].classList.add("selected");
+	const point = chartPoints[selectedMinute];
+	const text = `${clock(point.t)} · ${integer(point.tokens)} Token · ${integer(point.requests)} 次请求 · ${money(point.cost)}`;
+	chart.setAttribute("aria-valuenow", selectedMinute + 1);
+	chart.setAttribute("aria-valuetext", text);
+	setText("series-readout", text);
+}
+
+chart.addEventListener("keydown", event => {
+	if (event.altKey || event.ctrlKey || event.metaKey) return;
+	let next;
+	switch (event.key) {
+		case "ArrowLeft": case "ArrowDown": next = selectedMinute - 1; break;
+		case "ArrowRight": case "ArrowUp": next = selectedMinute + 1; break;
+		case "Home": next = 0; break;
+		case "End": next = minutes - 1; break;
+		default: return;
+	}
+	event.preventDefault();
+	inspectMinute(next);
+});
+
+function inspectBar(event) {
+	if (event.target.dataset.minute !== undefined) inspectMinute(Number(event.target.dataset.minute));
+}
+chart.addEventListener("mouseover", inspectBar);
+chart.addEventListener("click", inspectBar);
 
 function renderOverview() {
 	renderOverviewNotice();
@@ -212,12 +263,12 @@ function renderOverview() {
 
 	const cards = [
 		{
-			label: "今日 tokens · 含缓存",
+			label: "今日 Token · 含缓存",
 			value: compact(today.total),
 			meta: [
-				["in", compact(today.input)],
-				["out", compact(today.output)],
-				["cache", compact((today.cacheRead || 0) + (today.cacheWrite || 0))],
+				["输入", compact(today.input)],
+				["输出", compact(today.output)],
+				["缓存", compact((today.cacheRead || 0) + (today.cacheWrite || 0))],
 			],
 		},
 		{
@@ -225,37 +276,34 @@ function renderOverview() {
 			value: today.unpriced > 0 && !today.cost ? "—" : money(today.cost) + (today.unpriced > 0 ? "*" : ""),
 			meta: [
 				["零费用或未报价", integer(today.unpriced)],
-				["requests", integer(today.requests)],
-				["failed", integer(today.failed)],
-				["active", integer(live.activeSessions || 0) + " sessions"],
 			],
 		},
 		{
 			label: "今日请求",
 			value: integer(today.requests),
 			meta: [
-				["avg", speed(today.avgTps) + " tok/s"],
-				["live", speed(live.speed) + " tok/s"],
+				["失败", integer(today.failed)],
+				["活跃会话", integer(live.activeSessions || 0)],
 			],
 		},
 		{
-			label: "平均速度 · 入库",
+			label: "平均输出速度",
 			value: speed(today.avgTps),
-			meta: [["unit", "output tok/s"], ["live", speed(live.speed)]],
+			meta: [["单位", "Token/秒"], ["实时", speed(live.speed)]],
 		},
 		{
 			label: "今日任务",
 			value: integer(today.taskCalls),
 			meta: [
-				["tools", integer(today.toolCalls)],
-				["errors", integer(today.toolErrors)],
+				["工具调用", integer(today.toolCalls)],
+				["错误", integer(today.toolErrors)],
 			],
 		},
 		{
 			label: "活跃子智能体",
 			value: standalone ? "—" : integer(activeAgents),
 			meta: [
-				["近10m", integer(live.recentAgents ? live.recentAgents.sessions : 0) + " sessions"],
+				["近 10 分钟会话", integer(live.recentAgents ? live.recentAgents.sessions : 0)],
 				["上限", integer(maxConcurrency)],
 			],
 		},
@@ -266,7 +314,7 @@ function renderOverview() {
 		grid.append(
 			h(
 				"div",
-				{ class: "card stat" },
+				{ class: "stat" },
 				h("div", { class: "label" }, card.label),
 				h("div", { class: "value" }, card.value),
 				h(
@@ -281,7 +329,7 @@ function renderOverview() {
 	renderSeries(live.series || []);
 	const rates = live.rates || {};
 	setText("rate-tokens", standalone ? "—" : compact(rates.tokensPerMin));
-	setText("rate-cost", standalone ? "—" : money(rates.costPerHour) + "/h");
+	setText("rate-cost", standalone ? "—" : money(rates.costPerHour));
 	setText("rate-speed", speed(live.speed));
 
 	const session = live.session || {};
@@ -289,22 +337,22 @@ function renderOverview() {
 	const kv = $("session-kv");
 	clear(kv);
 	const sessionRows = [
-		["model", modelLabel(session.model)],
-		["requests", integer(session.requests)],
-		["tokens", compact(usage.total)],
-		["cost", money(usage.cost)],
-		["tools", integer(session.toolCalls)],
-		["tasks", integer(session.taskCalls)],
-		["errors", integer(session.errors)],
-		["uptime", duration(live.uptimeMs)],
+		["模型", modelLabel(session.model)],
+		["请求", integer(session.requests)],
+		["Token", compact(usage.total)],
+		["费用", money(usage.cost)],
+		["工具调用", integer(session.toolCalls)],
+		["任务", integer(session.taskCalls)],
+		["错误", integer(session.errors)],
+		["运行时间", duration(live.uptimeMs)],
 	];
 	for (const [key, value] of sessionRows) {
-		kv.append(h("div", {}, h("span", {}, key), h("b", {}, standalone && key !== "model" && key !== "uptime" ? "—" : value)));
+		kv.append(h("div", {}, h("span", {}, key), h("b", {}, standalone && key !== "模型" && key !== "运行时间" ? "—" : value)));
 	}
 	const statusTag = $("session-status");
-	statusTag.textContent = standalone ? "—" : session.status || "—";
+	statusTag.textContent = standalone ? "—" : statusLabel(session.status);
 	statusTag.className = "tag " + (!standalone && session.status === "running" ? "green" : !standalone && session.status === "idle" ? "amber" : "");
-	setText("session-sub", standalone ? "汇总服务未接入各会话的实时事件" : (session.name || "session") + " · 自仪表盘接入");
+	setText("session-sub", standalone ? "汇总服务未接入各会话的实时事件" : (session.name || "会话") + " · 自仪表盘接入");
 
 	const context = session.context;
 	if (context && (context.tokens || context.limit)) {
@@ -312,7 +360,7 @@ function renderOverview() {
 		$("context-bar").style.width = percent.toFixed(1) + "%";
 		setText(
 			"context-text",
-			`${compact(context.tokens)} / ${compact(context.limit)} tokens · ${percent.toFixed(0)}%`,
+			`${compact(context.tokens)} / ${compact(context.limit)} Token · ${percent.toFixed(0)}%`,
 		);
 	} else {
 		$("context-bar").style.width = "0%";
@@ -341,38 +389,38 @@ function renderOverviewNotice() {
 }
 
 function renderSeries(series) {
-	const nowMinute = Math.floor(Date.now() / 60000) * 60000;
+	const nowMinute = Math.floor(state.live.now / 60000) * 60000;
 	const buckets = new Map(series.map(item => [item.t, item]));
 	const points = [];
-	for (let i = 59; i >= 0; i -= 1) {
-		const t = nowMinute - i * 60000;
-		const found = buckets.get(t);
-		points.push({ t, tokens: found ? found.tokens : 0, cost: found ? found.cost : 0, requests: found ? found.requests : 0 });
-	}
-	const signature = points.map(point => `${point.t}:${point.tokens}:${point.requests}:${point.cost}`).join(",");
-	if (signature !== chartSignature) {
-		chartSignature = signature;
-		const max = Math.max(1, ...points.map(point => point.tokens));
-		const chart = $("series-chart");
-		clear(chart);
-		for (const point of points) {
-			const height = point.tokens > 0 ? Math.max(2, (point.tokens / max) * 100) : 2;
-			chart.append(
-				h("div", {
-					class: "bar" + (point.tokens > 0 ? "" : " zero"),
-					style: `height:${height}%`,
-					title: `${clock(point.t)} · ${integer(point.tokens)} tokens · ${integer(point.requests)} req · ${money(point.cost)}`,
-				}),
-			);
-		}
-	}
 	let tokens = 0;
 	let cost = 0;
-	for (const point of points) {
+	let max = 1;
+	let changed = false;
+	for (let i = 0; i < minutes; i++) {
+		const t = nowMinute - (minutes - 1 - i) * 60000;
+		const point = buckets.get(t) || { t, tokens: 0, cost: 0, requests: 0 };
+		points.push(point);
 		tokens += point.tokens;
 		cost += point.cost;
+		max = Math.max(max, point.tokens);
+		const prev = chartPoints[i];
+		if (!prev || prev.t !== t || prev.tokens !== point.tokens || prev.requests !== point.requests || prev.cost !== point.cost) changed = true;
 	}
-	setText("series-total", `${compact(tokens)} tokens · ${money(cost)} · 60m`);
+	if (!changed) return;
+	const inspected = chartPoints[selectedMinute];
+	chartPoints = points;
+	for (const [i, point] of points.entries()) {
+		let bar = chart.children[i];
+		if (!bar) {
+			bar = h("div", { class: "bar", "aria-hidden": true, "data-minute": i });
+			chart.append(bar);
+		}
+		bar.classList.toggle("zero", !point.tokens);
+		bar.style.setProperty("--height", `${point.tokens / max * 100}%`);
+	}
+	chart.hidden = false;
+	inspectMinute(selectedMinute === minutes - 1 ? selectedMinute : minutes - 1 - (nowMinute - inspected.t) / 60000);
+	setText("series-total", `${compact(tokens)} Token · ${money(cost)}`);
 }
 
 function renderModelsTable() {
@@ -516,11 +564,11 @@ function renderModels() {
 		const roles = full.models.roles || {};
 		const entries = Object.entries(roles);
 		if (!entries.length) {
-			rolesBody.append(h("tr", {}, h("td", { colspan: 3, class: "empty" }, "未配置 modelRoles")));
+			rolesBody.append(h("tr", {}, h("td", { colspan: 3, class: "empty" }, "尚未配置角色映射")));
 		}
 		for (const [role, selector] of entries.sort((a, b) => a[0].localeCompare(b[0]))) {
 			const key = "role:" + role;
-			const input = h("input", { class: "input mono", disabled: full.readOnly, "data-draft-key": key, value: drafts.get(key)?.value ?? (typeof selector === "string" ? selector : JSON.stringify(selector)), list: "model-selectors" });
+			const input = h("input", { class: "input mono", disabled: full.readOnly, "aria-label": `${role} 的模型选择器`, "data-draft-key": key, value: drafts.get(key)?.value ?? (typeof selector === "string" ? selector : JSON.stringify(selector)), list: "model-selectors" });
 			rolesBody.append(
 				h(
 					"tr",
@@ -593,8 +641,8 @@ function renderCatalog(catalog) {
 					h(
 						"span",
 						{ class: "toolbar" },
-						model.reasoning ? h("span", { class: "tag violet" }, "reasoning") : null,
-						model.pricingStatus === "fixed" ? null : h("span", { class: "tag amber" }, model.pricingStatus || "pricing?"),
+						model.reasoning ? h("span", { class: "tag violet" }, "推理") : null,
+						model.pricingStatus === "fixed" ? null : h("span", { class: "tag amber" }, model.pricingStatus || "价格未知"),
 					),
 				),
 				h(
@@ -626,9 +674,20 @@ function renderCatalog(catalog) {
 
 // ─────────────────────────── agents ───────────────────────────
 
+function statusLabel(status) {
+	switch (status) {
+		case "starting": return "启动中";
+		case "running": return "运行中";
+		case "idle": return "空闲";
+		case "ended": return "已结束";
+		case "error": return "出错";
+		default: return status || "—";
+	}
+}
+
 function statusTag(status) {
 	const cls = status === "running" ? "green" : status === "idle" ? "amber" : status === "ended" ? "" : "blue";
-	return h("span", { class: "tag " + cls }, status || "—");
+	return h("span", { class: "tag " + cls }, statusLabel(status));
 }
 
 let scopedAgents = null;
@@ -640,7 +699,7 @@ async function loadScopedAgents(reportError = false) {
 	if (!file) return;
 	try {
 		const response = await fetch("/api/agent-defs?" + new URLSearchParams({ file }), { cache: "no-store" });
-		if (!response.ok) throw new Error("无法读取所选会话的 Agent 定义");
+		if (!response.ok) throw new Error("无法读取所选会话的 子智能体定义");
 		const data = await response.json();
 		if (request === scopedAgentsRequest && $("agent-scope").value === file) {
 			scopedAgents = data;
@@ -711,8 +770,8 @@ function agentDefinitionRow(name) {
 		h("td", {}, h("span", { class: "mono" }, name)),
 		h("td", {}, h("span", { class: "tag" })),
 		h("td", { class: "muted tiny" }),
-		h("td", {}, h("input", { class: "input mono", "data-draft-key": "agent-model:" + name, "data-agent": name, list: "model-selectors" })),
-		h("td", {}, h("input", { type: "checkbox", "data-draft-key": "agent-disabled:" + name, "data-agent-disabled": name })),
+		h("td", {}, h("input", { class: "input mono", "aria-label": `${name} 的模型覆盖`, "data-draft-key": "agent-model:" + name, "data-agent": name, list: "model-selectors" })),
+		h("td", {}, h("input", { type: "checkbox", "aria-label": `禁用 ${name}`, "data-draft-key": "agent-disabled:" + name, "data-agent-disabled": name })),
 		h("td", { class: "num" }, h("button", { class: "btn small", "data-agent-apply": name }, "应用")),
 	);
 }
@@ -753,12 +812,12 @@ function renderAgentDefinitions() {
 		}
 		const badge = name.lastElementChild;
 		if (agent.invalid && badge === name.firstElementChild) {
-			name.append(h("span", { class: "tag red", style: "margin-left:6px" }, "disabled"));
+			name.append(h("span", { class: "tag red", style: "margin-left:6px" }, "已禁用"));
 		} else if (!agent.invalid && badge !== name.firstElementChild) {
 			badge.remove();
 		}
 		source.firstElementChild.className = "tag " + (agent.source === "user" ? "blue" : agent.source === "project" ? "violet" : "");
-		source.firstElementChild.textContent = agent.source;
+		source.firstElementChild.textContent = agent.source === "user" ? "用户" : agent.source === "project" ? "项目" : agent.source;
 		description.textContent = agent.description || "—";
 		if (arrayOverride) {
 			input.placeholder = draft?.value === "" ? "已选恢复继承，应用后生效" : "输入模型以替换当前覆盖";
@@ -783,7 +842,7 @@ function renderAgentDefinitions() {
 			row.remove();
 		}
 	}
-	if (!body.rows.length) body.append(h("tr", {}, h("td", { colspan: 6, class: "empty" }, "暂无 Agent 定义")));
+	if (!body.rows.length) body.append(h("tr", {}, h("td", { colspan: 6, class: "empty" }, "暂无 子智能体定义")));
 }
 
 $("agent-defs-body").addEventListener("focusout", event => {
@@ -810,7 +869,7 @@ function renderLiveAgents(agents) {
 					"td",
 					{},
 					h("div", { class: "mono" }, agent.name || agent.id),
-					h("div", { class: "muted tiny mono" }, agent.id + (agent.depth ? " · d" + agent.depth : "")),
+					h("div", { class: "muted tiny mono" }, agent.id + (agent.depth ? " · 深度 " + agent.depth : "")),
 				),
 				h("td", {}, statusTag(agent.status)),
 				h("td", { class: "mono tiny" }, modelLabel(agent.model)),
@@ -836,7 +895,7 @@ function renderProviders() {
 	for (const provider of providers) {
 		const key =
 			provider.apiKeyKind === "none"
-				? h("span", { class: "tag" }, "none")
+				? h("span", { class: "tag" }, "无")
 				: h("span", { class: "tag amber" }, provider.apiKeyKind);
 		body.append(
 			h(
@@ -846,7 +905,7 @@ function renderProviders() {
 					"td",
 					{},
 					h("span", { class: "mono" }, provider.id),
-					provider.configured ? null : h("span", { class: "tag", style: "margin-left:6px" }, "catalog only"),
+					provider.configured ? null : h("span", { class: "tag", style: "margin-left:6px" }, "仅在目录中"),
 				),
 				h("td", { class: "mono tiny" }, provider.baseUrl || "—"),
 				h("td", { class: "mono tiny" }, provider.api || "—"),
@@ -895,7 +954,7 @@ function loadFull() {
 			if (!response.ok) throw new Error("state " + response.status);
 			const full = await response.json();
 			if (full.readOnly && !state.full?.readOnly) {
-				for (const control of document.querySelectorAll('.form-grid input, .form-grid select, #tab-providers input, .btn')) control.disabled = true;
+				for (const control of document.querySelectorAll('.form-grid input, .form-grid select, .check input, .btn')) control.disabled = true;
 				setText('refresh-btn', '只读账号');
 				$('refresh-btn').title = '修改配置需以 admin 登录';
 			}
@@ -915,9 +974,9 @@ function loadFull() {
 
 function connectEvents() {
 	const events = new EventSource("/api/events");
-	events.onopen = () => setConnection(true, "live");
+	events.onopen = () => setConnection(true, "已连接");
 	events.onerror = () => {
-		setConnection(false, "reconnecting");
+		setConnection(false, "正在重连");
 		if (events.readyState === EventSource.CLOSED) setTimeout(connectEvents, 2000);
 	};
 	events.onmessage = event => {
@@ -1004,7 +1063,7 @@ $("roles-body").addEventListener("click", event => {
 $("add-role-btn").addEventListener("click", event => {
 	const role = $("role-name").value.trim();
 	const selector = $("role-selector").value.trim();
-	if (!role || !selector) return toast("role 与 selector 都需要填写", "warn");
+	if (!role || !selector) return toast("请填写角色名和模型选择器", "warn");
 	const nameValue = $("role-name").value;
 	const selectorValue = $("role-selector").value;
 	busy(event.currentTarget, async () => {
@@ -1041,7 +1100,7 @@ $("ov-save").addEventListener("click", event => {
 	const provider = select.value;
 	const id = $("ov-id").value.trim();
 	if (!configuredProvider(provider)) return toast("请选择已配置的供应商", "warn");
-	if (!id) return toast("model id 必填", "warn");
+	if (!id) return toast("请填写模型 ID", "warn");
 	const patch = {};
 	if ($("ov-name").value.trim()) patch.name = $("ov-name").value.trim();
 	if ($("ov-context").value.trim()) patch.contextWindow = Number($("ov-context").value);
@@ -1060,7 +1119,7 @@ $("ov-delete").addEventListener("click", event => {
 	const provider = select.value;
 	const id = $("ov-id").value.trim();
 	if (!configuredProvider(provider)) return toast("请选择已配置的供应商", "warn");
-	if (!id) return toast("model id 必填", "warn");
+	if (!id) return toast("请填写模型 ID", "warn");
 	busy(event.currentTarget, async () => {
 		const result = await api("/api/models/override", {
 			provider,
@@ -1077,7 +1136,7 @@ $("add-model-btn").addEventListener("click", event => {
 	const provider = select.value;
 	const id = $("add-id").value.trim();
 	if (!configuredProvider(provider)) return toast("请选择已配置的供应商", "warn");
-	if (!id) return toast("model id 必填", "warn");
+	if (!id) return toast("请填写模型 ID", "warn");
 	const model = { id };
 	if ($("add-name").value.trim()) model.name = $("add-name").value.trim();
 	if ($("add-api").value.trim()) model.api = $("add-api").value.trim();
@@ -1122,7 +1181,7 @@ $("save-task-cfg").addEventListener("click", event => {
 	busy(event.currentTarget, async () => {
 		await api("/api/settings", { values });
 		saved();
-		toast("task 设置已写入 config.yml");
+		toast("任务设置已保存到 config.yml");
 		await loadFull();
 	});
 });
@@ -1166,7 +1225,7 @@ $("save-provider").addEventListener("click", event => {
 		auth: $("pv-auth").value.trim() || undefined,
 		discovery: $("pv-discovery").value.trim() || undefined,
 	};
-	if (!provider.id) return toast("provider id 必填", "warn");
+	if (!provider.id) return toast("请填写供应商 ID", "warn");
 	busy(event.currentTarget, async () => {
 		$("pv-key").value = "";
 		const result = await api("/api/providers/upsert", { provider });

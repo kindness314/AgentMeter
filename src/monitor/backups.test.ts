@@ -91,6 +91,37 @@ test("rotation preserves manual, upgrade, and unknown content", () => {
 	expect(listBackups(db).filter(b => b.kind === "auto").length).toBeLessThan(11);
 });
 
+test('a v5 upgrade snapshot restores unknown write duration and its cursor, and v6 round-trips explicit zeros', () => {
+	const {db} = fixture();
+	const key = {tool:'claude',instance:'i',stream:'log',generation:1};
+	const event = {session:'s',id:'a',kind:'usage',time:1,cacheWrite:5,total:12,amount:0.1,stateOrder:4};
+	let history = openHistory(db);
+	try { history.record(key,{from:0,to:1,events:[event]},'old','anchor'); }
+	finally { history.close(); }
+	const old = new Database(db);
+	try { old.exec('ALTER TABLE events DROP COLUMN cacheWriteLong; PRAGMA user_version=5'); }
+	finally { old.close(true); }
+	const upgrade = protectBeforeUpgrade(db,'6')!;
+	expect(verifyBackup(db,upgrade.id).count).toBe(1);
+	history = openHistory(db);
+	try {
+		expect(history.event(key,'s','a')).toMatchObject({...event,cacheWriteLong:null});
+		history.record(key,{from:1,to:2,events:[{...event,id:'b',cacheWriteLong:0}]},'next','anchor2');
+	} finally { history.close(); }
+	const current = createBackup(db,settings);
+	for (const backup of [upgrade,current]) {
+		scheduleRestore(db,backup.id);
+		applyPendingRestore(db);
+		history = openHistory(db);
+		try {
+			expect(history.event(key,'s','a')).toMatchObject({...event,cacheWriteLong:null});
+			expect(history.checkpoint(key)?.offset).toBe(backup === upgrade ? 1 : 2);
+			if (backup === current) expect(history.event(key,'s','b')).toMatchObject({...event,id:'b',cacheWriteLong:0});
+			else expect(history.event(key,'s','b')).toBeNull();
+		} finally { history.close(); }
+	}
+});
+
 test("preview counts persisted events and restore keeps their cursors", () => {
 	const { db } = fixture();
 	const history = openHistory(db);

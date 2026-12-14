@@ -6,7 +6,7 @@ import type { Catalog, Reader } from "./discovery";
 import type { Checkpoint, History, Registration } from "./history";
 import type { StreamKey } from "./events";
 
-type Candidate = { reader: Reader; file: string; relative: string; metadata?: Stats; checkpoint?: Checkpoint };
+type Candidate = { reader: Reader; file: string; relative: string; metadata?: Stats; checkpoint?: Checkpoint; modified?:number; walSize?:number };
 export interface Report extends Registration {
 	custom: boolean;
 	status: "active" | "failed" | "missing" | "empty" | "scanning";
@@ -96,10 +96,11 @@ async function anchor(file: string, end: number) {
 	} finally { await handle.close(); }
 }
 
-async function walStamp(file: string) {
+async function walStamp(file: string, item?: Candidate) {
 	const handle = await open(file, "r");
 	try {
 		const { ino, size, mtimeMs } = await handle.stat();
+		if (item) { item.walSize = size; item.modified = mtimeMs; }
 		// Read the 32-byte header and final 4 KiB together when the two samples touch.
 		const buffer = Buffer.allocUnsafe(Math.min(size, 32 + 4096));
 		const prefix = size > buffer.length ? 32 : 0;
@@ -122,8 +123,8 @@ function fileStamp(info: Stats) {
 	return `${info.ino}/${info.size}/${info.mtimeMs}/${info.ctimeMs}`;
 }
 
-async function databaseStamp(file: string, base: string) {
-	try { return base + await walStamp(file + "-wal"); }
+async function databaseStamp(file: string, base: string, item?: Candidate) {
+	try { return base + await walStamp(file + "-wal",item); }
 	catch (error) {
 		if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
 		return base;
@@ -131,7 +132,7 @@ async function databaseStamp(file: string, base: string) {
 }
 
 // A changed index needs the normal transcript-first scan before any historical backfill.
-const ompVersion = 'v6/';
+const ompVersion = 'v7/';
 export async function unchangedOmpIndex(history: History, entry: Registration, file: string, info: Stats) {
 	if (entry.tool !== 'omp' || !info.isFile() || basename(file).toLowerCase() !== 'stats.db') return false;
 	const previous = history.checkpoint({tool:entry.tool, instance:entry.instance, stream:file, generation:0});
@@ -161,15 +162,17 @@ async function ingest(history: History, source: Report, item: Candidate, force: 
 	const previous = item.checkpoint ?? history.checkpoint(key);
 	const incremental = reader.incremental && /\.jsonl$/i.test(relative);
 	// Revisit old checkpoints once when the decoding rules change.
-	const version = tool === 'claude' ? 'v8/' : tool === 'opencode' ? 'v3/' :
-		tool === 'codex' ? 'v9/' : tool === 'pi' ? 'v4/' :
+	const version = tool === 'claude' ? 'v10/' : tool === 'opencode' ? 'v3/' :
+		tool === 'codex' ? 'v10/' : tool === 'pi' ? 'v5/' :
 		tool === 'dsh' ? 'v7/' :
-		(tool === 'gemini' && relative.endsWith('.jsonl')) || (tool === 'antigravity' && /\.db$/i.test(file)) ? 'v4/' :
+		tool === 'antigravity' && /\.db$/i.test(file) ? 'v5/' :
+		tool === 'gemini' && relative.endsWith('.jsonl') ? 'v4/' :
 		tool === 'omp' ? ompVersion :
 		tool === 'gemini' ? 'v3/' :
 		incremental ? 'v2/' : '';
 	let stamp = version + fileStamp(info);
-	if (/\.(?:sqlite3?|db)$/i.test(file)) stamp = await databaseStamp(file,stamp);
+	if (tool === 'codex') item.modified = info.mtimeMs;
+	if (/\.(?:sqlite3?|db)$/i.test(file)) stamp = await databaseStamp(file,stamp,item);
 	if (!force && previous?.stamp === stamp) return null;
 	let offset = 0;
 	if (previous) {
@@ -182,6 +185,7 @@ async function ingest(history: History, source: Report, item: Candidate, force: 
 	const ompIndex = tool === 'omp' && /stats\.db$/i.test(file);
 	const ompCutoff = ompIndex ? sessionCutoffs(history,key) : undefined;
 	const batch = await reader.read({ tool, file, relative, offset, size: info.size, modified: info.mtimeMs,
+		checkParentReplay: tool === 'codex' && previous?.stamp.startsWith('v9/'),
 		ompSessions: ompIndex ? history.ompSessions(instance) : undefined, ompCutoff });
 	const next = batch.next;
 	let events = batch.events;
@@ -196,13 +200,14 @@ async function ingest(history: History, source: Report, item: Candidate, force: 
 	}
 	if (next === offset && events.length === 0) return;
 	const mark = incremental ? await anchor(file, next) : "";
-	return [key, { from: offset, to: next, events }, stamp, mark];
+	return [key, { from: offset, to: next, events, parentReplay:batch.parentReplay }, stamp, mark];
 }
 
 export async function scan(history: History, catalog: Catalog, directory: string, report: Report, roots: Registration[],
 	seen: Set<string>, force: boolean, stopped: () => boolean, progress?: (done:number,total:number) => void,
 	observe?: (root: string, info: Stats) => void, hints?: ReadonlyMap<string, Set<string> | null>,
-	resolved?: ReadonlyMap<Registration, PromiseSettledResult<string>>) {
+	resolved?: ReadonlyMap<Registration, PromiseSettledResult<string>>,
+	inspect?: (report:Report,files:Candidate[],stopped:()=>boolean)=>Promise<void>) {
 	let changed = false, present = false;
 	const files: Candidate[] = [];
 	const fail = (error: unknown) => {
@@ -276,7 +281,12 @@ export async function scan(history: History, catalog: Catalog, directory: string
 				queued += count;
 			} else if (file === null) unchanged++;
 			else read++;
-		} catch (error) { failures++; fail(error); }
+		} catch (error) {
+			// An unreadable CLI snapshot cannot confirm that its last step is still running.
+			if (report.tool === 'antigravity') item.walSize = undefined;
+			failures++;
+			fail(error);
+		}
 		done++;
 		if (!pending.length) progress?.(done,files.length);
 		else if (!transcript || pending.length >= 16 || queued >= 4096) flush();
@@ -305,6 +315,8 @@ export async function scan(history: History, catalog: Catalog, directory: string
 	}
 	flush();
 	progress?.(done,files.length);
+	// Reuse the timestamps collected above. A partial watch batch cannot establish all owners.
+	if (!hints && !stopped()) await inspect?.(report,files,stopped);
 	const time = Date.now();
 	report.checkedAt = time;
 	report.scope = force ? 'forced' : hints ? 'watch' : 'full';

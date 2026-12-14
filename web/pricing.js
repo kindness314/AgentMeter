@@ -16,6 +16,7 @@ export function cacheInput(row) {
 export function tariff(rate) {
 	if (!rate) return null;
 	const prices = [rate.input, rate.output, rate.cacheRead, rate.cacheWrite];
+	if (rate.cacheWriteLong != null) prices.push(rate.cacheWriteLong);
 	if (!prices.every(Number.isFinite)) return null;
 	const amounts = prices.map(value => {
 		const amount = new Amount();
@@ -23,10 +24,10 @@ export function tariff(rate) {
 		return amount;
 	});
 	const scale = Math.max(...amounts.map(amount => amount.scale));
-	const [input, output, read, write] = amounts.map(amount => amount.units * 10n ** BigInt(scale - amount.scale));
+	const [input, output, read, write, longWrite] = amounts.map(amount => amount.units * 10n ** BigInt(scale - amount.scale));
 	const cost = new Amount();
 	cost.scale = scale + 6;
-	return { input, output, read, write, cost, inclusive: inclusiveInput(rate.tool) };
+	return { input, output, read, write, longWrite, cost, inclusive: inclusiveInput(rate.tool) };
 }
 
 export function estimate(event, prices, prompt = cacheInput(event)) {
@@ -35,8 +36,11 @@ export function estimate(event, prices, prompt = cacheInput(event)) {
 	if (writes && prices.inclusive) return null;
 	const input = prompt - event.cacheRead - writes;
 	if (!Number.isSafeInteger(input) || !Number.isSafeInteger(event.output) || !Number.isSafeInteger(event.cacheRead) || !Number.isSafeInteger(writes)) return null;
+	const long = writes && prices.longWrite != null && prices.longWrite !== prices.write ? event.cacheWriteLong : 0;
+	if (!Number.isSafeInteger(long) || long < 0 || long > writes || input < 0 || event.output < 0 || event.cacheRead < 0) return null;
 	prices.cost.units = BigInt(input) * prices.input + BigInt(event.output) * prices.output
-		+ BigInt(event.cacheRead) * prices.read + BigInt(writes) * prices.write;
+		+ BigInt(event.cacheRead) * prices.read + BigInt(writes - long) * prices.write;
+	if (long) prices.cost.units += BigInt(long) * prices.longWrite;
 	const cost = prices.cost.number();
 	return Number.isFinite(cost) ? cost : null;
 }
@@ -63,6 +67,9 @@ function validVersions(versions, updated) {
 		// Multiple observations in the same millisecond use the last one.
 		if (!Number.isSafeInteger(version?.from) || version.from < previous || version.from > updated) return false;
 		previous = version.from;
+		if (version.official != null && typeof version.official !== 'boolean') return false;
+		if (version.official && (!Number.isSafeInteger(version.checked) || version.checked < version.from || version.checked > updated)) return false;
+		if (version.conflict != null && typeof version.conflict !== 'boolean') return false;
 		const rates = version.rule;
 		if (rates === null) continue;
 		if (!Array.isArray(rates) || rates[0]?.above !== 0) return false;
@@ -71,7 +78,9 @@ function validVersions(versions, updated) {
 			if (!Number.isSafeInteger(rate?.above) || rate.above <= threshold
 				|| !validPrice(rate.input) || !validPrice(rate.output)
 				|| (rate.cacheRead !== null && !validPrice(rate.cacheRead))
-				|| (rate.cacheWrite !== null && !validPrice(rate.cacheWrite))) return false;
+				|| (rate.cacheWrite !== null && !validPrice(rate.cacheWrite))
+				|| (rate.cacheWriteLong != null && (!validPrice(rate.cacheWriteLong) || rate.cacheWrite == null))
+				|| (rate.peakFactor != null && (!version.official || rate.peakFactor !== 2))) return false;
 			threshold = rate.above;
 		}
 	}
@@ -83,6 +92,8 @@ export function validCatalog(catalog, hosts) {
 	if (!Number.isSafeInteger(catalog?.updated) || catalog.updated < 0 || catalog.updated > 8640000000000000
 		|| !Number.isSafeInteger(catalog.count) || catalog.count <= 0
 		|| !catalog.prices || typeof catalog.prices !== 'object' || Array.isArray(catalog.prices)) return false;
+	if (catalog.officialStatus != null && (typeof catalog.officialStatus !== 'object' || Array.isArray(catalog.officialStatus)
+		|| Object.values(catalog.officialStatus).some(n => !Number.isSafeInteger(n) || n < 0))) return false;
 	let active = 0;
 	for (const [key,versions] of Object.entries(catalog.prices)) {
 		let pair;
@@ -94,8 +105,9 @@ export function validCatalog(catalog, hosts) {
 		const [provider,model] = pair;
 		let models = hosts.get(provider);
 		if (!models) hosts.set(provider,models = new Map());
-		models.set(model,versions.map(({from,rule}) => ({from,rule:rule?.map(({above,input,output,cacheRead,cacheWrite}) => ({
-			above,input,output,cacheRead,cacheWrite, currency:'USD', source:'models.dev', provider, observedFrom:from,
+		models.set(model,versions.map(({from,rule,official,checked,conflict}) => ({from,rule:rule?.map(({above,input,output,cacheRead,cacheWrite,cacheWriteLong,peakFactor}) => ({
+			above,input,output,cacheRead,cacheWrite, currency:'USD', source:official ? 'official' : 'models.dev', provider, observedFrom:from,
+			...(official ? {checked,conflict,cacheWriteLong,peakFactor} : {}),
 		})) ?? null})));
 	}
 	return active === catalog.count;
@@ -146,14 +158,69 @@ export function priceBook(rules, catalog = null) {
 }
 
 const defaultProviders = {codex:'openai',gemini:'google',claude:'anthropic'};
-function publicRate(book,row,input) {
+// State Council holiday schedules, YYYY -> inclusive MMDD intervals. The two
+// UTC peak windows both fall on the same calendar day in mainland China.
+const holidays = new Map([
+	[2026,[[101,103],[215,223],[404,406],[501,505],[619,621],[925,927],[1001,1007]]],
+	[2027,[[101,103],[205,213],[403,405],[501,505],[609,609],[915,915],[1001,1007]]],
+]);
+const peakRates = new WeakMap();
+function scheduledRate(rate,time,latest) {
+	if (!rate?.peakFactor) return rate;
+	if (!Number.isSafeInteger(time) || (!latest && time < Date.UTC(2026,7,16,16))) return null;
+	const date = new Date(time), hour = date.getUTCHours();
+	if (date.getUTCDay() === 0 || date.getUTCDay() === 6 || hour < 1 || (hour >= 4 && hour < 6) || hour >= 10) return rate;
+	const days = holidays.get(date.getUTCFullYear());
+	if (!days) return null;
+	const day = (date.getUTCMonth()+1)*100 + date.getUTCDate();
+	if (days.some(([start,end])=>start <= day && day <= end)) return rate;
+	let peak = peakRates.get(rate);
+	if (!peak) {
+		peak = {...rate,peak:true};
+		for (const field of ['input','output','cacheRead','cacheWrite','cacheWriteLong']) {
+			if (rate[field] != null) peak[field] = rate[field] * rate.peakFactor;
+		}
+		peakRates.set(rate,peak);
+	}
+	return peak;
+}
+
+// DeepSeek publishes these legacy API names and 1017/1214 revisions under
+// the same Flash tariff. Keep the list exact so a new variant cannot inherit it.
+const flashAliases = new Set(['deepseek-v4-flash','deepseek-v4-flash-vision-exp','deepseek-v4.1-flash',
+	'deepseek-v4-1-flash-261017','deepseek-v4.1-flash-1017','deepseek-v4.1-flash-1214']);
+function publisherModel(model) {
+	const id = model.slice(model.lastIndexOf('/')+1);
+	return flashAliases.has(id) ? 'deepseek-flash' : id;
+}
+function publisherOf(id) {
+	if (id.startsWith('gpt-')) return 'openai';
+	if (id.startsWith('claude-')) return 'anthropic';
+	if (id.startsWith('gemini-')) return 'google';
+	if (id.startsWith('deepseek-')) return 'deepseek';
+	if (id.startsWith('glm-')) return 'zai';
+}
+
+function publicRate(book,row,input,latest=false,equivalent=false) {
+	const catalog = book.get('catalog');
+	if (!catalog || !row.model) return;
 	const host = row.provider || defaultProviders[row.tool];
-	const versions = book.get('catalog')?.get(host)?.get(row.model);
-	const rates = applicableRate(versions,row.time);
+	const time = latest ? Infinity : row.time;
+	let rates = applicableRate(catalog.get(host)?.get(row.model),time);
+	// For equivalence only, a client may name a routing service instead of the
+	// publisher. Require the exact published model ID; never strip model suffixes.
+	if (equivalent && rates?.[0].source !== 'official') {
+		const id = publisherModel(row.model);
+		const publisher = publisherOf(id);
+		if (publisher && (publisher !== host || id !== row.model)) {
+			const published = applicableRate(catalog.get(publisher)?.get(id),time);
+			if (published?.[0].source === 'official' || !rates) rates = published;
+		}
+	}
 	if (!rates) return;
 	let index = rates.length - 1;
 	while (index && input <= rates[index].above) index--;
-	return rates[index];
+	return scheduledRate(rates[index],row.time,latest);
 }
 
 function applicableRate(periods, time) {
@@ -165,6 +232,57 @@ function applicableRate(periods, time) {
 		else high = mid;
 	}
 	return periods[low].rule;
+}
+
+// Revalue the selected workload without changing any ledger rows, even if a
+// source estimate is already present. Only comparable USD rates enter this sum.
+export function equivalentSummary(rows,book,latest=false) {
+	const official = new Amount(), supplement = new Amount(), source = new Amount();
+	const reasons = {};
+	const now = latest ? Date.now() : 0;
+	let count=0, priced=0, officialCount=0, sourceCount=0, unpricedTokens=0, unknownTokens=0;
+	for (let row of rows) {
+		if (row.kind !== 'usage') continue;
+		count++;
+		if (row.amountType === 'estimated' && row.currency === 'USD' && Number.isFinite(row.amount)) {
+			source.add(row.amount);
+			sourceCount++;
+		}
+		// DeepSeek's token tariff has only cache hit/miss input and output.
+		// dsh omits the separate write counter. Do not infer missing reads.
+		if (row.tool === 'dsh' && row.cacheWrite == null && row.model) {
+			const id = publisherModel(row.model);
+			if (id === 'deepseek-v4-pro' || id === 'deepseek-flash') row = {...(row.toJSON ? row.toJSON() : row),cacheWrite:0};
+		}
+		const input = cacheInput(row);
+		let reason;
+		if (!row.model) reason = '模型未知';
+		else if (input == null || row.output == null) reason = '用量拆分不全';
+		else {
+			let rule = publicRate(book,row,input,latest,true);
+			if (rule?.source !== 'official' || !localTariff(rule,row)) {
+				const manual = applicableRate(book.get(row.tool)?.get(row.model)?.get(row.provider ?? ''),latest ? now : row.time);
+				if (manual?.currency === 'USD') rule = manual;
+			}
+			const prices = localTariff(rule,row);
+			if (estimate(row,prices,input) != null) {
+				const verified = rule.source === 'official';
+				(verified ? official : supplement).combine(prices.cost.units,prices.cost.scale);
+				if (verified) officialCount++;
+				priced++;
+				continue;
+			}
+			reason = rule === null ? '峰谷时段无法核实' : !rule ? '缺少美元报价' : !prices ? '缺少缓存单价'
+				: row.cacheWrite && rule.cacheWriteLong != null ? '缓存写入时长不明' : '用量拆分不全';
+		}
+		reasons[reason] = (reasons[reason] ?? 0)+1;
+		if (row.total == null) unknownTokens++;
+		else unpricedTokens += row.total;
+	}
+	const officialAmount = official.number();
+	official.combine(supplement.units,supplement.scale);
+	return {amount:official.number(),officialAmount,supplementAmount:supplement.number(),sourceAmount:source.number(),
+		count,priced,officialCount,sourceCount,unpricedTokens,unknownTokens,reasons};
 }
 
 // Keep calculations in millionths of the currency until the final sum. Both scenarios
@@ -203,7 +321,8 @@ export function applyPrices(rows, book) {
 		if (!Number.isFinite(withCache) || !Number.isFinite(withoutCache)) continue;
 		const cacheEstimate = { currency: rule.currency, count: 1, withoutCache, withCache,
 			readSavings: row.cacheRead ? row.cacheRead * (rule.input - rule.cacheRead) : 0,
-			writePremium: writes ? writes * (rule.cacheWrite - rule.input) : 0 };
+			writePremium: writes ? writes * (rule.cacheWrite - rule.input)
+				+ (rule.cacheWriteLong != null ? (row.cacheWriteLong ?? 0) * (rule.cacheWriteLong - rule.cacheWrite) : 0) : 0 };
 		if (row.toJSON) row = row.toJSON();
 		rows[i] = row.amount == null && !row.amountType && !row.currency
 			? { ...row, localRate: rule, cacheEstimate, amount, amountType: 'local', currency: rule.currency }

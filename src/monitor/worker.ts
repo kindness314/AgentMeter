@@ -3,12 +3,12 @@ import { readFileSync } from 'node:fs';
 import { applyPendingRestore, backupStatus, cancelRestore, createBackup, listBackups, protectBeforeUpgrade, scheduleRestore, verifyBackup } from './backups';
 import { defaults, validatePolicy } from '../../web/budget.js';
 import { priceBook } from '../../web/pricing.js';
-import { readCatalog } from '../../desktop/monitor-prices.cjs';
+import { readCatalog } from '../../desktop/monitor-prices.mjs';
 import { createDigests } from './digests';
 import { discover, type Catalog } from "./discovery";
 import { startMonitor } from "./service";
 import { desktopWatches } from "./watch";
-import { dimensions, measures } from "./events";
+import { dimensions, historyVersion, measures } from "./events";
 import type { HistoryRow } from "./history";
 
 const fields = ['tool','instance','session','id','time','kind', ...dimensions, ...measures, 'failedUsage'] as const;
@@ -147,7 +147,7 @@ export async function serve(path: string, catalog: Catalog, useDesktopWatch = fa
 	if (!path || !isAbsolute(path)) throw new Error("Invalid storage path");
 	const maintenance = useDesktopWatch ? () => console.log('{"type":"maintenance"}') : undefined;
 	applyPendingRestore(path, maintenance);
-	protectBeforeUpgrade(path, '5', undefined, maintenance);
+	protectBeforeUpgrade(path, String(historyVersion), undefined, maintenance);
 	const importing = Promise.withResolvers<void>();
 	const desktop = useDesktopWatch ? desktopWatches(message => console.log(JSON.stringify(message))) : undefined;
 	const digests = createDigests(path);
@@ -203,7 +203,8 @@ export async function serve(path: string, catalog: Catalog, useDesktopWatch = fa
 				await readable;
 				if (request.type === 'today') {
 					const summary = monitor.snapshot();
-					console.log(JSON.stringify({ type:'summary', ...summary, ...monitor.today(Date.now(),config,!!summary.progress) }));
+					const {occupied,...snapshot} = summary;
+					console.log(JSON.stringify({ type:'summary', ...snapshot, ...monitor.today(Date.now(),config,!!summary.progress,occupied) }));
 				} else if (request.type === 'snapshot' || request.type === 'dashboard') {
 					const summary = monitor.snapshot();
 					const live = request.type === 'dashboard' && !summary.progress ? monitor.live(Date.now(), config) : undefined;

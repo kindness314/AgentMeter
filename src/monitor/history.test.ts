@@ -2,7 +2,7 @@ import { Database } from "bun:sqlite";
 import { afterEach, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { openHistory } from "./history";
-import { analyze } from "../../web/analytics.js";
+import { analyze, prepareHistory, range, summarizeHistory } from "../../web/analytics.js";
 import { summarize } from "../../desktop/monitor-hud.cjs";
 
 mkdirSync(".tmp", { recursive: true });
@@ -19,6 +19,44 @@ const first = { project: "p", session: "root", id: "e1", time: 1700000000000, ki
 const child = { ...first, session: "child", parent: "root", id: "e2", time: first.time + 1, total: null };
 const zero = { ...first, id: "e3", time: first.time + 2, total: 0 };
 const a = { from: 0, to: 2, events: [first, child] };
+
+test('measured errors retain consumption once across all cursors, an expired window and restart', () => {
+	const path = file(), time = first.time;
+	let db = openHistory(path);
+	const key = {...stream,tool:'omp'};
+	const config = {perMinute:2,spike:3,book:new Map()};
+	try {
+		const panel = db.sync(), charges = db.charges(time-1,time+1);
+		expect([...panel.rows]).toEqual([]);
+		expect([...charges.rows]).toEqual([]);
+		expect(db.live(time,config).day).toBeNull();
+		const failure = {...first,kind:'error',input:5,output:2,cacheRead:1,cacheWrite:1,total:9,durationMs:100,
+			request:'r',errorClass:'网络',amount:0.25,amountType:'actual',currency:'USD'};
+		db.record(key,{from:0,to:1,events:[failure]},'a','');
+		const change = db.sync(panel.cursor);
+		expect(analyze([...change.rows]).totals).toMatchObject({requests:1,errorCount:1,total:9,count:1,costs:[{amount:0.25}],speed:20});
+		expect([...db.charges(time-1,time+1,charges.cursor).rows]).toMatchObject([{kind:'usage',amount:0.25}]);
+		expect(db.live(time,config)).toMatchObject({five:9,day:9,count:1,alerts:[],costs:[{amount:0.25}]});
+		expect(db.live(time+86400000,config).day).toBeNull();
+		expect(db.summary()).toEqual({count:1,known:1,total:9});
+		db.close(); db=openHistory(path);
+		db.record({...key,generation:2},{from:0,to:2,events:[failure,{...first,id:'retry',time:time+1,request:'r'}]},'b','');
+		const snapshot=db.today(time+2,config,false,[]);
+		for (const result of [snapshot.overview.totals,snapshot.periods.week,snapshot.periods.all]) expect(result).toMatchObject({requests:2,total:21});
+		expect(analyze([...db.sessionEvents('omp','i1','root')]).totals).toMatchObject({requests:2,total:21,recovered:1,errorCount:1});
+		expect(db.event(key,'root','e1')).toMatchObject({kind:'error',total:9});
+	} finally {db.close();}
+});
+
+test('failures with no usage, partial counters and a standalone source price stay distinct', () => {
+	const db = openHistory(':memory:');
+	try {
+		const error = {session:'s',kind:'error',time:first.time};
+		db.appendBatch({...stream,tool:'pi'},{from:0,to:3,events:[{...error,id:'none'}, {...error,id:'partial',output:7},
+			{...error,id:'cost',amount:0.15,currency:'USD',amountType:'estimated'}]});
+		expect(analyze(db.events()).totals).toMatchObject({requests:3,errorCount:3,count:2,total:null,output:7,unpriced:1,costs:[{amount:0.15}]});
+	} finally {db.close();}
+});
 
 test('24-hour totals distinguish zero from missing, drop expired usage and accept historical arrivals', () => {
 	const db = openHistory(':memory:');
@@ -112,6 +150,21 @@ test("keeps parent evidence, zero and unknown across reopen without payload", ()
 	expect(db.event(stream, "root", "e3")?.total).toBe(0);
 	db.close();
 	expect(readFileSync(path).includes("PRIVATE_SENTINEL")).toBe(false);
+});
+
+test('OMP project relocation preserves the first path and imports new usage without weakening conflicting measurements',()=>{
+	const db=openHistory(':memory:');
+	const key={...stream,tool:'omp',stream:'s.jsonl'};
+	const moved={...key,generation:2};
+	try {
+		db.record(key,{from:0,to:1,events:[first]},'a','');
+		const copy={...first,project:'moved'};
+		db.record(moved,{from:0,to:2,events:[copy,{...copy,id:'next',total:3}]},'b','');
+		expect(db.event(key,first.session,first.id)?.project).toBe('p');
+		expect(db.summary()).toMatchObject({known:2,total:15});
+		expect(()=>db.record({...key,generation:3},{from:0,to:1,events:[{...copy,total:11}]},'c','')).toThrow('conflict');
+		expect(db.summary().total).toBe(15);
+	} finally {db.close();}
 });
 
 test("conflict rolls back the batch, aliases deduplicate and instances remain independent", () => {
@@ -387,6 +440,85 @@ test("daily surface matches full analytics across midnight, instance aliases, un
 	} finally { db.close(); }
 });
 
+test('today refreshes occupied sessions without a write and never persists an ownership claim', () => {
+	const path = file(), time = new Date(2026,1,4,12).getTime();
+	const config = {perMinute:10, spike:2, book:new Map()};
+	const id = '12345678-1234-4567-890a-123456789abc';
+	const held: [string,string,string][] = [['omp','default',id],['omp','default','child'],['omp','default','older']];
+	let db = openHistory(path);
+	const today = (keys:typeof held) => db.today(time,config,false,keys).overview;
+	try {
+		db.appendBatch({...stream,tool:'omp',instance:'default'},{from:0,to:1,events:[
+			{...first,time,session:id,origin:'main'}, {session:id,id:'active',time,kind:'active'},
+			{...child,time,kind:'completed'}, {...first,time:time-86400000,session:'older'}]});
+		const snapshot = today(held);
+		expect(snapshot.totals).toMatchObject({occupied:2,occupiedChildren:1,active:1,total:12});
+		expect(today([]).groups[0]).toMatchObject({occupied:0,occupiedChildren:0,active:0,total:12});
+		expect(snapshot.totals.occupied).toBe(2);
+		db.close(); db = openHistory(path);
+		expect(today([]).totals).toMatchObject({occupied:0,active:0,total:12});
+		expect(today(held).totals.occupied).toBe(2);
+		db.appendBatch({...stream,tool:'omp',instance:'default'},{from:1,to:2,events:[{session:id,id:'exit',time:time+1,kind:'exited'}]});
+		expect(today(held).totals).toMatchObject({occupied:1,occupiedChildren:1,active:0,total:12});
+	} finally {db.close();}
+});
+
+test('running shortcuts carry only held active sessions across midnight, including late ownership and release', () => {
+	const path=file(), now=new Date(2026,1,4,1).getTime(), span=range('today',now);
+	const config={perMinute:10,spike:2,book:new Map()};
+	const key={...stream,tool:'claude',instance:'default'};
+	const held:[string,string,string][]=[['claude','default','busy'],['claude','default','idle']];
+	let db=openHistory(path);
+	const view=(owners:typeof held)=>summarize({sources:[],status:'active'},db.today(now,config,false,owners).overview);
+	const active={...span,currentWindow:true,filters:{status:'active',tool:'claude'}};
+	try {
+		db.appendBatch(key,{from:0,to:1,events:[
+			{...first,time:span.from-4,session:'busy',origin:'child'},
+			{session:'busy',id:'a',kind:'active',time:span.from-3},
+			{session:'idle',id:'a',kind:'active',time:span.from-3},
+			{session:'idle',id:'b',kind:'completed',time:span.from-1},
+			{session:'gone',id:'a',kind:'active',time:span.from-2}]});
+		expect(view([])).toMatchObject({active:0,tools:[]});
+		db.close(); db=openHistory(path);
+		expect(view(held)).toMatchObject({active:1,occupied:0,children:0,requests:0,total:null,tools:[{tool:'claude',active:1}]});
+		const initial=db.sync(undefined,[span],[]);
+		expect([...initial.rows]).toEqual([]);
+		const delta=db.sync(initial.cursor,[span],held);
+		const rows=[...delta.rows];
+		const history=prepareHistory(rows,[],held);
+		expect(summarizeHistory(history,{...span,currentWindow:true}).totals).toMatchObject({active:1,requests:0,total:null,newSessions:0});
+		const result=analyze(history,active);
+		expect(result.sessions.map(s=>s.session)).toEqual(['busy']);
+		expect(result.events).toEqual([]);
+		expect(result.trend).toEqual([]);
+		expect(analyze(history,{...active,currentWindow:false}).sessions).toEqual([]);
+		expect(analyze(prepareHistory(rows,[],[]),active).sessions).toEqual([]);
+		expect(view([]).active).toBe(0);
+		db.appendBatch(key,{from:1,to:2,events:[{...first,id:'next',session:'busy',time:span.from,total:3}]});
+		const next=db.sync(delta.cursor,[span],held);
+		history.append([...next.rows]);
+		expect(summarizeHistory(history,{...span,currentWindow:true}).totals).toMatchObject({active:1,children:1,total:3,requests:1});
+		db.appendBatch(key,{from:2,to:3,events:[{session:'busy',id:'done',kind:'completed',time:span.from+1}]});
+		history.append([...db.sync(next.cursor,[span],held).rows]);
+		expect(analyze(history,active).sessions).toEqual([]);
+		expect(view(held)).toMatchObject({active:0,requests:1,total:3});
+	} finally {db.close();}
+});
+
+test('a saved pre-fix rollup cannot hide measured errors after upgrade', () => {
+	const path=file(),from=first.time,to=from+10;
+	let db=openHistory(path);
+	db.appendBatch({...stream,tool:'pi'},{from:0,to:1,events:[{...first,kind:'error'}]});
+	db.overview(from,to);
+	db.close();
+	const old=new Database(path);
+	try {old.exec("UPDATE usage_summary SET day=json_set(day,'$.recoveryVersion',1,'$.totals.total',NULL,'$.totals.known',0)");}
+	finally {old.close(true);}
+	db=openHistory(path);
+	try {expect(db.overview(from,to).totals).toMatchObject({total:12,known:1,requests:1,errorCount:1});}
+	finally {db.close();}
+});
+
 test('HUD counts unresolved sessions by tool across midnight without charging older usage again', () => {
 	const db = openHistory(':memory:');
 	const from = first.time, to = from+100;
@@ -579,6 +711,28 @@ test("switching ranges, losing a cursor and returning to all history replace the
 	} finally { db.close(); }
 });
 
+test('Claude duration evidence refreshes billing and history without replacing an aggregate, recorded zero or explicit total', () => {
+	const db = openHistory(':memory:');
+	const key = {...stream,tool:'claude'};
+	const usage = {...first,input:5,output:7,cacheRead:0,cacheWrite:6,amount:0,amountType:'estimated',currency:'USD'};
+	const failure = {...usage,id:'failure',kind:'error',cacheWriteLong:4,time:first.time+1};
+	try {
+		db.record(key,{from:0,to:1,events:[usage,failure]},'a','');
+		const panel = db.sync(), bill = db.charges(first.time,first.time+2);
+		expect([...panel.rows].map(row=>[row.kind,row.cacheWriteLong])).toEqual([['usage',null],['error',null],['usage',4]]);
+		expect([...bill.rows].map(row=>row.cacheWriteLong)).toEqual([null,4]);
+		const split = {...usage,total:18,cacheWriteLong:0,amount:1};
+		expect(db.record(key,{from:1,to:2,events:[{...split,cacheWrite:4},{...split,input:4}]},'b','')).toBe(false);
+		expect(db.record(key,{from:2,to:3,events:[split]},'c','')).toBe(true);
+		expect(db.record(key,{from:3,to:4,events:[{...split,cacheWriteLong:6}]},'d','')).toBe(false);
+		const corrected = db.sync(panel.cursor), charges = db.charges(first.time,first.time+2,bill.cursor);
+		expect(corrected.append).toBe(false);
+		expect(charges.append).toBe(false);
+		expect([...corrected.rows][0]).toMatchObject({total:12,cacheWrite:6,cacheWriteLong:0,amount:0});
+		expect([...charges.rows].map(row=>[row.cacheWrite,row.cacheWriteLong])).toEqual([[6,0],[6,4]]);
+	} finally { db.close(); }
+});
+
 test('monthly charge reads isolate panel cursors, late inserts, future records, corrections and rollback', () => {
 	const db = openHistory(':memory:');
 	const key = { ...stream, tool: 'claude' };
@@ -687,7 +841,7 @@ for (const version of [2, 3]) test(`v${version} upgrade retains usage and source
 	} finally { db.close(); }
 });
 
-for (const version of [0, 6]) test(`preserves existing data on migration failure v${version}`, () => {
+for (const version of [0, 7]) test(`preserves existing data on migration failure v${version}`, () => {
 	const path = file();
 	let raw = new Database(path);
 	raw.exec(`CREATE TABLE positions (n INTEGER); INSERT INTO positions VALUES (42); PRAGMA user_version=${version}`);

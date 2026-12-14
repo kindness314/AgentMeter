@@ -100,6 +100,23 @@ test('unavailable data differs from an empty day, unknown components and errors 
 	} finally { api.close(); db.close(); }
 });
 
+test('overnight owned children remain active but join daily ownership only after their first event today',async()=>{
+	const db=openHistory(':memory:');
+	const now=new Date(2026,11,14,12).getTime(), midnight=new Date(now).setHours(0,0,0,0);
+	const config={book:new Map(),perMinute:20,spike:2};
+	const key={tool:'claude',instance:'default',stream:'fixture',generation:1};
+	const reader=createTodayReader(async()=>({status:'active',sources:[],...db.today(now,config,false,[['claude','default','child']])}),()=>{});
+	const api=await serve(reader.read);
+	try {
+		db.appendBatch(key,{from:0,to:1,events:[{session:'child',id:'a',kind:'active',time:midnight-1,origin:'child'}]});
+		for(const count of [0,1]) {
+			if(count) db.appendBatch(key,{from:1,to:2,events:[{session:'child',id:'b',kind:'active',time:midnight,origin:'child'}]});
+			const {today,tools}= (await (await api.get()).json()).services.omp_see;
+			for(const row of [today,tools.claude]) expect(row).toMatchObject({active:1,sessions:count,occupied:count,occupied_children:count});
+		}
+	} finally {api.close();db.close();}
+});
+
 test('BotHeart receives today’s safe totals across tools, independent request and session errors, and fresh records', async () => {
 	const db = openHistory(':memory:');
 	const time = Date.now();

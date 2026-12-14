@@ -6,6 +6,7 @@ contextBridge.exposeInMainWorld('surface', {
 	mode: value => send('mode',value), dock: () => send('dock'), restore: () => send('restore'),
 	start: () => send('start'), move: () => send('move'), end: () => send('end'),
 	dropdown: expand => send('dropdown',expand),
+	over: inside => send('over',inside),
 	onDropdown: fn => { ipcRenderer.on('surface:dropdown', (_, direction) => fn(direction)); },
 	onLayout: fn => { ipcRenderer.on('surface:layout', (_, value) => fn(value)); },
 	onRefresh: fn => { ipcRenderer.on('surface:refresh', () => fn()); },

@@ -7,6 +7,7 @@ import { contains, scan, unchangedOmpIndex, type Report } from "./indexer";
 import type { Catalog } from "./discovery";
 import { watchSources, type WatchDirectory } from "./watch";
 import { attentionHealth, collectSignals } from './signals';
+import { createOccupancy, type SessionKey } from './occupancy';
 
 interface SourceGroup {
 	entries: Registration[];
@@ -59,6 +60,8 @@ export function startMonitor(path: string, catalog: Catalog, onImport?: () => vo
 	let revision = 0;
 	let waiting = history.waitingFiles();
 	let uncertain: [string,string,string][] = [];
+	const occupancy = catalog.home ? createOccupancy() : undefined;
+	let occupied:SessionKey[] = [];
 	let timer: ReturnType<typeof setTimeout>;
 	const stopped = () => closing !== undefined;
 	let groups: SourceGroup[] = [];
@@ -170,7 +173,8 @@ export function startMonitor(path: string, catalog: Catalog, onImport?: () => vo
 		if (active) watchers.prune(active);
 		changed ||= !!signals?.changed;
 		if (initial || changed) waiting = history.waitingFiles();
-		const unavailable = await attentionHealth(waiting,next,signals?.observed);
+		const current = occupancy && signals ? await occupancy.read(history,next,signals.claude) : [];
+		const unavailable = await attentionHealth(waiting,next,signals?.observed,current);
 		if (signals) for (const report of next) {
 			if (report.instance !== 'default' || (report.tool !== 'claude' && report.tool !== 'codex')) continue;
 			if ((report.status === 'missing' || report.status === 'empty') && waiting.some(row=>row.tool===report.tool && signals.observed(row))) {
@@ -178,12 +182,12 @@ export function startMonitor(path: string, catalog: Catalog, onImport?: () => vo
 				report.lastSuccess = Date.now();
 			}
 		}
-		const healthChanged = JSON.stringify(unavailable) !== JSON.stringify(uncertain);
+		const ownersChanged = JSON.stringify(current) !== JSON.stringify(occupied);
+		if (ownersChanged) occupied = current;
+		const healthChanged = ownersChanged || JSON.stringify(unavailable) !== JSON.stringify(uncertain);
 		uncertain = unavailable;
-		if (changed) {
-			summary = history.summary();
-			revision++;
-		}
+		if (changed) summary = history.summary();
+		if (changed || ownersChanged) revision++;
 		reports = next;
 		if ((changed || healthChanged) && !initial && !stopped()) onChange?.();
 	}
@@ -226,7 +230,7 @@ export function startMonitor(path: string, catalog: Catalog, onImport?: () => vo
 				const index = next.findIndex(r => r.tool === item.tool && r.instance === item.instance);
 				const report = newReport(group,next[index]);
 				const force = group === sources[target];
-				if (await scan(history,catalog,directory,report,group.entries,seen,force,stopped,undefined,undefined,undefined,paths)) {
+				if (await scan(history,catalog,directory,report,group.entries,seen,force,stopped,undefined,undefined,undefined,paths,occupancy?.inspect)) {
 					if (item.tool === 'omp') history.reconcileOmp();
 					changed = true;
 				}
@@ -301,7 +305,7 @@ export function startMonitor(path: string, catalog: Catalog, onImport?: () => vo
 				if (!total) return;
 				progress = {tool:item.tool,done,total};
 				reports = next;
-				if (total > 16 && onImport) {
+				if ((listen || total > 16) && onImport) {
 					onImport();
 					onImport = undefined;
 				}
@@ -316,7 +320,7 @@ export function startMonitor(path: string, catalog: Catalog, onImport?: () => vo
 				watchers.observe(root, info.ino);
 			} : undefined;
 			const hints = selected?.length === 1 && previous.status === 'active' ? changedRoots : undefined;
-			if (await scan(history, catalog, directory, report, entries, seen, force, stopped, publish, observe, hints, paths)) {
+			if (await scan(history, catalog, directory, report, entries, seen, force, stopped, publish, observe, hints, paths, occupancy?.inspect)) {
 				if (item.tool === 'omp') history.reconcileOmp();
 				changed = true;
 			} else if (quiet && report.status === 'active') {
@@ -381,7 +385,11 @@ export function startMonitor(path: string, catalog: Catalog, onImport?: () => vo
 		return true;
 	}
 	return {
-		refresh, rescan, add, remove, events: history.events, sync: history.sync, live: history.live, overview: history.overview, today: history.today,
+		refresh, rescan, add, remove, events: history.events, live: history.live, overview: history.overview, today: history.today,
+		sync(cursor?:number,ranges?:Parameters<typeof history.sync>[1]) {
+			const span = ranges?.[0], now = Date.now();
+			return history.sync(cursor,ranges,span && span.from <= now && now < span.to ? occupied : undefined);
+		},
 		sessionEvents: history.sessionEvents, charges: history.charges,
 		async rebuild() { await refresh(true); return !reports.some(r => r.status === "failed"); },
 		snapshot() {
@@ -390,7 +398,7 @@ export function startMonitor(path: string, catalog: Catalog, onImport?: () => vo
 				const current = history.summary();
 				return { status:'scanning', ...current, progress, sources:reports, revision:`scan-${current.count}-${current.total}` };
 			}
-			return { status: reopening ? 'scanning' : status, ...summary, progress:undefined, sources: reports, uncertain, revision: String(revision) };
+			return { status: reopening ? 'scanning' : status, ...summary, progress:undefined, sources: reports, uncertain, occupied, revision: String(revision) };
 		},
 		stop() {
 			clearTimeout(timer);

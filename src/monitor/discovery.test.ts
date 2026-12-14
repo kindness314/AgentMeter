@@ -203,6 +203,67 @@ test('a previous Claude checkpoint is revisited once to recover a recorded estim
 	} finally { await service.stop(); }
 });
 
+for (const parentFirst of [true,false]) test(`v9 fork preserves original parent header and counters, parent first ${parentFirst}`,async()=>{
+	const {home,path}=setup(), time=1700000000000;
+	const dir=join(home,'.codex','sessions');
+	mkdirSync(dir,{recursive:true});
+	mkdirSync(join(home,'monitor'));
+	const parent=join(dir,parentFirst?'a.jsonl':'b.jsonl'),child=join(dir,parentFirst?'b.jsonl':'a.jsonl');
+	const header={type:'session_meta',timestamp:time,payload:{id:'parent'}};
+	const usage=(timestamp:number,total_tokens:number)=>({type:'event_msg',timestamp,payload:{type:'token_count',info:{total_token_usage:{total_tokens}}}});
+	const before=[header,usage(time+1,100)];
+	const encode=(rows:object[])=>rows.map(r=>JSON.stringify(r)+'\n').join('');
+	writeFileSync(parent,encode(before));
+	writeFileSync(child,encode([{type:'session_meta',timestamp:time+2,payload:{id:'child',forked_from_id:'parent'}},...before,usage(time+3,107)]));
+	const db=openHistory(path);
+	try {
+		db.record({tool:'codex',instance:'default',stream:child,generation:1},{from:0,to:1,events:[
+			{session:'child',id:'session',kind:'session',time:time+2,parent:'parent',origin:'main'},
+			{session:'parent',id:'session',kind:'session',time,origin:'main'},
+			...[100,7].map((total,i)=>({session:'parent',id:`tokens-${time+1+i*2}-${i?107:100}`,time:time+1+i*2,total,kind:'usage' as const,origin:'main' as const,metering:'输入包含缓存读取，输出包含推理'}))]},'v9/legacy','');
+	} finally {db.close();}
+	for (const rebuild of [false,true]) {
+		const service=startMonitor(path,discover(home));
+		try {
+			await service.refresh();
+			const check=()=>{
+				expect(service.snapshot()).toMatchObject({status:'active',total:107,known:2});
+				expect(service.events().some(e=>e.session==='parent'&&e.kind==='session')).toBe(true);
+				expect(service.events().filter(e=>e.kind==='usage').map(e=>[e.session,e.total])).toEqual([['child',7],['parent',100]]);
+			};
+			check();
+			if (rebuild) {await service.rebuild();check();}
+		} finally {await service.stop();}
+	}
+});
+
+test('Codex moves a verified v9 embedded parent replay once and keeps unrelated parent usage',async()=>{
+	const {home,path}=setup();
+	const dir=join(home,'.codex','sessions');
+	mkdirSync(dir,{recursive:true});
+	const file=join(dir,'rollout-child.jsonl.zst'), time=1700000000000;
+	const rows=[{type:'session_meta',timestamp:time,payload:{id:'child',forked_from_id:'parent'}},
+		{type:'session_meta',timestamp:time+1,payload:{id:'parent'}},
+		{type:'event_msg',timestamp:time+2,payload:{type:'token_count',info:{total_token_usage:{total_tokens:12}}}}];
+	writeFileSync(file,Bun.zstdCompressSync(rows.map(r=>JSON.stringify(r)+'\n').join('')));
+	mkdirSync(join(home,'monitor'));
+	const db=openHistory(path), key={tool:'codex',instance:'default',stream:file,generation:1};
+	const measured={session:'parent',id:`tokens-${time+2}-12`,time:time+2,total:12,kind:'usage',origin:'main',metering:'输入包含缓存读取，输出包含推理'};
+	try {
+		db.record(key,{from:0,to:1,events:[{session:'child',id:'session',kind:'session',time,parent:'parent',origin:'main'},
+			{session:'parent',id:'session',kind:'session',time:time+1,origin:'main'},measured,{...measured,id:'other',time:time-100,total:7}]},'v9/legacy','');
+	} finally {db.close();}
+	const service=startMonitor(path,discover(home));
+	try {
+		await service.refresh();
+		for(const replay of [false,true]) {
+			if(replay)expect(await service.rebuild()).toBe(true);
+			expect(service.snapshot()).toMatchObject({status:'active',total:19,known:2});
+			expect(service.events().filter(r=>r.kind==='usage').map(r=>[r.session,r.total])).toEqual([['child',12],['parent',7]]);
+		}
+	} finally {await service.stop();}
+});
+
 test('Codex compressed archive, plain duplicate and cumulative-only increments agree across restarts', async () => {
 	const {home,path} = setup();
 	const dir = join(home,'.codex','archived_sessions');
@@ -235,7 +296,7 @@ test('old checkpoints recover split writes, failed Codex turns and Gemini histor
 		if (n === 2) row.message.usage.total_tokens = 25;
 		return JSON.stringify({...row,costUSD:0.25})+'\n';
 	};
-	writeFileSync(file,split(1)+split(2));
+	writeFileSync(file,split(1)+split(2)+split(3));
 	const codex = join(home,'.codex','sessions'), gemini = join(home,'.gemini','tmp','p','chats');
 	for (const root of [codex,gemini]) mkdirSync(root,{recursive:true});
 	writeFileSync(join(codex,'rollout-x.jsonl'),[
@@ -248,20 +309,23 @@ test('old checkpoints recover split writes, failed Codex turns and Gemini histor
 	try { await original.refresh(); } finally { await original.stop(); }
 	const db = new Database(path);
 	try {
-		db.exec(`UPDATE events SET cacheWrite=NULL,total=CASE WHEN id='msg_1' THEN 4 ELSE total END WHERE tool='claude';
+		db.exec(`UPDATE events SET cacheWriteLong=NULL,cacheWrite=CASE WHEN id='msg_3' THEN cacheWrite ELSE NULL END,
+			total=CASE WHEN id='msg_1' THEN 4 ELSE total END WHERE tool='claude';
 			UPDATE events SET kind='completed',errorClass=NULL,durationMs=NULL WHERE tool='codex' AND id='done';
 			DELETE FROM events WHERE tool='gemini' AND kind='usage';
-			UPDATE checkpoints SET stamp=(CASE WHEN tool='claude' THEN 'v4/' ELSE 'v3/' END) || substr(stamp,4)`);
+			UPDATE checkpoints SET stamp=(CASE WHEN tool='claude' THEN 'v9/' ELSE 'v3/' END) || substr(stamp,instr(stamp,'/')+1)`);
 	} finally { db.close(true); }
 	const service = startMonitor(path,discover(home));
 	try {
 		await service.refresh();
-		expect(service.snapshot()).toMatchObject({status:'active',known:3,total:44});
+		expect(service.snapshot()).toMatchObject({status:'active',known:4,total:59});
 		expect(service.events().find(e=>e.id==='done')).toMatchObject({kind:'failed',errorClass:'配额',durationMs:25});
-		expect(service.events().filter(e=>e.tool==='claude').map(e=>[e.total,e.cacheWrite,e.amount])).toEqual([[13,9,0.25],[25,9,0.25]]);
+		expect(service.events().filter(e=>e.tool==='claude').map(e=>[e.total,e.cacheWrite,e.cacheWriteLong,e.amount])).toEqual([
+			[13,9,7,0.25],[25,9,7,0.25],[15,9,7,0.25],
+		]);
 		const revision = service.snapshot().revision;
 		expect(await service.rebuild()).toBe(true);
-		expect(service.snapshot()).toMatchObject({revision,known:3,total:44});
+		expect(service.snapshot()).toMatchObject({revision,known:4,total:59});
 	} finally { await service.stop(); }
 });
 
@@ -375,6 +439,80 @@ test("Gemini updates the same message in its append log without blocking subsequ
 	} finally { await service.stop(); }
 });
 
+test('Antigravity CLI follows the latest execution step across same-step changes and a restart without charging it', async () => {
+	const {home,path} = setup();
+	const dir = join(home,'.gemini','antigravity-cli','conversations');
+	mkdirSync(dir,{recursive:true});
+	const session = '11111111-1111-4111-8111-111111111111';
+	const db = new Database(join(dir,session+'.db'));
+	db.exec('CREATE TABLE steps(idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, metadata BLOB)');
+	const stamp = [8,128,195,187,194,6];
+	const step = (idx:number,status:number,extra:number[]=[]) => db.run('INSERT OR REPLACE INTO steps VALUES (?,15,?,?)',
+		[idx,status,Buffer.from([10,stamp.length,...stamp,...extra])]);
+	step(1,3,[74,2,16,12]);
+	step(2,2,[74,2,16,99]);
+	let service = startMonitor(path,discover(home));
+	const config = {perMinute:10,spike:2,book:new Map()};
+	const held: [string,string,string][] = [['antigravity','default',session]];
+	const today = (owners=held) => service.today(1750000000000,config,false,owners).overview.totals;
+	try {
+		await service.refresh();
+		expect(today()).toMatchObject({active:1,total:12,requests:1});
+		expect(today([])).toMatchObject({active:0,total:12});
+		await service.stop();
+		service = startMonitor(path,discover(home));
+		await service.refresh();
+		expect(today()).toMatchObject({active:1,total:12});
+		for (const [status,active] of [[9,0],[8,1],[7,0],[2,1],[12,0],[11,0],[1,0],[6,0],[3,0]]) {
+			step(3,status);
+			expect(await service.rebuild()).toBe(true);
+			expect(today()).toMatchObject({active,total:12,requests:1});
+		}
+		step(4,2,[66,stamp.length,...stamp]);
+		await service.rebuild();
+		expect(today().active).toBe(0);
+	} finally { await service.stop(); db.close(); }
+});
+
+test('Claude terminal error completes an earlier fragment and survives restart and archive replay',async()=>{
+	const {home,path,file,source}=setup();
+	const fragment=JSON.parse(entry(1)), failure=JSON.parse(entry(1));
+	delete fragment.message.usage;
+	fragment.timestamp=new Date(1700000000000).toISOString();
+	failure.message.stop_reason='error';
+	writeFileSync(file,JSON.stringify(fragment)+'\n');
+	let service=startMonitor(path,discover(home));
+	try {
+		await service.refresh();
+		appendFileSync(file,JSON.stringify(failure)+'\n'+entry(2)+'\n');
+		await service.refresh();
+		const check=()=>{
+			expect(service.snapshot()).toMatchObject({status:'active',known:2,total:9});
+			expect(service.overview(0,1800000000000).totals).toMatchObject({requests:2,errorCount:1,total:9});
+		};
+		check();
+		await service.stop();
+		writeFileSync(join(source,'archive.jsonl'),readFileSync(file));
+		service=startMonitor(path,discover(home));
+		await service.refresh();check();
+		await service.rebuild();check();
+	} finally {await service.stop();}
+});
+
+test('Claude reclassifies an old stop_reason error in place without duplicating its charge', async () => {
+	const {home,path,file} = setup();
+	const row = JSON.parse(entry(4));
+	writeFileSync(file,JSON.stringify(row)+'\n');
+	const service = startMonitor(path,discover(home));
+	try {
+		await service.refresh();
+		row.message.stop_reason = 'error';
+		writeFileSync(file,JSON.stringify(row)+'\n');
+		expect(await service.rebuild()).toBe(true);
+		expect(service.overview(0,1800000000000).totals).toMatchObject({requests:1,errorCount:1,failed:1,total:7});
+	} finally { await service.stop(); }
+});
+
 test('OMP backfill never advances the transcript cutoff, including after restart and index errors', async () => {
 	const {home,path} = setup();
 	const dir = join(home,'.omp','agent','sessions');
@@ -391,14 +529,15 @@ test('OMP backfill never advances the transcript cutoff, including after restart
 	try {
 		add('old',20); add('failed',10,'error'); add('alias',100);
 		await service.refresh();
-		expect(service.snapshot()).toMatchObject({known:2,total:8});
+		expect(service.snapshot()).toMatchObject({known:3,total:11});
 		await service.stop();
 		add('late',50);
 		service = startMonitor(path,discover(home));
 		await service.refresh();
-		expect(service.snapshot()).toMatchObject({known:3,total:11});
+		expect(service.snapshot()).toMatchObject({known:4,total:14});
 		expect(await service.rebuild()).toBe(true);
-		expect(service.events().filter(e=>e.kind==='usage').map(e=>e.id).sort()).toEqual(['late','old','original']);
+		expect(service.events().filter(e=>e.kind==='usage').map(e=>e.id).sort()).toEqual(['failed','late','old','original']);
+		expect(service.overview(time,time+200).totals).toMatchObject({total:14,requests:4,errorCount:1});
 	} finally { db.close(); await service.stop(); }
 });
 
@@ -423,11 +562,12 @@ test('OpenCode reconciles streaming, settled and failed messages without blockin
 		put('a',5,{time:{created,completed:created+10}}); put('b',4,{error:{status:429}}); put('c',2);
 		service = startMonitor(path,discover(home));
 		await service.refresh();
-		expect(service.snapshot()).toMatchObject({status:'active',known:2,total:9});
+		expect(service.snapshot()).toMatchObject({status:'active',known:3,total:14});
 		expect(service.events().find(row=>row.id==='b')).toMatchObject({kind:'error',errorClass:'限流'});
+		expect(service.overview(created,created+1).totals).toMatchObject({requests:3,errorCount:1,total:14});
 		put('a',2);
 		expect(await service.rebuild()).toBe(true);
-		expect(service.snapshot()).toMatchObject({known:2,total:9});
+		expect(service.snapshot()).toMatchObject({known:3,total:14});
 	} finally { db.close(); await service.stop(); }
 });
 

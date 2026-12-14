@@ -139,11 +139,74 @@ async function run(BrowserWindow) {
 		}
 	}
 	try {
+		const press = key => page(`document.activeElement.dispatchEvent(new KeyboardEvent('keydown', {key:${JSON.stringify(key)}, bubbles:true, cancelable:true}))`);
+		await test('tab navigation wraps, selects the matching panel and keeps a single tab stop', async () => {
+			await load('/');
+			await page('document.querySelector("[role=tab]").focus()');
+			for (const [key, name] of [['ArrowLeft','providers'], ['ArrowRight','overview'], ['End','providers'], ['Home','overview'], ['ArrowRight','models']]) {
+				await press(key);
+				assert.deepEqual(await page(`(() => {
+					const tab = document.activeElement;
+					const panel = document.getElementById(tab.getAttribute('aria-controls'));
+					return [tab.dataset.tab, tab.getAttribute('aria-selected'), panel?.hidden, panel?.getAttribute('aria-labelledby') === tab.id,
+						[...document.querySelectorAll('[role=tab]')].filter(node => node.tabIndex === 0).map(node => node.dataset.tab)];
+				})()`), [name, 'true', false, true, [name]]);
+			}
+			assert.ok(await page(`['catalog-search','catalog-kind'].every(id => document.getElementById(id).labels[0]?.innerText.trim())`));
+		});
+		await test('one chart stop exposes minute totals by keyboard and pointer across live updates', async () => {
+			await load('/');
+			await until(() => page(`document.querySelector('#series-chart').getClientRects().length > 0`), 'initial chart');
+			const now = Date.now();
+			const t = Math.floor(now / 60000) * 60000;
+			const series = [{ t, tokens: 321, requests: 7, cost: 1.25 }, { t: t - 60000, tokens: 42, requests: 2, cost: 0.5 }];
+			const send = () => emit({ type: 'live', data: { ...live(), now, series } });
+			const readout = () => page(`document.querySelector('#series-readout').innerText`);
+			send();
+			await until(() => page(`document.querySelector('#series-readout')?.innerText.includes('321')`), 'latest minute');
+			await page(`document.querySelector('#series-chart').focus()`);
+			assert.ok(await page(`document.activeElement.matches('#series-chart[role=slider]') && ![...document.activeElement.querySelectorAll('*')].some(node => node.tabIndex >= 0)`));
+			await press('ArrowLeft');
+			assert.match(await readout(), /42.*2 次请求.*\$0\.50/);
+			assert.equal(await page(`document.activeElement.getAttribute('aria-valuetext')`), await readout());
+			series[1].tokens = 123;
+			send();
+			await until(async () => (await readout()).includes('123'), 'updated inspected minute');
+			await press('Home');
+			assert.equal(await page(`document.activeElement.getAttribute('aria-valuenow')`), '1');
+			await press('End');
+			assert.match(await readout(), /321.*7 次请求.*\$1\.25/);
+			await page(`document.querySelector('#series-chart .bar:nth-child(59)').dispatchEvent(new MouseEvent('mouseover', {bubbles:true}))`);
+			assert.match(await readout(), /123.*2 次请求/);
+		});
+		await test('secondary chart text stays legible and compact tabs fit a narrow window', async () => {
+			await load('/');
+			const size = window.getContentSize();
+			try {
+				window.setContentSize(360, 640);
+				await afterPaint();
+				assert.ok(await page(`(() => {
+					const luminance = color => color.match(/[0-9]+/g).slice(0,3).reduce((sum, channel, index) => {
+						const v = channel / 255;
+						return sum + [0.2126,0.7152,0.0722][index] * (v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4);
+					}, 0);
+					const foot = document.querySelector('.chart-foot');
+					const style = getComputedStyle(foot);
+					return parseFloat(style.fontSize) >= 12 && (luminance(style.color) + 0.05) / (luminance(getComputedStyle(foot.closest('.card')).backgroundColor) + 0.05) >= 4.5;
+				})()`));
+				for (const name of ['overview', 'models', 'agents', 'providers']) {
+					await click(`[data-tab="${name}"]`);
+					assert.ok(await page(`document.documentElement.scrollWidth <= innerWidth && document.querySelector('.tabs').scrollWidth <= innerWidth`), name);
+				}
+			} finally { window.setContentSize(...size); }
+		});
 		await test('viewer can browse models without entering credentials or sending writes', async () => {
 			readOnly = true;
 			try {
 				await load('/');
 				await until(() => disabled('#refresh-btn'), 'viewer permissions');
+				await click('[data-tab="agents"]');
+				assert.ok(await disabled('#cfg-batch'));
 				await click('[data-tab="providers"]');
 				assert.ok(await disabled('#pv-key'));
 				assert.ok(await disabled('#save-provider'));
@@ -155,6 +218,19 @@ async function run(BrowserWindow) {
 				assert.ok(await disabled('#hud-save-task'));
 				assert.equal(writes.length,0);
 			} finally { readOnly = false; }
+		});
+		await test('localized task settings submit the selected configuration values and runtime in milliseconds', async () => {
+			await load('/');
+			await click('[data-tab="agents"]');
+			await until(async () => await value('#cfg-percall') === 'off', 'task settings');
+			await select('#cfg-percall', 'eval');
+			await select('#cfg-maxeffort', 'xhigh');
+			await edit('#cfg-runtime', '120000');
+			await click('#save-task-cfg');
+			await until(() => writes.length === 1, 'task submission');
+			assert.deepEqual(writes[0], ['/api/settings', { values: {
+				'task.perCallModel': 'eval', 'task.maxEffort': 'xhigh', 'task.maxRuntimeMs': 120000,
+			} }]);
 		});
 		await test('provider credentials clear immediately on submission', async () => {
 			await load('/');
@@ -294,16 +370,28 @@ async function run(BrowserWindow) {
 		});
 		await test("HUD blocks override submission when its selected provider disappears", async () => {
 			await load("/hud.html");
+			window.setContentSize(300, 280);
+			await afterPaint();
+			assert.ok(await page(`document.body.classList.contains('simple') && document.querySelector('#hud').scrollWidth <= innerWidth && document.querySelector('#hud-close').getBoundingClientRect().right <= innerWidth`));
 			window.setContentSize(412, 280);
 			await click("#hud-simple");
 			await afterPaint();
 			assert.ok(await page(`document.querySelector('.brand-title').getBoundingClientRect().width > 0 &&
 				document.querySelector('#hud-conn').getBoundingClientRect().right <= document.querySelector('.hud-actions').getBoundingClientRect().left`), 'Title and connection status must fit before the controls');
+			assert.equal(await page(`document.querySelector('#m-tokens-sub').textContent`), '— 会话 · — 请求');
+			assert.ok(await page(`document.querySelector('#hud').scrollWidth <= innerWidth && document.querySelector('.hud-body').getBoundingClientRect().bottom <= innerHeight`));
 			await click("#hud-expand");
-			await click('[data-hud-tab="providers"]');
+			window.setContentSize(432, 620);
+			await afterPaint();
+			assert.ok(await page(`document.documentElement.scrollHeight <= innerHeight && document.querySelector('#hud-close').getBoundingClientRect().top >= 0 && document.querySelector('.session-detail').clientHeight > 0`));
+			await page(`document.querySelector('#hud-tabs [aria-selected="true"]').focus()`);
+			await press('End');
+			await press('ArrowLeft');
+			assert.ok(await page(`document.activeElement.id === 'tab-providers' && document.activeElement.getAttribute('aria-selected')==='true' && document.querySelectorAll('#hud-tabs [tabindex="0"]').length===1 && document.querySelector('#hud').scrollWidth <= innerWidth`));
 			await until(async () => await value("#hud-ov-provider") === "alpha", "HUD configured providers");
 			await edit("#hud-ov-id", "hud-id");
 			await edit("#hud-ov-context", "8192");
+			assert.ok(await page(`document.activeElement.id==='hud-ov-context' && document.querySelector('#hud-close').getBoundingClientRect().top >= 0 && document.documentElement.scrollHeight <= innerHeight`));
 			providers = [provider("beta")];
 			invalidate();
 			await until(() => disabled("#hud-ov-save"), "HUD submission disabling on provider removal");

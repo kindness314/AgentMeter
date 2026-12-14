@@ -1,7 +1,7 @@
 import { activityHistory, analyze, comparisonPeriod, decodeHistoryPage, decodePage, prepareHistory, range, report, summarizeHistory } from './analytics.js';
 import * as panel from './monitor-panel.js';
 import { defaults as watchDefaults, monthlyWatch, validatePolicy, watchSpan } from './budget.js';
-import { applyPrices, inclusiveInput, priceBook, supportsRates } from './pricing.js';
+import { applyPrices, equivalentSummary, inclusiveInput, priceBook, supportsRates } from './pricing.js';
 import { healthReport, liveSection, restorePreferences, setupControls, setupDashboard, showLive, syncPreferences } from './monitor-controls.js';
 import { scenarioView } from './scenario-panel.js';
 import { openDigests } from './digest-panel.js';
@@ -12,6 +12,8 @@ const { el, button, display, tools, dimensions, options } = panel;
 const byId = id => document.getElementById(id);
 const content = byId('content');
 const preset = byId('preset');
+const periodButtons = document.querySelectorAll('.periods [data-period]');
+let selectedPeriod = 'all';
 const search = byId('search');
 const filters = byId('filters');
 const sessionDialog = byId('session-dialog');
@@ -28,6 +30,7 @@ const defaults = () => ({ filters: {}, search: '', groupBy: 'tool', bucket: 'day
 let query = defaults();
 let page = 'overview';
 let showExited = false;
+let showRecords = false;
 let rows = [];
 const availableTools = new Set();
 let history = prepareHistory(rows);
@@ -50,7 +53,7 @@ function applyEvents(events, batch) {
 	if (events.append) history.append(batch);
 	else {
 		rows = batch;
-		history = prepareHistory(rows,snapshot?.uncertain);
+		history = prepareHistory(rows,snapshot?.uncertain,snapshot?.occupied);
 	}
 	lastScope = undefined;
 	filterValues = null;
@@ -70,6 +73,24 @@ const loadBackups = setupControls(runAction, notify);
 try { await restorePreferences(); }
 catch { notify('无法恢复本地设置，已保留恢复文件。'); }
 let simulating = false;
+let latestPrices = false;
+const equivalents = new WeakMap();
+function selectedUsage(metadata) {
+	const usage = [];
+	history.visitUsage({...metadata, comparisonRange:null}, row => usage.push(row));
+	return usage;
+}
+function equivalentCosts(result) {
+	let summary = equivalents.get(result);
+	if (!summary || summary.latest !== latestPrices) {
+		summary = { latest: latestPrices, values: equivalentSummary(selectedUsage(result.metadata), book, latestPrices) };
+		equivalents.set(result, summary);
+	}
+	return panel.equivalentCosts(summary.values, latestPrices, latest => {
+		latestPrices = latest;
+		render();
+	}, quoteStatus);
+}
 const dashboard = setupDashboard(() => { savePreferences(); render(); });
 function showBudgetNotice() {
 	return page === 'overview' && dashboard.items.includes('budget') && policy !== watchDefaults && !query.compare;
@@ -87,25 +108,25 @@ function dateText(ms) {
 let rollingNow = Date.now();
 function period() {
 	if (page === 'budget') return watchSpan();
-	if (preset.value === '24h') return range('24h', rollingNow);
-	if (preset.value !== 'custom') return range(preset.value);
+	if (selectedPeriod === '24h') return range('24h', rollingNow);
+	if (selectedPeriod !== 'custom') return range(selectedPeriod);
 	const from = new Date(`${byId('from').value}T00:00:00`);
 	const end = new Date(`${byId('to').value}T00:00:00`);
 	const to = end.setDate(end.getDate() + 1);
 	return from < to ? { from: from.getTime(), to } : null;
 }
 function isCurrentWindow(span) {
-	if (preset.value === '24h') return true;
+	if (selectedPeriod === '24h') return true;
 	const now = Date.now();
 	return span.from <= now && now < span.to;
 }
 function eventRanges(span) {
 	if (!span) return null;
 	if (page === 'budget') return [span];
-	if (preset.value === 'all') return undefined;
-	const comparison = comparisonPeriod(span.from, span.to, query.compare, preset.value);
+	if (selectedPeriod === 'all') return undefined;
+	const comparison = comparisonPeriod(span.from, span.to, query.compare, selectedPeriod);
 	// The query moves with the clock, but the worker cursor can span entire hours.
-	if (preset.value === '24h') {
+	if (selectedPeriod === '24h') {
 		const hour = 3600000;
 		const cover = ({from,to}) => ({from:Math.floor(from/hour)*hour, to:Math.ceil(to/hour)*hour});
 		if (comparison) return [cover(span),cover(comparison)];
@@ -119,7 +140,7 @@ function eventRanges(span) {
 	return [span];
 }
 function setPeriod(value) {
-	preset.value = value;
+	selectedPeriod = value;
 	byId('dates').hidden = value !== 'custom';
 	if (value === 'all') query.compare = '';
 	if (value === 'custom' && !byId('from').value) {
@@ -166,6 +187,8 @@ function syncToolChoices() {
 	select.value = selected;
 }
 function syncQuery() {
+	for (const item of periodButtons) item.setAttribute('aria-pressed', String(item.dataset.period === selectedPeriod));
+	preset.value = extraPeriods.has(selectedPeriod) ? selectedPeriod : '';
 	fillFilters();
 	syncToolChoices();
 	const selection = byId('selection');
@@ -210,13 +233,24 @@ function reset(tool = '') {
 	filters.hidden = true;
 	previousGroup = null;
 	byId('dates').hidden = true;
-	preset.value = 'all';
+	selectedPeriod = 'all';
 }
 function clearFilters() {
 	localStorage.setItem('monitorPeriod', 'all');
 	savePreferences();
 	reset();
 	changed();
+}
+function syncVisibility() {
+	const firstRun = page === 'overview' && snapshot?.count === 0 && !snapshot.progress;
+	byId('query').hidden = firstRun || page === 'settings' || page === 'budget' || !!snapshot?.progress;
+	byId('detail').hidden = !byId('detail').textContent || (firstRun && document.body.dataset.state === 'empty');
+}
+function showSources() {
+	navigate('settings');
+	const tool = byId('source-tool');
+	tool.scrollIntoView({block: 'center'});
+	tool.focus({preventScroll:true});
 }
 function navigate(next, keepGroups = false) {
 	page = next;
@@ -229,6 +263,7 @@ function navigate(next, keepGroups = false) {
 	if (page !== 'sessions') {
 		previousGroup = null;
 		showExited = false;
+		showRecords = false;
 	}
 	byId('settings').hidden = page !== 'settings';
 	showLive(snapshot?.live, page === 'overview');
@@ -237,13 +272,14 @@ function navigate(next, keepGroups = false) {
 		void loadBackups();
 	}
 	content.hidden = page === 'settings';
-	byId('query').hidden = content.hidden || page === 'budget' || !!snapshot?.progress;
+	syncVisibility();
 	panel.resetPages(keepGroups);
 	syncQuery();
 	render();
 	window.scrollTo(0, 0);
 }
 function drill(filters) {
+	showRecords = true;
 	previousGroup = { filters: query.filters, origin: page, scroll: window.scrollY };
 	query.filters = { ...query.filters, ...filters };
 	navigate('sessions', true);
@@ -252,7 +288,7 @@ function openSession(target) {
 	const same = row => row.tool === target.tool && row.instance === target.instance && row.session === target.session;
 	const matched = result.sessions.find(same);
 	const source = rows;
-	const all = preset.value === 'all' && !query.search && !Object.keys(query.filters).length;
+	const all = selectedPeriod === 'all' && !query.search && !Object.keys(query.filters).length;
 	function show(row, events, expand) {
 		byId('session-body').replaceChildren(panel.sessionDetails(row, events, expand));
 		sessionDialog.scrollTop = 0;
@@ -275,47 +311,32 @@ function openSession(target) {
 				button.disabled = false;
 			}
 		} else records = source.filter(same);
-		const full = analyze(prepareHistory(records,snapshot?.uncertain));
+		const full = analyze(prepareHistory(records,snapshot?.uncertain,snapshot?.occupied));
 		show(full.sessions[0], full.events);
 	}
 	show(matched, result.events.filter(same), all ? null : expand);
 	sessionDialog.showModal();
 }
 function rangeLabel({from, to}) {
-	if (preset.value === '24h') {
+	if (selectedPeriod === '24h') {
 		const clock = ms => new Date(ms).toTimeString().slice(0,5);
 		return `近 24 小时 · ${dateText(from).slice(5)} ${clock(from)} 至 ${dateText(to-1).slice(5)} ${clock(to-1)}`;
 	}
-	if (preset.value === 'all') return '全部历史';
+	if (selectedPeriod === 'all') return '全部历史';
 	const start = dateText(from), end = dateText(to - 1);
-	if (preset.value === 'today') return `今天 · ${start}`;
-	if (preset.value === 'yesterday') return `昨天 · ${start}`;
+	if (selectedPeriod === 'today') return `今天 · ${start}`;
+	if (selectedPeriod === 'yesterday') return `昨天 · ${start}`;
 	return start === end ? start : `${start} 至 ${end}`;
 }
 function scopeLine(metadata) {
 	const compare = el('select');
 	compare.id = 'compare';
 	options(compare, { '': '不对比', previous: '环比', year: '同比' }, query.compare);
-	compare.disabled = preset.value === 'all';
+	compare.disabled = selectedPeriod === 'all';
 	compare.title = compare.disabled ? '请选择有限的日期范围后再对比' : '选择对比区间';
 	compare.onchange = () => { query.compare = compare.value; changed(); };
 	const scope = el('div', 'heading scope');
 	if (page !== 'overview') scope.append(el('p', 'muted', `${rangeLabel(metadata)} · ${metadata.timeZone}`));
-	if (page === 'overview') {
-		const periods = el('div', 'periods');
-		periods.setAttribute('role', 'group');
-		periods.setAttribute('aria-label', '快速选择时间范围');
-		for (const [key,label] of Object.entries({today:'今天','24h':'近 24 小时','7d':'近 7 天',month:'本月',all:'全部'})) {
-			const item = button(label, () => choosePeriod(key), '');
-			item.dataset.period = key;
-			item.setAttribute('aria-pressed', String(preset.value === key));
-			periods.append(item);
-		}
-		scope.prepend(periods);
-		const edit = button('自定义概览', dashboard.edit, '');
-		edit.id = 'edit-dashboard';
-		scope.append(edit);
-	}
 	if (page === 'stats') {
 		const toggle = button(simulating ? '返回费用分析' : '成本模拟与订阅回本', () => { simulating = !simulating; render(); }, '');
 		toggle.id = 'toggle-scenarios';
@@ -349,21 +370,16 @@ function reportActions() {
 	copy.id = 'copy';
 	save.id = 'save';
 	const line = el('div', 'heading report', el('h2', '', '用量报告'));
-	for (const [key, text] of Object.entries({ today: '日报', week: '周报', month: '月报', custom: '自定义' })) {
-		const item = button(text, () => setPeriod(key), '');
-		item.dataset.report = key;
-		item.setAttribute('aria-pressed', String(key === preset.value));
-		line.append(item);
-	}
 	const archive = button('自动报告', () => openDigests(runAction), '');
 	archive.id = 'open-digests';
 	line.append(el('label', '', '格式', select), copy, save, archive);
 	return line;
 }
-function openFailedSessions() {
-	setFilter('status','failed');
+function openSessions(status) {
+	setFilter('status',status);
 	navigate('sessions');
 }
+function openFailedSessions() { openSessions('failed'); }
 function render() {
 	clearTimeout(searchTimer);
 	query.search = search.value.trim();
@@ -383,6 +399,18 @@ function render() {
 		}
 		content.replaceChildren(el('div','heading',el('h2','',label),el('span','muted',`${done} / ${total} 个文件`)),
 			bar,metrics,el('p','muted','统计随导入更新。扫描结束后自动显示完整明细。'));
+		return;
+	}
+	if (page === 'overview' && !snapshot.count) {
+		if (view !== 'first-run') {
+			const start = button('查看数据源并添加目录', showSources, 'primary');
+			start.id = 'source-start';
+			content.replaceChildren(el('div','first-run',el('h2','','还没有用量记录'),
+				el('p','muted','在常用工具中完成一次对话，AgentMeter 会自动读取本机日志。'),
+				el('p','muted','如果日志放在其他位置，请选择工具并添加对应的会话目录。'), start));
+			view = 'first-run';
+			content.setAttribute('aria-busy','false');
+		}
 		return;
 	}
 	const span = period();
@@ -405,14 +433,14 @@ function render() {
 	const summary = page === 'overview' || page === 'stats' || page === 'reports';
 	const activity = page === 'activity';
 	const currentWindow = isCurrentWindow(span);
-	const scope = JSON.stringify([span, preset.value, query, activity, currentWindow]);
+	const scope = JSON.stringify([span, selectedPeriod, query, activity, currentWindow]);
 	// Reuse an open drilldown's aggregates until the selection or the data changes.
 	if (budget) {
 		result = { metadata: span, watch };
 		lastScope = 'budget';
 	} else if (!result || scope !== lastScope || (!activity && !summary && !result.events)) {
 		const read = activity ? activityHistory : summary ? summarizeHistory : analyze;
-		result = read(history, { ...span, ...query, preset: preset.value, currentWindow });
+		result = read(history, { ...span, ...query, preset: selectedPeriod, currentWindow });
 		lastScope = scope;
 	}
 	const parts = [];
@@ -425,33 +453,35 @@ function render() {
 		const spanText = rangeLabel(span);
 		parts.push(panel.activityView(result, spanText));
 	} else if (page === 'stats' && simulating) {
-		const usage = [];
-		history.visitUsage({...metadata, comparisonRange:null}, row => usage.push(row));
-		parts.push(scopeLine(metadata), scenarioView(usage, rules, () => {
+		parts.push(scopeLine(metadata), scenarioView(selectedUsage(metadata), rules, () => {
 			navigate('settings');
 			byId('add-rate').scrollIntoView({block:'center'});
 		}));
 	} else if (summary) {
-		parts.push(scopeLine(metadata));
+		if (page !== 'overview' || selectedPeriod !== 'all') parts.push(scopeLine(metadata));
 		const costs = () => panel.breakdown(result, value => { setFilter('pricing', value); changed(); }, drill, editRate);
 		const trend = () => panel.trend(result, value => { query.bucket = value; changed(); });
 		const groups = () => panel.groups(result, page !== 'overview', value => { query.groupBy = value; changed(); }, drill);
 		const counts = () => el('section', 'usage-summary',
 			el('div', 'line range-title', el('h2', '', rangeLabel(metadata)), el('span', 'muted', `${query.filters.tool ? panel.display('tool',query.filters.tool) : '全部工具'} · ${metadata.timeZone}`)),
-			panel.summary(totals,page === 'overview' && query.filters.status !== 'exited',page === 'overview' ? () => navigate('stats') : null),
+			panel.summary(totals,page === 'overview' && currentWindow && !query.filters.status && !query.search
+				? () => navigate('sessions') : null,page === 'overview' ? () => navigate('stats') : null),
 			panel.countLine(totals, eventCount));
 		if (page === 'overview') {
 			if (query.compare) parts.push(panel.comparison(result));
 			const widgets = {
 				live: () => liveSection, summary: counts, costs, trend, groups,
-				activity: () => el('div', 'line activity', `运行中 ${totals.active}`, panel.failedSessions(totals.failed,openFailedSessions),
-					button('会话状态', () => navigate('sessions')), button('错误记录', () => navigate('errors')), button('用量热力图', () => navigate('activity'))),
+				activity: () => el('div', 'line activity',
+					totals.waiting ? button(`待处理 ${totals.waiting}`, () => openSessions('waiting'), 'link warning') : '',
+					totals.unverified ? button(`待核实 ${totals.unverified}`, () => openSessions('unverified')) : '',
+					panel.failedSessions(totals.failed,openFailedSessions), el('span','muted',`运行中 ${totals.active}`),
+					button('会话明细', () => navigate('sessions')), button('错误记录', () => navigate('errors'))),
 				budget: () => overviewAlerts ? panel.budgetNotice(watch, () => navigate('budget'))
 					: el('div','line month-notice',button('本月预算', () => navigate('budget'))),
 			};
 			let actions;
 			for (const key of dashboard.items) {
-				if (!eventCount && ['activity','groups','trend'].includes(key)) continue;
+				if (!eventCount && (key === 'trend' || (!totals.active && ['activity','groups'].includes(key)))) continue;
 				const section = widgets[key]();
 				if (key === 'activity' || key === 'budget') {
 					if (!actions) parts.push(actions = el('div','overview-actions'));
@@ -470,21 +500,22 @@ function render() {
 			if (page === 'stats' && result.comparison) parts.push(panel.changeView(history, result));
 			if (page === 'stats' && query.groupBy === 'project' && totals.count) parts.push(panel.projectView(result, drill));
 			parts.push(costs());
-			if (page === 'stats') parts.push(groups(), trend());
+			if (page === 'stats') parts.push(equivalentCosts(result), groups(), trend());
 			else parts.push(trend(), groups());
 		}
 	} else if (page === 'sessions') {
-		parts.push(panel.sessions(result, openSession, showExited, openFailedSessions, () => {
-			showExited = !showExited;
+		parts.push(panel.sessions(result, openSession, showExited, showRecords, openFailedSessions, mode => {
+			if (mode === 'records') { showRecords = !showRecords; showExited = false; }
+			else showExited = !showExited;
 			panel.resetPages(true);
 			render();
 		}));
 	} else if (page === 'errors') parts.push(panel.errors(result, openSession, openFailedSessions));
 	else if (page === 'evaluation') parts.push(panel.evaluation(result, () => navigate('sessions')));
-	if (!budget && !eventCount) {
+	if (!budget && !eventCount && !(totals?.active && (page === 'overview' || page === 'sessions'))) {
 		const empty = activity ? '没有符合条件的用量记录。' : '没有符合条件的事件。';
 		parts.push(el('div', 'empty', snapshot.count ? empty : '本机历史库中暂无事件。',
-			snapshot.count ? button('清除筛选', clearFilters) : button('查看数据源', () => navigate('settings'))));
+			snapshot.count ? button('清除筛选', clearFilters) : button('查看数据源', showSources)));
 	}
 	const focus = content.contains(document.activeElement) && document.activeElement.id;
 	content.replaceChildren(...parts);
@@ -499,7 +530,7 @@ function notify(message) {
 	noticeTimer = setTimeout(() => { byId('notice').textContent = ''; }, 3500);
 }
 function updateBusy() {
-	for (const control of document.querySelectorAll('#settings button, #backup-dialog button, #save-layout, #save, #copy')) {
+	for (const control of document.querySelectorAll('#settings button, #backup-dialog button, #hud-switch, #save-layout, #save, #copy')) {
 		control.disabled = busy || (control.id === 'update-prices' && updatingPrices);
 	}
 }
@@ -534,7 +565,7 @@ function showStatus(status) {
 	const detail = byId('detail');
 	detail.hidden = !text;
 	detail.replaceChildren(text);
-	if (status === 'empty' || status === 'failed') detail.append(button('查看数据源', () => navigate('settings')));
+	if (status === 'empty' || status === 'failed') detail.append(button('查看数据源', showSources));
 	if (status === 'retry') detail.append(button('立即重试', refresh));
 }
 async function refresh() {
@@ -546,7 +577,7 @@ async function refresh() {
 		let next, events, requestedRange, batch;
 		try {
 			next = await monitor.snapshot();
-			if (preset.value === '24h' && (next.revision !== revision || next.live?.day !== snapshot?.live?.day ||
+			if (selectedPeriod === '24h' && (next.revision !== revision || next.live?.day !== snapshot?.live?.day ||
 				Math.floor(Date.now()/60000) !== Math.floor(rollingNow/60000))) rollingNow = Date.now();
 			if (visible && next.status !== 'stopped' && !next.progress && page !== 'settings') {
 				const ranges = eventRanges(period());
@@ -573,15 +604,14 @@ async function refresh() {
 			if (toggle.getAttribute('aria-checked') !== checked) toggle.setAttribute('aria-checked', checked);
 		}
 		byId('hud-switch').setAttribute('aria-checked', String(next.hud));
-		const healthChanged = JSON.stringify(next.uncertain) !== JSON.stringify(snapshot?.uncertain);
+		const healthChanged = JSON.stringify(next.uncertain) !== JSON.stringify(snapshot?.uncertain)
+			|| JSON.stringify(next.occupied) !== JSON.stringify(snapshot?.occupied);
 		snapshot = next;
 		if (healthChanged) {
-			history = prepareHistory(rows,next.uncertain);
+			history = prepareHistory(rows,next.uncertain,next.occupied);
 			lastScope = undefined;
 		}
-		const controls = byId('query');
-		const hidden = page === 'settings' || page === 'budget' || !!next.progress;
-		if (controls.hidden !== hidden) controls.hidden = hidden;
+		syncVisibility();
 		if (next.progress) {
 			if (page !== 'settings') render();
 			return;
@@ -603,6 +633,10 @@ async function refresh() {
 			revision = next.revision;
 		}
 		if (page === 'settings') return;
+		if (page === 'overview' && !next.count) {
+			if (view !== 'first-run') render();
+			return;
+		}
 		if (!span) {
 			if (view !== 'invalid') render();
 			return;
@@ -696,23 +730,55 @@ let catalog = await monitor.catalog();
 let rules = [], book = new Map(), editing;
 const autoPrices = byId('auto-prices');
 const priceStatus = byId('price-status');
+const quoteStatus = el('p','muted');
+quoteStatus.setAttribute('role','status');
 let priceTimer;
 function showCatalog(error = '') {
-	const status = catalog ? `models.dev · ${catalog.count.toLocaleString('zh-CN')} 项报价 · 上次更新 ${panel.time(catalog.updated)}`
-		: catalog === false ? '价格缓存无法读取，请重新下载。' : '尚未下载公开单价';
-	priceStatus.textContent = error ? `${error}　${status}` : status;
-	priceStatus.classList.toggle('warning',!!error || catalog === false);
+	const warnings = error ? [error] : [];
+	const sources = [];
+	if (catalog) {
+		let conflicts = 0, checked = 0, withdrawn = 0;
+		for (const key in catalog.prices) {
+			const current = catalog.prices[key].at(-1);
+			if (!current.official && catalog.prices[key].at(-2)?.official) withdrawn++;
+			if (!current.rule) continue;
+			if (current.conflict) conflicts++;
+			if (current.official && current.checked) checked = Math.max(checked,current.checked);
+		}
+		sources.push(`公开报价 ${catalog.count.toLocaleString('zh-CN')} 项 · 上次更新 ${panel.time(catalog.updated)}`);
+		const providers = {openai:'OpenAI', anthropic:'Anthropic', google:'Google', deepseek:'DeepSeek'};
+		const success = [], failed = [];
+		for (const [key, count] of Object.entries(catalog.officialStatus ?? {})) {
+			if (count) success.push(`${providers[key]} ${count} 项`);
+			else failed.push(providers[key]);
+		}
+		if (success.length) sources.push(`官方报价 ${success.join('、')}`);
+		else if (!checked && !failed.length) warnings.push('尚无官方报价，请在设置中更新公开单价。');
+		if (checked) sources.push(`官方最近核对 ${panel.time(checked)}`);
+		if (catalog.officialStatus && catalog.referenceUpdated !== catalog.updated) warnings.push('models.dev 更新失败，仅使用可用报价。');
+		else sources.push('补充来源 models.dev');
+		if (failed.length) warnings.push(`${failed.join('、')} 官方报价下载失败，请在设置中重试。`);
+		if (conflicts) warnings.push(`${conflicts} 项报价冲突，优先采用官方价。`);
+		if (withdrawn) warnings.push(`${withdrawn} 项已无法核对官方价，旧价仅用于历史时段。`);
+	} else if (catalog === false) warnings.push('价格缓存无法读取，请重新下载。');
+	else sources.push('尚未下载公开单价，可在设置中立即更新。');
+	for (const status of [priceStatus,quoteStatus]) {
+		status.textContent = sources.join(' · ');
+		if (warnings.length) status.append(el('span','warning',warnings.join(' ')));
+	}
 }
 function schedulePrices(failed = false) {
 	clearTimeout(priceTimer);
 	if (!autoPrices.checked || updatingPrices) return;
-	const due = (catalog?.updated ?? 0) + 86400000;
-	priceTimer = setTimeout(updatePrices,failed ? 3600000 : Math.max(0,due-Date.now()));
+	const partial = catalog?.officialStatus && (catalog.referenceUpdated !== catalog.updated || Object.values(catalog.officialStatus).includes(0));
+	const interval = partial ? 3600000 : 86400000;
+	const age = Math.max(0,Date.now() - (catalog?.updated ?? 0));
+	priceTimer = setTimeout(updatePrices,failed ? 3600000 : Math.max(0,interval-age));
 }
 async function updatePrices() {
 	if (updatingPrices) return;
 	updatingPrices = true;
-	priceStatus.textContent = '正在下载 models.dev 价目表…';
+	priceStatus.textContent = quoteStatus.textContent = '正在下载官方报价和 models.dev 价目表…';
 	byId('update-prices').disabled = true;
 	const response = await monitor.updateCatalog().catch(() => false);
 	updatingPrices = false;
@@ -727,7 +793,7 @@ async function updatePrices() {
 	schedulePrices(!response);
 }
 byId('update-prices').onclick = updatePrices;
-autoPrices.checked = localStorage.getItem('monitorAutoPrices') === '1';
+autoPrices.checked = localStorage.getItem('monitorAutoPrices') !== '0';
 autoPrices.onchange = () => {
 	localStorage.setItem('monitorAutoPrices',autoPrices.checked ? '1' : '0');
 	schedulePrices();
@@ -802,7 +868,7 @@ function reprice() {
 	void monitor.configureBudget(policy, rules);
 	applyPrices(rows, book);
 	watch = null;
-	history = prepareHistory(rows,snapshot?.uncertain);
+	history = prepareHistory(rows,snapshot?.uncertain,snapshot?.occupied);
 	lastScope = undefined;
 	filterValues = null;
 	syncQuery();
@@ -858,14 +924,17 @@ for (const [key, title] of Object.entries(dimensions)) {
 	filters.append(el('label', '', title, select));
 }
 for (const tab of document.querySelectorAll('[data-tab]')) tab.onclick = () => navigate(tab.dataset.tab);
-byId('status').onclick = () => navigate('settings');
+byId('status').onclick = showSources;
+byId('edit-dashboard').onclick = dashboard.edit;
 byId('filter-tool').onchange = event => { setFilter('tool', event.target.value); changed(); };
 byId('filter-toggle').onclick = () => { filters.hidden = !filters.hidden; syncQuery(); };
 byId('reset').onclick = clearFilters;
+const extraPeriods = new Set(Array.from(preset.options, option => option.value));
+for (const item of periodButtons) item.onclick = () => choosePeriod(item.dataset.period);
 const savedPeriod = localStorage.getItem('monitorPeriod');
-if (savedPeriod && savedPeriod !== 'custom' && Array.from(preset.options).some(option => option.value === savedPeriod)) {
-	setPeriod(savedPeriod);
-}
+const canRestore = savedPeriod && savedPeriod !== 'custom' && (extraPeriods.has(savedPeriod) ||
+	Array.from(periodButtons).some(item => item.dataset.period === savedPeriod));
+setPeriod(canRestore ? savedPeriod : 'all');
 function choosePeriod(value) {
 	localStorage.setItem('monitorPeriod', value === 'custom' ? 'all' : value);
 	savePreferences();
@@ -920,18 +989,16 @@ byId('rebuild').onclick = () => runAction(async () => {
 for (const [name, toggle] of [['hud', monitor.toggleHud], ['quick', monitor.toggleQuick]]) {
 	const node = byId(`toggle-${name}`);
 	node.onclick = () => runAction(async () => {
-		node.setAttribute('aria-checked', String(await toggle()));
+		const checked = String(await toggle());
+		node.setAttribute('aria-checked', checked);
+		if (name === 'hud') byId('hud-switch').setAttribute('aria-checked', checked);
 		await refresh();
 	});
 }
 byId('hud-switch').onclick = byId('toggle-hud').onclick;
-monitor.onFilter(tool => {
-	byId('dashboard-dialog').close();
+function openShortcut(tool) {
 	byId('digest-dialog').close();
 	byId('backup-dialog').close();
-	byId('layout-dialog').close();
-	budgetDialog.close();
-	rateDialog.close();
 	byId('event-dialog').close();
 	byId('day-dialog').close();
 	sessionDialog.close();
@@ -956,11 +1023,38 @@ monitor.onFilter(tool => {
 		void refresh();
 		return;
 	}
-	const sessions = tool === 'sessions', rolling = tool === '24h';
-	reset(sessions || rolling ? '' : tool);
+	const rolling = tool === '24h';
+	reset(rolling ? '' : tool);
 	setPeriod(rolling ? '24h' : 'today');
-	navigate(sessions ? 'sessions' : rolling ? 'overview' : 'stats');
+	navigate(rolling ? 'overview' : 'stats');
 	void refresh();
+}
+const editors = [byId('dashboard-dialog'), byId('layout-dialog'), budgetDialog, rateDialog];
+monitor.onFilter(tool => {
+	const editor = editors.find(dialog => dialog.open);
+	if (!editor) return openShortcut(tool);
+	// Leave the form intact. Only the most recent shortcut is still relevant.
+	const heading = editor.querySelector('.heading');
+	const existing = editor.querySelector('.pending-link');
+	if (existing) {
+		existing.dataset.target = tool;
+		return;
+	}
+	const stay = button('留在当前页', () => {
+		editor.removeEventListener('close', follow);
+		message.remove();
+	});
+	stay.type = 'button';
+	const message = el('div', 'pending-link line', '保存或取消编辑后，将打开刚选择的页面。', stay);
+	message.dataset.target = tool;
+	message.setAttribute('role', 'status');
+	heading.after(message);
+	message.scrollIntoView({block:'nearest'});
+	function follow() {
+		message.remove();
+		openShortcut(message.dataset.target);
+	}
+	editor.addEventListener('close', follow, {once:true});
 });
 monitor.onChange(() => { void refresh(); });
 monitor.onVisibility(next => {

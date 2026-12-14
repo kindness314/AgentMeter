@@ -19,7 +19,7 @@ const left = { x: -1280, y: -200, width: 1280, height: 720 };
 const primary = { x: 0, y: 40, width: 1920, height: 1040 };
 const size = { width: 320, height: 360 };
 
-const { validateLayout, displayState, confinedPoint, dropdownBounds } = require('./monitor-hud.cjs');
+const { validateLayout, displayState, confinedPoint, dropdownBounds, taskbarBounds } = require('./monitor-hud.cjs');
 const screens = [{id:1,workArea:primary},{id:2,workArea:left}];
 test('layout accepts ordered subsets and rejects unusable or unavailable settings', () => {
 	const layout = {metrics:['rate','total'],fontSize:16,opacity:50,locked:true,display:2};
@@ -35,7 +35,29 @@ test('single-line HUD mode can be selected without accepting invalid size indexe
 	const layout = {metrics:['total'],fontSize:13,opacity:100,locked:false,display:1};
 	expect(validateLayout({...layout,mode:3},screens).mode).toBe(3);
 	expect(validateLayout({...layout,mode:4},screens).mode).toBe(4);
-	for (const mode of [5,-1,'3',1.5,null]) expect(() => validateLayout({...layout,mode},screens)).toThrow();
+	expect(validateLayout({...layout,mode:5,taskbarX:0},screens).taskbarX).toBe(0);
+	for (const mode of [6,-1,'3',1.5,null]) expect(() => validateLayout({...layout,mode},screens)).toThrow();
+	for (const taskbarX of [-0.1,1.1,'0',NaN,null]) expect(() => validateLayout({...layout,mode:5,taskbarX},screens)).toThrow();
+});
+
+test('taskbar trigger stays in the reserved strip and the drawer fits above it on either edge', () => {
+	const screen = {bounds:{...left,height:768},workArea:left};
+	const start = taskbarBounds(screen,0), end = taskbarBounds(screen,1);
+	expect(start.bar.x).toBe(left.x);
+	expect(start.drawer.x).toBe(left.x);
+	expect(end.bar.x+end.bar.width).toBe(0);
+	expect(end.drawer.x+end.drawer.width).toBe(0);
+	for (const {bar,drawer} of [start,end,taskbarBounds(screen,0.5)]) {
+		expect(bar.y).toBeGreaterThanOrEqual(520);
+		expect(bar.y+bar.height).toBeLessThanOrEqual(568);
+		expect(drawer.y+drawer.height).toBeLessThanOrEqual(520);
+		expect(drawer.y).toBeGreaterThanOrEqual(left.y);
+		expect(drawer.x).toBeLessThanOrEqual(bar.x);
+		expect(drawer.x+drawer.width).toBeGreaterThanOrEqual(bar.x+bar.width);
+	}
+	const hidden = taskbarBounds({bounds:left,workArea:left},0.5);
+	expect(hidden.bar.y+hidden.bar.height).toBeLessThan(520);
+	expect(hidden.drawer.y+hidden.drawer.height).toBeLessThanOrEqual(hidden.bar.y);
 });
 
 test('dropdown keeps its bar inside the panel and avoids the taskbar on offset displays', () => {

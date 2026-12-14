@@ -17,14 +17,13 @@ $runtime = @(
     'vk_swiftshader_icd.json', 'vulkan-1.dll'
 )
 $desktop = @('monitor.cjs', 'monitor-app.cjs', 'monitor-botheart.cjs', 'monitor-lifetime.cjs', 'monitor-preload.cjs',
-    'monitor-hud.cjs', 'monitor-hud-preload.cjs', 'monitor-glass.cjs', 'glass-material.cjs', 'monitor-watch.cjs', 'monitor-prices.cjs')
+    'monitor-hud.cjs', 'monitor-hud-preload.cjs', 'monitor-glass.cjs', 'glass-material.cjs', 'monitor-watch.cjs', 'monitor-prices.mjs', 'official-prices.mjs')
 $web = @('monitor.html', 'monitor.css', 'monitor.js', 'analytics.js', 'monitor-panel.js', 'pricing.js', 'budget.js', 'amount.js', 'insights.js',
     'monitor-controls.js', 'monitor-hud.html', 'monitor-hud.css', 'monitor-hud.js',
     'scenarios.js', 'scenario-panel.js', 'session-flow.js', 'session-flow.css', 'digest-panel.js', 'token-format.js')
 Push-Location -LiteralPath $root
 try {
-    & bun run build:monitor-worker
-    if ($LASTEXITCODE -ne 0) { throw 'Worker build failed' }
+    if ((Test-Path -LiteralPath $archive) -or (Test-Path -LiteralPath "$archive.sha256")) { throw "Release already exists: $archive" }
     foreach ($dir in @("$app\.tmp", "$app\desktop", "$app\web", "$payload\locales")) {
         [void][IO.Directory]::CreateDirectory($dir)
     }
@@ -46,7 +45,8 @@ try {
     Copy-Item "$dist\locales\*.pak" "$payload\locales"
     foreach ($file in $desktop) { Copy-Item -LiteralPath "$root\desktop\$file" "$app\desktop" }
     foreach ($file in $web) { Copy-Item -LiteralPath "$root\web\$file" "$app\web" }
-    Copy-Item -LiteralPath "$root\.tmp\monitor-worker.exe" "$app\.tmp"
+    & bun build src/monitor/worker.ts --compile --no-compile-autoload-dotenv --no-compile-autoload-bunfig --outfile "$app\.tmp\monitor-worker.exe"
+    if ($LASTEXITCODE -ne 0) { throw 'Worker build failed' }
     @{ name = 'agentmeter'; productName = 'AgentMeter'; version = $version; main = 'desktop/monitor.cjs'; type = 'module' } |
         ConvertTo-Json | Set-Content -LiteralPath "$app\package.json" -Encoding ASCII
     $hashes = @{}
@@ -57,7 +57,7 @@ try {
     Copy-Item -LiteralPath "$PSScriptRoot\monitor-install.ps1" $stage
     Copy-Item -LiteralPath "$PSScriptRoot\monitor-install.cmd" "$stage\Install.cmd"
     [IO.Compression.ZipFile]::CreateFromDirectory($stage, "$stage.zip", [IO.Compression.CompressionLevel]::Optimal, $false)
-    Move-Item -LiteralPath "$stage.zip" -Destination $archive -Force
+    Move-Item -LiteralPath "$stage.zip" -Destination $archive
     $hash = (Get-FileHash -LiteralPath $archive).Hash
     "$hash  $([IO.Path]::GetFileName($archive))" | Set-Content -LiteralPath "$archive.sha256" -Encoding ASCII
     Write-Output $archive

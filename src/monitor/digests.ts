@@ -6,7 +6,7 @@ import { Amount } from '../../web/amount.js';
 import { range } from '../../web/analytics.js';
 import { applyPrices, type priceBook, supportsRates } from '../../web/pricing.js';
 import type { HistoryRow } from './history';
-import { failedUsage } from './attempts';
+import { attempts, failedUsage } from './attempts';
 
 export type DigestCost = { currency: string; amountType: 'actual' | 'estimated' | 'local' | 'subscription'; amount: number };
 export type DigestStats = {
@@ -20,12 +20,12 @@ export type Digest = DigestStats & {
 
 type Book = ReturnType<typeof priceBook>;
 type Row = Pick<HistoryRow, 'failedUsage' | 'time' | 'kind' | 'tool' | 'total' | 'model' | 'provider' | 'input' | 'output' |
-	'cacheRead' | 'cacheWrite' | 'amount' | 'amountType' | 'currency'>;
+	'cacheRead' | 'cacheWrite' | 'cacheWriteLong' | 'amount' | 'amountType' | 'currency'>;
 type Target = { source: string; file: string; size: number | undefined; stamp: string | undefined };
 type Version = { revision: number; count: number };
 type Tail = { tail: number; latest: number | null };
 type Archive = Version & Tail & {
-	format: 1 | 2 | 3; source: string; prices: string; day: number; reports: Digest[];
+	format: 1 | 2 | 3 | 4; source: string; prices: string; day: number; reports: Digest[];
 };
 const periods = [ ['day', 'yesterday', 31], ['week', 'lastWeek', 8], ['month', 'lastMonth', 3] ] as const;
 const maxBytes = 4 * 1024 * 1024;
@@ -73,7 +73,7 @@ function load({ file, size, source }: Target): Archive | undefined {
 		throw error;
 	}
 	// An archive is rebuildable. Never pass arbitrary disk fields through to the renderer.
-	if ((data?.format !== 1 && data?.format !== 2 && data?.format !== 3) || data.source !== source || typeof data.prices !== 'string' || !/^[a-f0-9]{64}$/.test(data.prices)
+	if (![1,2,3,4].includes(data?.format) || data.source !== source || typeof data.prices !== 'string' || !/^[a-f0-9]{64}$/.test(data.prices)
 		|| ![data.count, data.revision, data.tail, data.day].every(Number.isSafeInteger)
 		|| !(data.latest === null || Number.isSafeInteger(data.latest)) || !Array.isArray(data.reports)) return;
 	for (const [kind, , limit] of periods) {
@@ -151,7 +151,7 @@ function add(target: DigestStats, row: Row, charge: DigestCost | null, sums: Map
 
 function aggregate(db: Database, dirty: Digest[], book: Book) {
 	const rows = db.query<Row, [number, number]>(`SELECT time, kind, tool, total, model, provider, input, output,
-		cacheRead, cacheWrite, amount, amountType, currency, ${failedUsage} AS failedUsage FROM events INDEXED BY events_by_time
+		cacheRead, cacheWrite, cacheWriteLong, amount, amountType, currency, ${failedUsage} AS failedUsage FROM events INDEXED BY events_by_time
 		WHERE time>=? AND time<? AND kind IN ('usage','error') ORDER BY time`);
 	// Split overlapping reports at their calendar boundaries. Each event is read and priced once.
 	const edges = [...new Set(dirty.flatMap(r => [r.from, r.to]))].sort((a, b) => a - b);
@@ -161,7 +161,7 @@ function aggregate(db: Database, dirty: Digest[], book: Book) {
 		const from = edges[i - 1], to = edges[i];
 		const active = dirty.filter(r => r.from <= from && r.to >= to);
 		if (!active.length) continue;
-		for (let row of rows.iterate(from, to)) {
+		for (let row of attempts(rows.iterate(from, to))) {
 			if (row.kind === 'usage' && (row.amountType === 'local' || (book.size && row.amount == null && !row.amountType && !row.currency))) {
 				batch[0] = row;
 				applyPrices(batch, book);
@@ -183,8 +183,8 @@ function aggregate(db: Database, dirty: Digest[], book: Book) {
 function collect(db: Database, now: number, book: Book, prices: string, source: string, prior?: Archive) {
 	const day = range('today', now).from;
 	const { late, ...version } = changes(db, day, prior);
-	// Recompute retained dates for both decimal pricing and failed attempt accounting.
-	const refresh = late || prior?.format !== 3 || prices !== prior.prices;
+	// Reprice retained days that previously excluded the counters on failed responses.
+	const refresh = late || prior?.format !== 4 || prices !== prior.prices;
 	if (prior && !refresh && day === prior.day) return { archive: { ...prior, ...version }, write: false };
 	const reports: Digest[] = [], dirty: Digest[] = [];
 	for (const [kind, preset, limit] of periods) {
@@ -211,7 +211,7 @@ function collect(db: Database, now: number, book: Book, prices: string, source: 
 		if (JSON.stringify(old) !== JSON.stringify(report)) report.generatedAt = now;
 	}
 	reports.sort((a, b) => b.to - a.to || b.from - a.from);
-	const archive: Archive = { format: 3, source, prices, day, ...version, reports };
+	const archive: Archive = { format: 4, source, prices, day, ...version, reports };
 	return { archive, write: true };
 }
 

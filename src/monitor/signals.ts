@@ -2,6 +2,8 @@ import { lstat, readdir, readFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import type { History } from './history';
 import type { Report } from './indexer';
+import { requiresOwner } from '../../web/analytics.js';
+import type { SessionKey } from './occupancy';
 
 type WaitingFile = {tool:string; instance:string; session:string; stream:string; time:number};
 type Signal = {session:string; time:number; kind:string; file:string; sequence?:number};
@@ -73,6 +75,7 @@ function record(history:History,tool:string,{session,file,time,kind,sequence=0}:
 export async function collectSignals(home:string,history:History,reports:Report[],prior:WaitingFile[],observe?:Observe) {
 	let changed = false;
 	const live = new Map<string,{tool:string;session:string}>();
+	const claude:string[] = [];
 	for (const tool of ['claude','codex'] as const) {
 		const report = reports.find(r=>r.tool===tool && r.instance==='default');
 		if (!report) continue;
@@ -80,6 +83,7 @@ export async function collectSignals(home:string,history:History,reports:Report[
 		if (!current) continue;
 		for (const row of current.values()) {
 			changed = record(history,tool,row) || changed;
+			if (tool === 'claude' && row.kind !== 'exited') claude.push(row.session);
 			if (row.kind === 'waiting') live.set(row.file,{tool,session:row.session});
 		}
 		if (tool !== 'claude') continue;
@@ -107,10 +111,10 @@ export async function collectSignals(home:string,history:History,reports:Report[
 		const signal = live.get(row.stream);
 		return row.instance === 'default' && signal?.tool === row.tool && signal.session === row.session;
 	}
-	return {changed,observed};
+	return {changed,observed,claude};
 }
 
-export async function attentionHealth(files:WaitingFile[],reports:Report[],observed?: (row:WaitingFile)=>boolean) {
+export async function attentionHealth(files:WaitingFile[],reports:Report[],observed?: (row:WaitingFile)=>boolean, occupied?:SessionKey[]) {
 	const sessions = new Map<string,[string,string,string] | null>();
 	const now = Date.now();
 	for (const row of files) {
@@ -120,6 +124,7 @@ export async function attentionHealth(files:WaitingFile[],reports:Report[],obser
 		const report = reports.find(r=>r.tool===tool && r.instance===instance);
 		// Only a live PID can reaffirm a long-running wait. Silence never proves exit.
 		let valid = now-time < 86400000;
+		if (tool === 'omp' && occupied && requiresOwner(row)) valid &&= occupied.some(([name,source,id])=>name===tool && source===instance && id===session);
 		if ((tool === 'claude' || tool === 'codex') && stream.endsWith('.json')) {
 			valid = !!observed?.(row) && (tool === 'claude' || valid);
 		} else {

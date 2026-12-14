@@ -120,15 +120,16 @@ export function list(title, headers, rows, cells, size = 30) {
 export function outputSpeed(speed, output) {
 	return speed == null ? el('span','muted speed-note',output == null ? '暂无输出记录' : '缺少耗时') : tokenValue(speed);
 }
-export function summary(stats, hideExited, openCosts) {
+export function summary(stats, openOccupied, openCosts) {
 	const metrics = pairs([
 		['已知 Token', tokenValue(stats.total), 'total'], ['请求次数', num(stats.requests)],
-		[hideExited ? '未退出会话' : '会话总数', num(stats.sessionCount - (hideExited ? stats.exited : 0)), 'session-count'],
+		[openOccupied ? '确认占用' : '会话记录', openOccupied ? button(num(stats.occupied),openOccupied,'link') : num(stats.sessionCount), 'session-count'],
+		['其中子任务', num(openOccupied ? stats.occupiedChildren : stats.children)],
 		[openCosts ? '区间输出/秒' : '输出 Token/秒', outputSpeed(stats.speed,stats.output), 'average-speed'],
-		['子任务', num(stats.children - (hideExited ? stats.exitedChildren : 0))], ['请求错误率', rate(stats.errorRate)],
+		['请求错误率', rate(stats.errorRate)],
 	], 'metrics');
 	metrics.querySelector('#average-speed').parentElement.title = stats.speed == null ? '所选区间缺少同时记录输出量与有效耗时的请求' : '所选区间内，有效请求的输出 Token 总量除以这些请求的总耗时（秒）';
-	if (hideExited) metrics.querySelector('#session-count').parentElement.title = '排除已有退出记录的会话，包含状态未知的会话。历史用量和费用仍保留。';
+	if (openOccupied) metrics.querySelector('#session-count button').title = `查看当前有占用证据的会话。区间内共 ${num(stats.sessionCount)} 条会话记录，含子任务和已退出会话。`;
 	if (openCosts) {
 		const costs = intervalCosts(stats.costs);
 		const subscriptions = stats.costs.some(cost => cost.amountType === 'subscription');
@@ -260,6 +261,32 @@ export function breakdown(result, change, drill, edit) {
 	section.append(cacheEconomics(stats, result.comparison, metadata.compare));
 	return section;
 }
+export function equivalentCosts(stats, latest, change, quoteStatus) {
+	const mode = control('equivalent-mode', '计价方式', {historical:'历史时价', latest:'最新重算'},
+		latest ? 'latest' : 'historical', value => change(value === 'latest'));
+	const section = el('section', 'equivalent-costs', heading('官方 API 等价成本', mode));
+	const { count, priced, officialCount, sourceCount } = stats;
+	if (count) {
+		const usd = value => `USD ${money.format(value)}`;
+		const supplementCount = priced - officialCount;
+		section.append(pairs([
+			['等价成本合计', priced ? usd(stats.amount) : '—', 'equivalent-total'],
+			[`官方估算 · ${num(officialCount)} 条`, officialCount ? usd(stats.officialAmount) : '—', 'equivalent-official'],
+			[`补充估算 · ${num(supplementCount)} 条`, supplementCount ? usd(stats.supplementAmount) : '—', 'equivalent-supplement'],
+			[`来源已有估算 · ${num(sourceCount)} 条`, sourceCount ? usd(stats.sourceAmount) : '—', 'equivalent-source'],
+		], 'metrics compact'));
+		const covered = numeric(`${rate(priced/count)}（${num(priced)} / ${num(count)} 条）`);
+		covered.id = 'equivalent-coverage';
+		const line = el('div', 'line footnote', '计价覆盖率', covered, '未计价 Token（已知）', numeric(num(stats.unpricedTokens)));
+		if (stats.unknownTokens) line.append(el('span','warning',`另有 ${num(stats.unknownTokens)} 条缺少 Token 总量`));
+		section.append(line);
+		const reasons = Object.entries(stats.reasons).map(([reason,n]) => `${reason} ${num(n)} 条`);
+		if (reasons.length) section.append(el('p','warning',`未计价原因 · ${reasons.join('、')}`));
+	} else section.append(note('所选范围内没有符合筛选条件的用量。'));
+	section.append(note(latest ? '按最新单价重算。' : '按用量发生时的单价估算。',
+		'优先采用官方标准价，缺价时依次用手填美元单价和 models.dev 补算。来源已有估算仅列出美元金额，不计入合计。切换计价方式不改写原始金额或预算。'), quoteStatus);
+	return section;
+}
 export function comparison(result) {
 	const previous = result.comparison;
 	if (!previous) return note('对比区间不可用。');
@@ -361,6 +388,52 @@ function emptyCell(label, outside, readout) {
 	return cell;
 }
 
+let enlargedHeatmaps = false;
+
+function navigateHeatmap(grid, cells, title, horizontal, vertical, initial) {
+	grid.setAttribute('role', 'group');
+	grid.setAttribute('aria-label', title);
+	if (initial == null) {
+		grid.tabIndex = 0;
+		grid.setAttribute('aria-label', `${title} · 无用量记录`);
+		return;
+	}
+	grid.tabIndex = -1;
+	let current = cells[initial];
+	current.tabIndex = 0;
+	const steps = { ArrowLeft: -horizontal, ArrowRight: horizontal, ArrowUp: -vertical, ArrowDown: vertical };
+	cells.forEach((cell, index) => {
+		if (cell !== current) cell.tabIndex = -1;
+		// Pointer focus and focus restored after a refresh must also move the Tab stop.
+		cell.addEventListener('focus', () => {
+			current.tabIndex = -1;
+			current = cell;
+			current.tabIndex = 0;
+			if (enlargedHeatmaps) {
+				// Reveal a restored target without moving the page on live updates.
+				const left = cell.offsetLeft - 4;
+				const right = cell.offsetLeft + cell.offsetWidth + 4;
+				if (left < grid.scrollLeft) grid.scrollLeft = left;
+				else if (right > grid.scrollLeft + grid.clientWidth) grid.scrollLeft = right - grid.clientWidth;
+			}
+		});
+		cell.onkeydown = event => {
+			if (event.altKey || event.ctrlKey || event.metaKey) return;
+			const step = steps[event.key];
+			if (!step && event.key !== 'Home' && event.key !== 'End') return;
+			event.preventDefault();
+			if (!step) {
+				cells[event.key === 'Home' ? cells.findIndex(Boolean) : cells.length - 1].focus();
+				return;
+			}
+			// Skip gaps in chronological order so sparse rows remain reachable.
+			let next = index + step;
+			while (next >= 0 && next < cells.length && !cells[next]) next += Math.sign(step);
+			cells[next]?.focus();
+		};
+	});
+}
+
 function hourMap(year,scope) {
 	const from = Math.max(scope.from,new Date(year.year,0,1).getTime());
 	const to = Math.min(scope.to,new Date(year.year+1,0,1).getTime());
@@ -372,6 +445,8 @@ function hourMap(year,scope) {
 		clock.setHours(clock.getHours()+1,0,0,0);
 	}
 	const grid = el('div', 'hour-map', el('span'));
+	grid.id = `hours-${year.year}`;
+	const cells = [];
 	const info = el('p','readout',year.count ? '选择有用量的时段查看明细' : '无用量记录');
 	const peak = Math.max(...year.weekdays.flatMap(day => day.hours.map(bin => bin[activityUnit] ?? 0)));
 	for (const label of hourLabels) grid.append(el('span','',label.slice(0,2)));
@@ -393,12 +468,16 @@ function hourMap(year,scope) {
 				}
 				openRecords(label,rows);
 			}, `heat-cell heat-${heatLevel(bin[activityUnit],peak)}`);
+			const index = weekday * 24 + hour;
+			cell.id = `hour-${year.year}-${index}`;
+			cells[index] = cell;
 			cell.title = activityText(label,bin);
 			cell.setAttribute('aria-label',cell.title);
 			cell.onpointerenter = cell.onfocus = () => { info.textContent = activityText(label,bin,formatTokens); info.title = cell.title; };
 			grid.append(cell);
 		});
 	});
+	navigateHeatmap(grid, cells, '每周时段热力图', 1, 24, cells.length ? cells.findIndex(Boolean) : null);
 	return el('section','hour-heatmap',heading('每周时段热力图',info),grid);
 }
 
@@ -408,6 +487,7 @@ function heatmap(year, scope) {
 	const first = new Date(year.year, 0, 1);
 	const pad = (first.getDay() + 6) % 7;
 	const grid = el('div', 'heatmap');
+	grid.id = `days-${year.year}`;
 	const weekdays = el('div', 'heat-week heat-labels', el('span'));
 	weekLabels.forEach((label, i) => weekdays.append(el('span', '', i % 2 ? '' : label)));
 	grid.append(weekdays);
@@ -436,28 +516,13 @@ function heatmap(year, scope) {
 		cell.id = `day-${day.key}`;
 		cell.title = activityText(day.key, day);
 		cell.setAttribute('aria-label', cell.title);
-		cell.tabIndex = -1;
 		cell.onpointerenter = cell.onfocus = () => { readout.textContent = activityText(day.key, day, formatTokens); readout.title = cell.title; };
-		cell.onkeydown = event => {
-			const step = { ArrowLeft: -7, ArrowRight: 7, ArrowUp: -1, ArrowDown: 1 }[event.key];
-			if (!step) return;
-			event.preventDefault();
-			let index = ordinal + step;
-			while (index >= 0 && index < cells.length && !cells[index]) index += Math.sign(step);
-			if (cells[index]) {
-				cell.tabIndex = -1;
-				cells[index].tabIndex = 0;
-				cells[index].focus();
-			}
-		};
 		cells[ordinal] = cell;
 		week.append(cell);
 	}
-	const latest = cells.at(-1);
-	if (latest) {
-		latest.tabIndex = 0;
-		latest.onfocus();
-	} else readout.textContent = '无用量记录';
+	navigateHeatmap(grid, cells, '每日用量热力图', 7, 1, cells.length ? cells.length - 1 : null);
+	if (cells.length) cells.at(-1).onfocus();
+	else readout.textContent = '无用量记录';
 	const legend = el('div', 'heat-legend');
 	if (hasOutside) legend.append(el('span','heat-cell heat-outside'),'范围外');
 	legend.append(el('span','heat-cell heat-empty'),'无记录','　少');
@@ -502,6 +567,16 @@ function distribution(title, bins, labels) {
 export function activityView(result, spanText) {
 	const { years, metadata } = result;
 	const root = el('section', 'usage-activity');
+	const zoom = button('放大网格', () => {
+		enlargedHeatmaps = !enlargedHeatmaps;
+		applyZoom();
+	}, 'heat-zoom');
+	zoom.id = 'activity-zoom';
+	function applyZoom() {
+		zoom.setAttribute('aria-pressed', String(enlargedHeatmaps));
+		root.classList.toggle('heat-enlarged', enlargedHeatmaps);
+	}
+	applyZoom();
 	const scope = note(`${spanText} · ${metadata.timeZone} · 仅统计用量记录，按本地日期归属。`);
 	const all = metadata.to === range('all').to;
 	const current = new Date().getFullYear();
@@ -517,12 +592,12 @@ export function activityView(result, spanText) {
 			['已知 Token', tokenValue(year.total)], ['用量记录', num(year.count)], ['活跃天数', `${year.days.size} 天`],
 			['最长连续', `${year.longest} 天`], ['最近连续', `${year.latest} 天`], ['最后活跃', year.lastDate],
 		], 'metrics compact'), heatmap(year, metadata),
-			note('点击有用量的日期查看明细。连续天数限所选年份和筛选范围，最近连续计算到最后活跃日。'),
+			note('方向键切换有用量的日期或时段，按 Enter 查看明细。连续天数限所选年份和筛选范围，最近连续计算到最后活跃日。'),
 			hourMap(year,metadata),
 			el('div', 'profiles', distribution('小时分布', year.hours, hourLabels), distribution('星期分布', year.weekdays, weekLabels)));
 	}
 	root.append(heading('用量热力图', control('activity-year', '年份', choices, activityYear, value => { activityYear = Number(value); draw(); }),
-		control('activity-unit', '按', { total: '已知 Token', count: '用量记录' }, activityUnit, value => { activityUnit = value; draw(); })), scope, body);
+		control('activity-unit', '按', { total: '已知 Token', count: '用量记录' }, activityUnit, value => { activityUnit = value; draw(); }), zoom), scope, body);
 	draw();
 	return root;
 }
@@ -668,8 +743,8 @@ export function projectView({ groups, totals }, drill) {
 
 export function groups(result, full, change, drill) {
 	const key = result.metadata.groupBy;
-	const hideExited = !full && result.metadata.filters.status !== 'exited';
-	const headers = [dimensions[key], 'Token 总量', '请求', hideExited ? '未退出会话' : '会话总数', '其中子任务', '用量覆盖', '请求错误率'];
+	const occupied = !full && result.metadata.currentWindow && !result.metadata.filters.status && !result.metadata.search;
+	const headers = [dimensions[key], 'Token 总量', '请求', occupied ? '确认占用' : '会话记录', '其中子任务', '用量覆盖', '请求错误率'];
 	const showNet = full && result.totals.cacheCosts.length > 0;
 	if (full) headers.push(...measures.slice(2).map(([, label]) => label), cacheTitle);
 	if (showNet) headers.push('缓存净节省');
@@ -680,7 +755,7 @@ export function groups(result, full, change, drill) {
 			link.title = `查看会话 · ${link.textContent}`;
 			link.dataset.group = row.key;
 			const cells = [link, numeric(tokenValue(row.total)), numeric(num(row.requests)),
-				numeric(num(row.sessionCount - (hideExited ? row.exited : 0))), numeric(num(row.children - (hideExited ? row.exitedChildren : 0))),
+				numeric(num(occupied ? row.occupied : row.sessionCount)), numeric(num(occupied ? row.occupiedChildren : row.children)),
 				numeric(coverage(row)), numeric(rate(row.errorRate))];
 			if (full) cells.push(...measures.slice(2).map(([field]) => numeric(measureValue(row, field))), cacheCell(row));
 			if (showNet) cells.push(cacheNet(row));
@@ -708,8 +783,20 @@ export function failedSessions(count, open, label = `异常会话 ${num(count)}`
 	action.title = '查看所选范围内最后一次状态为异常的会话';
 	return action;
 }
-export function sessions(result, open, showExited, openFailed, toggle) {
+export function sessions(result, open, showExited, showRecords, openFailed, toggle) {
 	const stats = result.totals;
+	const canSwitch = result.metadata.currentWindow && !result.metadata.filters.status && !result.metadata.search;
+	const occupied = canSwitch && !showRecords;
+	const switchView = canSwitch ? button(occupied ? `查看会话记录（${num(stats.sessionCount)}）` : `只看确认占用（${num(stats.occupied)}）`,()=>toggle('records')) : '';
+	if (switchView) switchView.id = 'toggle-records';
+	if (occupied) {
+		const held = result.sessions.filter(row=>row.occupied);
+		return el('section','session-list',heading(`确认占用 · ${num(held.length)} 个，其中子任务 ${num(stats.occupiedChildren)} 个`,
+			stats.failed ? failedSessions(stats.failed,openFailed,'查看区间异常（'+num(stats.failed)+'）') : '',switchView),
+			note('列出区间内有记录或跨日仍在运行的已占用会话。已完成的会话也可能仍被工具打开。',
+				!result.metadata.filters.tool || result.metadata.filters.tool === 'antigravity' ? 'Antigravity 还需有写入证据，空闲会话可能未计入。' : ''),
+			held.length ? sessionTable(held,open) : note('当前没有确认占用的会话。可查看会话记录，或按状态筛选待处理、异常等会话。'));
+	}
 	const canToggle = stats.exited && !result.metadata.filters.status;
 	const hide = canToggle && !showExited;
 	let newSessions = stats.newSessions;
@@ -720,20 +807,28 @@ export function sessions(result, open, showExited, openFailed, toggle) {
 	}) : result.sessions;
 	const main = stats.sessions - (hide ? stats.exitedMain : 0);
 	const children = stats.children - (hide ? stats.exitedChildren : 0);
-	const control = canToggle ? button(showExited ? '隐藏已退出' : `显示已退出（${num(stats.exited)}）`,toggle) : '';
+	const control = canToggle ? button(showExited ? '隐藏已退出' : `显示已退出（${num(stats.exited)}）`,()=>toggle('exited')) : '';
 	if (control) control.id = 'toggle-exited';
 	const waiting = result.metadata.filters.status === 'waiting', uncertain = result.metadata.filters.status === 'unverified';
-	const failed = result.metadata.filters.status === 'failed';
-	const title = waiting ? '待处理会话' : uncertain ? '待核实会话' : failed ? '异常会话' : '会话记录';
+	const failed = result.metadata.filters.status === 'failed', active = result.metadata.filters.status === 'active';
+	const title = waiting ? '待处理会话' : uncertain ? '待核实会话' : failed ? '异常会话' : active ? '运行中会话' : '会话记录';
 	const failure = failed ? num(stats.failed) : failedSessions(stats.failed,openFailed,num(stats.failed));
-	return el('section', '', heading(`${title} · 共 ${num(rows.length)} 个`,control),
-		pairs([['主会话', num(main)], ['确认新开的主会话', num(newSessions)], ['子任务', num(children)], ['类型未知', num(rows.length-main-children)], ['运行中', num(stats.active)], ['异常', failure]], 'metrics compact'),
-		note(failed ? '按区间结束时最后一条会话状态判断。请求错误和工具错误单独统计。'
-			: uncertain ? '上次记录仍在等待，当前无法确认来源或会话是否在线。请检查工具或数据源健康。'
-			: waiting ? '来源记录显示正在等待回答、授权或解除阻塞。请回到对应工具处理，收到后续状态后会自动移出。'
-			: '状态按所选区间结束时的记录判断。已退出会话的用量和费用保留在历史统计中。'),
-		list('会话记录', ['会话', '工具', '项目', '类型', '状态', '状态证据时间', 'Token 总量', '请求', '最后活动', '首次记录', '实例'], rows,
-			row => [sessionLink(row, open), display('tool', row.tool), clipped(row.project), display('sessionType', row.sessionType), sessionState(row), time(row.statusTime), numeric(tokenValue(row.total)), numeric(num(row.requests)), time(row.lastTime), time(row.startTime), clipped(row.instance)]));
+	const counts = pairs([['主会话', num(main)], ['确认新开的主会话', num(newSessions)], ['子任务', num(children)], ['类型未知', num(rows.length-main-children)], ['运行中', num(stats.active)], ['异常', failure]], 'metrics compact');
+	const guidance = active && result.metadata.currentWindow ? '包含区间开始前启动、仍能核实占用的运行中会话。用量和请求只统计所选区间。'
+		: failed ? '区间结束时仍为异常。点会话查看最后一次失败和后续记录。'
+		: uncertain ? '上次记录仍在等待。请检查工具是否在线，或到监控设置查看数据源健康。'
+		: waiting ? result.metadata.currentWindow ? '请回到对应工具回答或授权。收到后续状态后，这里会自动更新。' : '所选区间结束时仍在等待。切换到全部历史查看最新状态。'
+		: '状态按所选区间结束时的记录判断。已退出会话的用量和费用保留在历史统计中。';
+	const records = sessionTable(rows,open);
+	const head = heading(`${title} · 共 ${num(rows.length)} 个`,switchView,control);
+	if (active || failed || waiting || uncertain || result.metadata.search) {
+		return el('section','session-list',head,records,note(guidance),el('details','',el('summary','','会话统计'),counts));
+	}
+	return el('section','session-list',head,counts,note(guidance),records);
+}
+function sessionTable(rows,open) {
+	return list('会话记录', ['会话 / 项目', '工具', '最后状态', '状态时间', '类型', 'Token 总量', '请求', '最后活动', '首次记录', '实例'], rows,
+		row => [el('div','session-name',sessionLink(row,open),clipped(row.project)), display('tool',row.tool), sessionState(row), time(row.statusTime), display('sessionType',row.sessionType), numeric(tokenValue(row.total)), numeric(num(row.requests)), time(row.lastTime), time(row.startTime), clipped(row.instance)]);
 }
 function sessionState(row) {
 	const label = state('status',row.status);
@@ -983,6 +1078,23 @@ export function sessionDetails(row, rows, expand) {
 	]), cacheEconomics(row), heading(expand ? '匹配的事件' : '全部会话事件', expand ? button('查看完整会话', expand) : ''),
 		sessionFlow(rows, openEvent), events(rows));
 }
+function rateDetails(rate, tool) {
+	if (!rate) return [];
+	let origin = ['本地单价生效日', rate.effectiveFrom ?? '基础价'];
+	if (rate.source === 'official' || rate.source === 'models.dev') {
+		const info = [rate.source === 'official' ? '官方标准 API' : 'models.dev', rate.provider,
+			rate.observedFrom ? time(rate.observedFrom) : '首次下载价'];
+		if (rate.checked) info.push(`核对时间 ${time(rate.checked)}`);
+		if (rate.peakFactor) info.push(rate.peak ? '高峰价' : '低峰价');
+		if (rate.conflict) info.push('与补充报价不一致，采用官方价');
+		if (rate.above) info.push(`输入超过 ${num(rate.above)}`);
+		origin = ['公开参考价', info.join(' · ')];
+	}
+	const prices = [`${rate.currency}`, `输入 ${rate.input}`, `输出 ${rate.output}`, `缓存读 ${rate.cacheRead ?? '—'}`];
+	if (!inclusiveInput(tool)) prices.push(`缓存写 ${rate.cacheWrite ?? '—'}`);
+	if (rate.cacheWriteLong != null) prices.push(`${rate.provider === 'anthropic' ? '1 小时' : '12 小时'}缓存写 ${rate.cacheWriteLong}`);
+	return [origin, ['每百万 Token 单价', prices.join(' · ')]];
+}
 function openEvent(row) {
 	const dialog = document.getElementById('event-dialog');
 	document.getElementById('event-body').replaceChildren(pairs([
@@ -991,12 +1103,9 @@ function openEvent(row) {
 		...Object.entries(dimensions).filter(([key]) => key !== 'sessionType' && key !== 'status')
 			.map(([key, label]) => [label, display(key, key === 'pricing' ? pricingStatus(row) : row[key])]),
 		...measures.filter(([key]) => !['requests', 'speed'].includes(key)).map(([key, label]) => [label, num(row[key])]),
+		...(row.cacheWriteLong != null ? [['其中长时缓存写入',num(row.cacheWriteLong)]] : []),
 		['耗时（毫秒）', num(row.durationMs)], ['金额', row.amount == null ? '—' : money.format(row.amount)],
-		...(row.localRate ? [row.localRate.source === 'models.dev'
-			? ['公开参考价', `models.dev · ${row.localRate.provider} · ${row.localRate.observedFrom ? time(row.localRate.observedFrom) : '首次下载价'}${row.localRate.above ? ` · 输入超过 ${num(row.localRate.above)}` : ''}`]
-			: ['本地单价生效日', row.localRate.effectiveFrom ?? '基础价'],
-			['每百万 Token 单价', `${row.localRate.currency} · 输入 ${row.localRate.input} · 输出 ${row.localRate.output} · 缓存读 ${row.localRate.cacheRead ?? '—'}`
-				+ (inclusiveInput(row.tool) ? '' : ` · 缓存写 ${row.localRate.cacheWrite ?? '—'}`)]] : []),
+		...rateDetails(row.localRate, row.tool),
 	]), row.cacheEstimate ? cacheEconomics({ count: 1, cacheCosts: [cacheCostSummary(row.cacheEstimate)] }) : '');
 	dialog.showModal();
 	dialog.scrollTop = 0;

@@ -7,6 +7,8 @@ import { resolve } from "node:path";
 import { startMonitor } from "./service";
 import { fixtureSource } from "./testing/fixture";
 import { openHistory } from "./history";
+import { attentionHealth } from './signals';
+import { FileOwners } from './occupancy';
 
 mkdirSync(".tmp", { recursive: true });
 test("read-only rows, partial tail, stop in flight and restart without source", async () => {
@@ -55,6 +57,73 @@ test("read-only rows, partial tail, stop in flight and restart without source", 
 	}
 });
 
+test('Antigravity history browsing does not count as occupancy and a truncated WAL clears prior ownership', () => {
+	const owners = new FileOwners();
+	const log = {file:'db',session:'live',priority:100,walSize:4152};
+	const idle = {file:'idle',session:'idle',priority:100,walSize:0};
+	const partial = {...idle,file:'partial',walSize:32};
+	expect(owners.order([idle,log,partial],0)).toEqual([log]);
+	owners.record(log,true,0);
+	expect([...owners.sessions()]).toEqual(['live']);
+	owners.order([{...log,walSize:0},idle],3500);
+	expect([...owners.sessions()]).toEqual([]);
+	owners.record(log,true,7000);
+	owners.order([],10500);
+	expect([...owners.sessions()]).toEqual([]);
+});
+
+test('incremental refresh rechecks stale owners without a directory sweep',()=>{
+	const owners=new FileOwners();
+	owners.record({file:'closed',session:'a',priority:0},true,0);
+	owners.record({file:'open',session:'b',priority:0},true,0);
+	owners.record({file:'fresh',session:'c',priority:0},true,9500);
+	const checked:string[]=[];
+	owners.refresh(10000,file=>{checked.push(file);return file==='open';});
+	expect(checked).toEqual(['closed','open']);
+	expect([...owners.sessions()]).toEqual(['b','c']);
+	owners.refresh(10500,()=>false);
+	expect([...owners.sessions()]).toEqual(['b','c']);
+});
+
+test('two open log paths for the same session count once until both close', () => {
+	const owners = new FileOwners();
+	const a = {file:'old',session:'resumed',priority:1}, b = {...a,file:'new'};
+	owners.record(a,true,0);
+	owners.record(b,true,0);
+	expect([...owners.sessions()]).toEqual(['resumed']);
+	owners.record(a,false,1000);
+	expect([...owners.sessions()]).toEqual(['resumed']);
+	owners.record(b,false,2000);
+	expect([...owners.sessions()]).toEqual([]);
+});
+
+test('old files get checked even while recent logs stay open, and unchecked occupancy expires', () => {
+	const owners = new FileOwners();
+	const files = Array.from({length:14},(_,i)=>({file:String(i),session:String(i),priority:100-i}));
+	const seen = new Set<string>();
+	for (let round=0;round<14;round++) {
+		const stamp = round*3500;
+		const batch = owners.order(files,stamp).slice(0,4);
+		if (!round) expect(batch[0].session).toBe('0');
+		for (const entry of batch) {
+			seen.add(entry.file);
+			owners.record(entry,entry.session==='0',stamp);
+		}
+		expect([...owners.sessions()]).toEqual(['0']);
+	}
+	expect(seen.size).toBe(files.length);
+	owners.order(files,90000);
+	expect([...owners.sessions()]).toEqual([]);
+});
+
+test('a saved OMP question without a current lease needs verification even while other sessions write', async () => {
+	const session = '12345678-1234-4567-890a-123456789abc', time = Date.now();
+	const file = {tool:'omp',instance:'default',session,time,stream:import.meta.path};
+	const report = {tool:'omp',instance:'default',status:'active' as const,lastSuccess:time,root:import.meta.dir,custom:false,error:null,capabilities:[]};
+	expect(await attentionHealth([file],[report],undefined,[])).toEqual([['omp','default',session]]);
+	expect(await attentionHealth([file],[report],undefined,[['omp','default',session]])).toEqual([]);
+});
+
 test('Claude permission appears without a transcript, ignores menus and separates lost evidence from exit', async () => {
 	const home = mkdtempSync(resolve('.tmp/claude-live-'));
 	const dir = resolve(home,'.claude/sessions');
@@ -66,12 +135,14 @@ test('Claude permission appears without a transcript, ignores menus and separate
 	const read = () => service.overview(now,now+10000).totals;
 	try {
 		status(process.pid,'dialog open',1); await service.refresh(); expect(read().waiting).toBe(0);
+		expect(service.snapshot().occupied).toEqual([['claude','default','live-s']]);
 		status(process.pid,'permission prompt',2); await service.refresh(); expect(read().waiting).toBe(1);
 		expect(JSON.stringify(service.events())).not.toContain('PRIVATE');
 		await service.refresh(); expect(read().waiting).toBe(1);
 		status(process.pid,'input needed',3); await service.refresh(); expect(read().waiting).toBe(1);
 		rmSync(resolve(dir,`${process.pid}.json`));
 		await service.refresh(); expect(service.snapshot().uncertain).toEqual([['claude','default','live-s']]);
+		expect(service.snapshot().occupied).toEqual([]);
 		status(2147483647,'permission prompt',4); await service.refresh();
 		expect(read()).toMatchObject({waiting:0,exited:1});
 	} finally {await service.stop();rmSync(home,{recursive:true});}
@@ -242,6 +313,24 @@ test('desktop restart exposes saved history while the first source is still bein
 		expect(published).toBe(1);
 		expect(Array.from(service.sync(saved.cursor).rows).map(row=>row.total)).toEqual([8]);
 	} finally { resume.resolve(); await service.stop(); rmSync(root,{recursive:true}); }
+});
+
+test('desktop can show import progress before a single large transcript finishes',async()=>{
+	const root=mkdtempSync(resolve('.tmp/service-'));
+	const dir=resolve(root,'logs');
+	mkdirSync(dir);
+	writeFileSync(resolve(dir,'a.jsonl'),'x');
+	let readable=false, early=false;
+	const catalog={defaults:async()=>[{tool:'codex',instance:'default',root:dir}],readers:[{matches:()=>true,async read(){
+		early=readable;
+		return {next:1,events:[{session:'s',id:'a',kind:'usage' as const,time:1700000000000,total:10}]};
+	}}]};
+	const service=startMonitor(resolve(root,'history/data.db'),catalog,()=>{readable=true;},undefined,desktopWatches(()=>{}).listen);
+	try {
+		await service.refresh();
+		expect(early).toBe(true);
+		expect(service.snapshot()).toMatchObject({status:'active',total:10});
+	} finally {await service.stop();rmSync(root,{recursive:true});}
 });
 
 test('cold import publishes committed batches and isolates a conflicting transcript', async () => {

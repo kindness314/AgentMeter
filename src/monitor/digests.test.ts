@@ -43,6 +43,13 @@ function fixture() {
 	return { db, file, history, reports, add, close };
 }
 
+test('reports reprice a failed OpenCode call without treating it as a successful retry', () => {
+	const {reports,add} = fixture();
+	add('opencode',{kind:'error',time:april-1,input:5,output:2,cacheRead:1,cacheWrite:1,total:9,model:rate.model,provider:rate.provider});
+	reports.update(april,priceBook([{...rate,tool:'opencode',cacheWrite:3}]));
+	expect(reports.list()[0]).toMatchObject({requests:1,errorCount:1,count:1,total:9,costs:[{amount:0.000022}]});
+});
+
 test('a dsh failure after midnight corrects the archived request without moving billed usage', () => {
 	const {reports,add,history} = fixture();
 	const identity = {request:'1:2',attempt:1};
