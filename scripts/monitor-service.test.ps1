@@ -47,7 +47,7 @@ function Test-Client([int]$Expected, [switch]$Append) {
             Start-Sleep -Milliseconds 100
         } while ([DateTime]::UtcNow -lt $deadline)
         if ($reply.status -eq 'scanning' -or $reply.total -ne $Expected -or @($reply.sources).Count -ne 1) {
-            throw "Background data mismatch ($($reply.status), total $($reply.total), sources $(@($reply.sources).Count), read $($reply.sources.filesRead), failed $($reply.sources.filesFailed))"
+            throw "Background data mismatch ($($reply.status), total $($reply.total), sources $(@($reply.sources).Count), read $($reply.sources.filesRead), failed $($reply.sources.filesFailed), $($reply.sources.error))"
         }
         if ($Append) {
             [IO.File]::AppendAllText($log,'{"type":"message","id":"b","timestamp":"2026-01-01T00:02:00Z","message":{"role":"assistant","usage":{"input":2,"output":4}}}' + "`n")
@@ -73,7 +73,7 @@ try {
         & icacls.exe $parent /grant "*$($account.Value):(X,RA)"
         if ($LASTEXITCODE) { throw 'Parent traversal grant failed' }
     }
-    & icacls.exe $source /grant "*$($account.Value):(OI)(CI)(R)"
+    & icacls.exe $source /grant "*$($account.Value):(OI)(CI)(R)" "*$($account.Value):(CI)(X)"
     if ($LASTEXITCODE) { throw 'Read grant failed' }
     Stop-Service $name
     $acl = Get-Acl -LiteralPath "$dest\data"

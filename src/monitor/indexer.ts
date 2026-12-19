@@ -242,7 +242,14 @@ export async function scan(history: History, catalog: Catalog, directory: string
 			else await list(root, catalog.readers, report.tool, files, stopped, observe,catalog.restricted);
 			present = true;
 		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code !== "ENOENT") fail(error);
+			const {code,syscall} = error as NodeJS.ErrnoException;
+			if (code === 'ENOENT') continue;
+			fail(error);
+			if (catalog.restricted) {
+				const operation = ['realpath','lstat','stat','scandir','readdir','open'].includes(syscall ?? '') ? syscall : 'scan';
+				const reason = code && /^(EACCES|EPERM|EINVAL|EIO|ENOTDIR|ELOOP|UNKNOWN)$/.test(code) ? code : 'path';
+				report.error += ` (${operation}/${reason})`;
+			}
 		}
 	}
 	if (report.tool === "omp" || report.tool === "antigravity") {
