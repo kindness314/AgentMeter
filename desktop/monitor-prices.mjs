@@ -46,7 +46,21 @@ function mergeCatalog(data, prior, updated, official) {
 	if (prior && !validCatalog(prior)) prior = null;
 	if (prior && updated < prior.updated) throw Error('Clock moved backwards');
 	const prices = Object.create(null);
-	let count = 0, downloaded = false;
+	const references = Object.assign(Object.create(null),prior?.references);
+	let count = 0, downloaded = false, partial = false;
+	function unavailable(provider,model) {
+		const models = official?.[provider];
+		return !models?.size || models.unparsed?.has(model);
+	}
+	// Independent observations keep fallback changes from re-dating official verifications.
+	function observeReference(key,rule) {
+		const history = references[key];
+		if (!history) references[key] = [{from:prior?.prices[key] ? updated : 0,rule}];
+		else if (JSON.stringify(history.at(-1).rule) !== JSON.stringify(rule)) references[key] = [...history,{from:updated,rule}];
+	}
+	function referenceWithdrawn(provider,model) {
+		return downloaded && !Object.hasOwn(data[provider]?.models ?? {},model);
+	}
 	function observe(key,rule,metadata) {
 		const versions = prior?.prices[key], last = versions?.at(-1);
 		if (!versions) prices[key] = [{from:0,rule,...metadata}];
@@ -59,12 +73,18 @@ function mergeCatalog(data, prior, updated, official) {
 		if (!provider || !host?.models || Array.isArray(host.models)) continue;
 		for (const [model,entry] of Object.entries(host.models)) {
 			const rule = tiers(entry?.cost);
-			if (!rule || !model) continue;
+			if (!model) continue;
 			const key = JSON.stringify([provider,model]);
+			if (!rule) {
+				if (prior?.prices[key]?.at(-1).rule) partial = true;
+				continue;
+			}
 			downloaded = true;
 			if (official && Object.hasOwn(officialUrls,provider)) {
-				const verified = official[provider];
-				if (verified?.has(model) || (!verified?.size && prior?.prices[key]?.at(-1).official)) continue;
+				if (official[provider]?.has(model) || (unavailable(provider,model) && prior?.prices[key]?.at(-1).official)) {
+					observeReference(key,rule);
+					continue;
+				}
 			}
 			observe(key,rule);
 		}
@@ -72,26 +92,38 @@ function mergeCatalog(data, prior, updated, official) {
 	const officialStatus = {};
 	if (official) for (const provider of Object.keys(officialUrls)) {
 		const models = official[provider];
-		officialStatus[provider] = models?.size ?? 0;
+		officialStatus[provider] = models?.unparsed?.size ? 0 : models?.size ?? 0;
 		if (!models) continue;
 		for (const [model,rule] of models) {
 			const key = JSON.stringify([provider,model]);
-			const reference = tiers(data?.[provider]?.models?.[model]?.cost);
 			const last = prior?.prices[key]?.at(-1);
-			observe(key,rule,{official:true,checked:updated,conflict:reference ? conflicts(rule,reference) : last?.conflict ?? false});
+			const withdrawn = referenceWithdrawn(provider,model);
+			if (last?.rule && !last.official && !withdrawn && !references[key]?.at(-1).rule) observeReference(key,last.rule);
+			const reference = references[key]?.at(-1).rule;
+			observe(key,rule,{official:true,checked:updated,conflict:!withdrawn && (reference ? conflicts(rule,reference) : last?.conflict ?? false)});
 		}
 	}
 	if (!count && !downloaded) throw Error('Empty price catalog');
 	if (prior) for (const [key,versions] of Object.entries(prior.prices)) {
 		const last = versions.at(-1);
 		if (prices[key]) continue;
-		const retain = last.official && official ? !official[JSON.parse(key)[0]]?.size : !downloaded;
+		const [provider,model] = JSON.parse(key);
+		const retain = last.official && official ? unavailable(provider,model) : !referenceWithdrawn(provider,model);
 		if (retain) {
 			prices[key] = versions;
 			if (last.rule) count++;
 		} else prices[key] = last.rule ? [...versions,{from:updated,rule:null}] : versions;
 	}
-	return {updated,count,prices,...(official && {officialStatus,referenceUpdated:downloaded ? updated : prior?.referenceUpdated ?? null})};
+	const keys = Object.keys(references);
+	for (const key of keys) {
+		const history = references[key];
+		if (!history.at(-1).rule) continue;
+		const [provider,model] = JSON.parse(key);
+		if (!prices[key].at(-1).official || referenceWithdrawn(provider,model)) {
+			references[key] = [...history,{from:updated,rule:null}];
+		}
+	}
+	return {updated,count,prices,...(keys.length && {references}),...(official && {officialStatus,referenceUpdated:downloaded && !partial ? updated : prior?.referenceUpdated ?? null})};
 }
 
 const location = directory => join(directory,'model-prices.json');
@@ -106,8 +138,8 @@ async function downloadCatalog() {
 	const response = await fetch('https://models.dev/api.json',{signal:AbortSignal.timeout(20000),redirect:'error'});
 	return JSON.parse(await priceText(response,24*1024*1024));
 }
-async function updateCatalog(directory, prior) {
-	const [data,official] = await Promise.all([downloadCatalog().catch(()=>null),downloadOfficial()]);
+async function updateCatalog(directory, prior, googleFetch) {
+	const [data,official] = await Promise.all([downloadCatalog().catch(()=>null),downloadOfficial(googleFetch)]);
 	const catalog = mergeCatalog(data,prior,Date.now(),official);
 	if (!validCatalog(catalog)) throw Error('Invalid price catalog');
 	const path = location(directory), temp = `${path}.${randomUUID()}`;

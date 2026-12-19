@@ -221,7 +221,8 @@ export async function read(input: Input): Promise<{next: number; events: UsageEv
 		if (tool === "dsh") {
 			for (const name of await readdir(dirname(file))) {
 				const other = generation.exec(name);
-				if (other && Number(other[1] ?? 0) > version) return {next, events: []};
+				// No bytes consumed. A later scan may find this generation is current again.
+				if (other && Number(other[1] ?? 0) > version) return {next: 0, events: []};
 			}
 		}
 		bytes = match?.[2] ? Buffer.from(await Bun.file(file).slice(0,next+1).arrayBuffer()) : await readFile(file);

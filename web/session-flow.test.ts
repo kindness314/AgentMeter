@@ -24,6 +24,16 @@ test('estimates share only their own currency and subscription equivalents stay 
 	expect(bin.subscriptions.get('USD')).toMatchObject({ samples: 1, value: 9 });
 });
 
+test('equal decimal charges in different intervals tie for the peak without merging subscriptions', () => {
+	const charge = (time: number, amount: number, amountType = 'actual') => usage(time, { currency:'USD', amountType, amount });
+	const { bins } = flowBins([charge(0, 0.1), charge(0, 0.2, 'local'), charge(0, 0.01, 'subscription'),
+		charge(0, 0.05, 'subscription'), charge(1000, 0.3), charge(1000, 0.06, 'subscription')]);
+	for (const bin of [bins[0], bins.at(-1)!]) {
+		expect(bin.costs.get('USD').value).toBe(0.3);
+		expect(bin.subscriptions.get('USD').value).toBe(0.06);
+	}
+});
+
 test('time gaps remain visible and endpoint events and ties land exactly once', () => {
 	const last = usage(60000, { total: 13 });
 	const { bins } = flowBins([usage(0), usage(1, { total: 0 }), usage(60000, { total: 4 }), last]);

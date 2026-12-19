@@ -378,6 +378,13 @@ async function run() {
 	desktop.child.kill();
 	await shown(/采集已停止/);
 	assert.equal(await stopped, true);
+	await shown(/最后更新.*\d\d:\d\d/);
+	await click('[data-tab="sessions"]');
+	await click('[data-tab="overview"]');
+	assert.equal(await evaluate('document.querySelector("#total").textContent'), '12.02K');
+	await click('.periods [data-period="yesterday"]');
+	await shown(/未缓存/);
+	assert.equal(await evaluate('document.querySelector("#content").getAttribute("aria-busy")'), 'false');
 	await desktop.stop();
 	await assert.rejects(startDesktop(data, () => [path.join(workspace, "missing.exe")]), /Worker unavailable/);
 	const final = await startDesktop(data);

@@ -59,6 +59,33 @@ $1 / 1,000,000 tokens per hour (storage price)
 	expect(parseOfficial('google',source.replace('Standard','Batch')).size).toBe(0);
 });
 
+test('Google HTML tables keep paid standard text rates and model aliases within their own section', () => {
+	const row = (name:string,price:string,tag='td') => `<tr><${tag}>${name}</${tag}><${tag}>Free Tier</${tag}><${tag}>\n${price}\n</${tag}></tr>`;
+	const table = `<table><thead>${row('Feature','Paid Tier, per 1M tokens in USD','th')}</thead><tbody>
+		${row('Input price','$2, prompts <= 200k tokens\n$4, prompts > 200k tokens','th')}
+		${row('Output price (including thinking tokens)','$12, prompts <= 200k tokens\n$18, prompts > 200k')}
+		${row('Context caching price','$0.20, prompts <= 200k tokens\n$0.40, prompts > 200k\n$4.50 / 1,000,000 tokens per hour (storage price)')}
+	</tbody></table>`;
+	const source = '## Gemini Pro\n*[`gemini-pro`](/docs/models/gemini-pro) and\n[`gemini-pro-tools`](/docs/models/gemini-pro#tools)*\nStandard\n\n' + table + '\nBatch\n' + table.replace('$12','$6') + '\n[`gemini-other`](/docs/models/gemini-other)';
+	const prices = parseOfficial('google',source);
+	expect([...prices.keys()]).toEqual(['gemini-pro','gemini-pro-tools']);
+	expect(prices.get('gemini-pro-tools')).toMatchObject([{input:2,output:12,cacheRead:0.2},{above:200000,input:4,output:18,cacheRead:0.4}]);
+	for (const invalid of [source.replace('Standard','Batch'),source.replace('USD','EUR'),source.replace('> 200k','> 300k'),source.replace('Input price','Audio input price')]) {
+		expect(parseOfficial('google',invalid).size).toBe(0);
+	}
+});
+
+test('Gemini single rates distinguish implicit caching, audio and storage fees', () => {
+	const source = '## Gemini Flash\n*[`gemini-flash`](/docs/models/gemini-flash)*\nStandard\n' + `<table>
+		<tr><th>Feature</th><th>Free Tier</th><th>Paid Tier, per 1M tokens in USD</th></tr>
+		<tr><th>Input price (text, image, video)</th><th>Free</th><th>$0.10 (text / image / video)\n$0.30 (audio)</th></tr>
+		<tr><td>Output price</td><td>Free</td><td>$0.40</td></tr>
+		<tr><td>Context caching price</td><td>Free</td><td>$0.01\nImplicit caching only (explicit caching is not supported).</td></tr>
+	</table>`;
+	expect(parseOfficial('google',source).get('gemini-flash')).toMatchObject([{input:0.1,output:0.4,cacheRead:0.01}]);
+	expect(parseOfficial('google',source.replace('$0.40','$0.40 (audio)')).size).toBe(0);
+});
+
 test('DeepSeek accepts only a consistent peak multiplier', () => {
 	const rows = [['MODEL','deepseek-flash<sup>(1)</sup>'],['PRICING','1M INPUT TOKENS<br>(CACHE HIT)','OFF-PEAK','$0.003'],['PEAK','$0.006'],
 		['1M INPUT TOKENS (CACHE MISS)','OFF-PEAK','$0.15'],['PEAK','$0.3'],['1M OUTPUT TOKENS','OFF-PEAK','$0.6'],['PEAK','$1.2']];
@@ -72,6 +99,29 @@ test('download size is bounded by decoded bytes even without content length',asy
 	await expect(priceText(new Response('美元'),5)).rejects.toThrow('too large');
 });
 
+test('the first partial observation keeps usable quotes and schedules an early retry',()=>{
+	const data={openai:{models:{'gpt-5.4':{cost:{input:1,output:2}}}}};
+	const first=mergeCatalog(data,null,1,{openai:parseOfficial('openai',standard.replace('$22.50','unknown'))});
+	expect(first.officialStatus.openai).toBe(0);
+	expect(first.referenceUpdated).toBe(1);
+	expect(first.prices[JSON.stringify(['openai','gpt-5.4-mini'])][0].official).toBe(true);
+	expect(mergeCatalog(data,first,2,{openai:parseOfficial('openai',standard)}).officialStatus.openai).toBe(2);
+});
+
+test('a malformed model keeps its last verification while siblings refresh and later removal still ends it',()=>{
+	const key=JSON.stringify(['openai','gpt-5.4']), mini=JSON.stringify(['openai','gpt-5.4-mini']);
+	const initial=mergeCatalog(null,null,1,{openai:parseOfficial('openai',standard)});
+	const broken=parseOfficial('openai',standard.replace('$22.50','unknown').replace('$0.75','$1'));
+	for (const data of [null,{openai:{models:{'gpt-5.4':{cost:{input:1,output:2}}}}}]) {
+		const next=mergeCatalog(data,initial,2,{openai:broken});
+		expect(next.prices[key]).toEqual(initial.prices[key]);
+		expect(next.count).toBe(2);
+		expect(next.officialStatus.openai).toBe(0);
+		expect(next.prices[mini].at(-1)).toMatchObject({checked:2,rule:[{input:1}]});
+		const removed=mergeCatalog(null,next,3,{openai:parseOfficial('openai',standard.replace(/^\| gpt-5\.4 .*$/m,''))});
+		expect(removed.prices[key].at(-1)).toEqual({from:3,rule:null});
+	}
+});
 test('a withdrawn official quote ends at the next verified observation',()=>{
 	const all=parseOfficial('openai',standard), initial=mergeCatalog(null,null,1,{openai:all});
 	const remaining=new Map(all);

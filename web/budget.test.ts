@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test';
 import { defaults, intervalCosts, monthlyWatch, projectCosts, spending, validatePolicy, watchSpan } from './budget.js';
-import { spendText } from './amount.js';
+import { budgetPercent, spendText } from './amount.js';
 import { applyPrices, priceBook } from './pricing.js';
 import { prepareHistory, summarizeHistory } from './analytics.js';
 
@@ -33,10 +33,24 @@ test('project spending uses matching sessions, excludes equivalents and separate
 test('filtered spending reports known zero, tiny charges, currency boundaries and excluded equivalents', () => {
 	const costs = intervalCosts([cost(now,0.1),cost(now,0.2,'estimated'),cost(now,0,'actual','CNY'),
 		cost(now,0.000001,'local','EUR'),cost(now,6,'subscription')]);
-	expect(costs).toEqual([{currency:'USD',spent:0.3,estimated:0.2},{currency:'CNY',spent:0,estimated:0},{currency:'EUR',spent:0.000001,estimated:0.000001}]);
+	expect(costs.map(c => [c.currency,c.spent,c.estimated])).toEqual([['USD',0.3,0.2],['CNY',0,0],['EUR',0.000001,0.000001]]);
 	expect(spendText(costs,1,true)).toContain('USD 0.3 · CNY 0 · EUR <0.0001');
 	expect(spendText([],0,true)).toBe('仅有订阅等价');
 	expect(spendText([],1,false)).toBe('暂无计价');
+});
+
+test('free estimates retain their origin across interval and incremental spending', () => {
+	const actual = cost(now, 0);
+	expect(spendText(intervalCosts([actual]),0,false)).toBe('费用 USD 0');
+	for (const type of ['local','estimated']) {
+		const free = cost(now,0,type);
+		expect(spendText(intervalCosts([actual,free]),0,false)).toBe('费用（含估算） USD 0');
+		const batch = spending([]), combined = spending([]);
+		batch.add(free);
+		combined.merge(structuredClone(batch.result(now)));
+		combined.add(cost(now,1));
+		expect(spendText(combined.result(now).costs,0,false,true)).toBe('估算 USD 1');
+	}
 });
 
 test('monthly spending ignores out-of-month, future, subscription, cache and incomplete amounts', () => {
@@ -64,6 +78,22 @@ test('budget warnings distinguish threshold, exact exhaustion, overrun and month
 	const fractional = { ...defaults, budgets: [{ currency: 'USD', limit: 0.3 }] };
 	expect(monthlyWatch([cost(now, 0.1), cost(now, 0.2)], fractional, now).costs[0]).toMatchObject({ remaining: 0, status: 'reached' });
 	expect(monthlyWatch([cost(date(29, 23), 10)], policy, date(30)).costs[0].status).toBe('empty');
+});
+
+test('rounded budget progress distinguishes missing, free, tiny and just over or under the limit', () => {
+	const usage = (amount: number) => monthlyWatch([cost(now, amount)], policy, now).costs[0];
+	const empty = monthlyWatch([], policy, now).costs[0];
+	expect(budgetPercent(usage(100000), true)).toBe('>999999%');
+	expect(budgetPercent(usage(100000))).toBe('1,000,000%');
+	for (const compact of [false, true]) {
+		expect(budgetPercent(empty, compact)).toBe('');
+		expect(budgetPercent(usage(0), compact)).toBe('0%');
+		expect(budgetPercent(usage(0.00001), compact)).toBe(compact ? '<0.1%' : '<0.01%');
+		expect(budgetPercent(usage(9.99999), compact)).toBe('<100%');
+		expect(budgetPercent(usage(10), compact)).toBe('100%');
+		expect(budgetPercent(usage(10.00001), compact)).toBe('>100%');
+		expect(budgetPercent(usage(12.3456), compact)).toBe(compact ? '123.5%' : '123.46%');
+	}
 });
 
 test('ten thousand cent charges reach the limit exactly for either charge type', () => {
@@ -97,7 +127,7 @@ test('mixed batches preserve separate totals and sub-cent charges across merges'
 	page.costs = page.costs.map(item => ({ ...item }));
 	const charges = spending(budgets);
 	for (let i = 0; i < 5000; i++) charges.merge(page);
-	expect(charges.result(now).costs[0]).toEqual({ currency: 'USD', limit: 100, actual: 50, estimated: 50, count: 10_000,
+	expect(charges.result(now).costs[0]).toEqual({ currency: 'USD', limit: 100, actual: 50, estimated: 50, hasEstimate: true, count: 10_000,
 		spent: 100, daily: 100 / 15, forecast: 193.33333333333, remaining: 0, status: 'reached' });
 	const tiny = spending(budgets);
 	tiny.add(cost(now, 1e-20, 'estimated'));
@@ -153,6 +183,16 @@ test('rolling 60-second peaks cross minute boundaries and stay within exact sess
 	const burst = monthlyWatch(rows, options, now).alerts.find(a => a.kind === 'burst');
 	expect(burst.events).toEqual([rows[1], rows[2], rows[6]]);
 	expect(burst.value).toBe(3);
+});
+
+test('threshold corrections distinguish missing, fractional, low and unsafe counts', () => {
+	for (const [field, min] of [['sessionTokens', 1], ['perMinute', 2]] as const) {
+		const check = (value: number) => () => validatePolicy({ ...defaults, [field]: value });
+		expect(check(NaN)).toThrow(`至少为 ${min} 的整数`);
+		expect(check(min - 1)).toThrow(`至少为 ${min}。`);
+		expect(check(min + 0.5)).toThrow(/须为整数。/);
+		expect(check(Number.MAX_SAFE_INTEGER + 1)).toThrow(/不能超过 9,007,199,254,740,991/);
+	}
 });
 
 test('invalid settings cannot replace stored budget limits', () => {

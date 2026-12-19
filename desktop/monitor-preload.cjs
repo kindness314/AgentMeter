@@ -12,17 +12,27 @@ ipcRenderer.on('monitor:page', (_, id, index, line) => {
 	catch { stream.failed = true; }
 });
 ipcRenderer.on('monitor:visibility', (_, value) => { visible = value; visibility?.(value); });
+async function sensitive(name, ...args) {
+	try { return await ipcRenderer.invoke(`monitor:${name}`, ...args); }
+	catch (error) {
+		// Only the denial marker is useful to the page. Other errors may contain local paths.
+		throw new Error(error.message?.endsWith('MONITOR_CONSENT_DENIED') ? 'MONITOR_CONSENT_DENIED' : 'MONITOR_ACTION_FAILED');
+	}
+}
 contextBridge.exposeInMainWorld("monitor", {
 	snapshot: () => ipcRenderer.invoke("monitor:snapshot"),
+	enhanced: () => ipcRenderer.invoke('monitor:enhanced'),
 	restored: () => ipcRenderer.invoke('monitor:restored'),
 	preferences: value => ipcRenderer.invoke('monitor:preferences', value),
 	catalog: () => ipcRenderer.invoke('monitor:catalog'),
 	updateCatalog: () => ipcRenderer.invoke('monitor:updateCatalog'),
 	digests: () => ipcRenderer.invoke('monitor:digests'),
 	backups: () => ipcRenderer.invoke('monitor:backups'),
-	backup: () => ipcRenderer.invoke('monitor:backup'),
+	backup: () => sensitive('backup'),
+	chooseBackupCopy: () => sensitive('chooseBackupCopy'),
+	disableBackupCopy: () => sensitive('disableBackupCopy'),
 	verify: id => ipcRenderer.invoke('monitor:verify', id),
-	restore: id => ipcRenderer.invoke('monitor:restore', id),
+	restore: id => sensitive('restore', id),
 	cancelRestore: () => ipcRenderer.invoke('monitor:cancelRestore'),
 	layout: () => ipcRenderer.invoke('monitor:layout'),
 	configureLayout: value => ipcRenderer.invoke('monitor:configureLayout', value),
@@ -47,8 +57,8 @@ contextBridge.exposeInMainWorld("monitor", {
 	addSource: tool => ipcRenderer.invoke("monitor:add", tool),
 	removeSource: (tool, instance) => ipcRenderer.invoke("monitor:remove", tool, instance),
 	rebuild: () => ipcRenderer.invoke("monitor:rebuild"),
-	save: (format, text) => ipcRenderer.invoke("monitor:save", format, text),
-	copy: text => ipcRenderer.invoke("monitor:copy", text),
+	save: (format, text) => sensitive('save', format, text),
+	copy: text => sensitive('copy', text),
 	configureBudget: (policy, rates) => ipcRenderer.invoke('monitor:budget', policy, rates),
 	toggleHud: () => ipcRenderer.invoke("monitor:hud"),
 	toggleQuick: () => ipcRenderer.invoke("monitor:quick"),

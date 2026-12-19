@@ -74,6 +74,28 @@ test('24-hour totals distinguish zero from missing, drop expired usage and accep
 	} finally { db.close(); }
 });
 
+test('Claude windows follow first usage per instance, expire on the hour and re-anchor on backfill', () => {
+	const db = openHistory(':memory:'), hour = 3600000, start = new Date(2025,0,15,8).getTime();
+	const config = {perMinute:10, spike:2, book:new Map()};
+	const key = {...stream,tool:'claude'};
+	const usage = (minutes:number,total:number|null) => ({...first,id:String(minutes),time:start+minutes*60000,total});
+	try {
+		db.appendBatch(key,{from:0,to:4,events:[usage(17,20),usage(290,50),usage(300,0),usage(320,null)]});
+		db.appendBatch({...key,instance:'other'},{from:0,to:1,events:[{...usage(140,15),kind:'error',amount:0.25,currency:'USD',amountType:'actual'}]});
+		const blocks = (offset:number) => db.blocks(start+offset,config);
+		expect(blocks(0)).toEqual([]);
+		expect(blocks(5*hour-1)).toMatchObject([
+			{instance:'i1',from:start,to:start+5*hour,total:70,count:2,known:2},
+			{instance:'other',from:start+2*hour,to:start+7*hour,total:15,costs:[{currency:'USD',amount:0.25}]},
+		]);
+		expect(blocks(5*hour)[0]).toMatchObject({from:start+5*hour,total:0,count:1});
+		expect(blocks(6*hour)[0]).toMatchObject({total:0,count:2,known:1});
+		db.appendBatch(key,{from:4,to:5,events:[usage(-90,30)]});
+		expect(blocks(6*hour)[0]).toMatchObject({from:start+4*hour,total:50,count:3,known:2});
+		expect(blocks(10*hour)).toEqual([]);
+		expect(blocks(hour)[0]).toMatchObject({from:start-2*hour,total:50});
+	} finally { db.close(); }
+});
 test('five-minute output speed weights by duration and drops expired, untimed and incomplete samples', () => {
 	const db = openHistory(':memory:');
 	const now = first.time, config = {perMinute:10,spike:2,book:new Map()};
@@ -123,6 +145,117 @@ test('rolling readings expire without writes and include late usage without dist
 	} finally { db.close(); }
 });
 
+test('equal-time usage ties keep the same leading tool after a restart', () => {
+	const path=file(), config={perMinute:3,spike:2,book:new Map()};
+	let db=openHistory(path);
+	try {
+		db.appendBatch({...stream,tool:'pi'},{from:0,to:1,events:[first]});
+		expect(db.live(first.time,config).top).toBe('pi');
+		db.appendBatch({...stream,tool:'claude'},{from:0,to:1,events:[first]});
+		const warm=db.live(first.time,config);
+		db.close();
+		db=openHistory(path);
+		expect(warm).toEqual(db.live(first.time,config));
+		expect(warm.five).toBe(24);
+	} finally { db.close(); }
+});
+
+test('minute alert peaks shrink independently of hourly usage across staggered expirations', () => {
+	const db=openHistory(':memory:'), config={perMinute:2,spike:2,book:new Map()};
+	try {
+		const events=[0,0,0,100,200,300].map((offset,i)=>({...first,id:String(i),time:first.time+offset,
+			kind:i<3?'error':'usage',session:i<3?'a':'b'}));
+		db.appendBatch({...stream,tool:'pi'},{from:0,to:6,events});
+		for (const delta of [300,59999,60000,60100,60200,60300,60000]) {
+			const warm=db.live(first.time+delta,config);
+			expect(warm).toEqual(db.live(first.time+delta,{...config}));
+			expect(warm.hour).toBe(72);
+			db.live(first.time+delta,config);
+		}
+	} finally { db.close(); }
+});
+
+test('late writes preserve time-index order for tied tools and currencies', () => {
+	const path=file(), config={perMinute:3,spike:2,book:new Map()};
+	const db=openHistory(path);
+	try {
+		const row = {...first,amount:1,amountType:'actual',currency:'USD'};
+		db.appendBatch({...stream,tool:'pi'},{from:0,to:1,events:[row]});
+		db.live(first.time,config);
+		db.appendBatch({...stream,tool:'omp'},{from:0,to:1,events:[{...row,time:first.time-1}]});
+		expect(db.live(first.time,config).top).toBe('omp');
+		db.appendBatch({...stream,tool:'omp'},{from:1,to:2,events:[{...row,time:first.time-1,id:'a',currency:'CNY'}]});
+		const cold=openHistory(path);
+		try { expect(db.live(first.time,config)).toEqual(cold.live(first.time,config)); }
+		finally { cold.close(); }
+	} finally { db.close(); }
+});
+
+test('an idle reader skips arrivals already outside the hour and retains the correct daily balance', () => {
+	const db = openHistory(':memory:'), config = {perMinute:2,spike:2,book:new Map()};
+	try {
+		expect(db.live(first.time-1,config).hour).toBeNull();
+		db.appendBatch(stream,a);
+		expect(db.live(first.time+3600001,config)).toMatchObject({hour:null,count:0,day:12});
+		expect(db.live(first.time+86400000,config).day).toBeNull();
+	} finally { db.close(); }
+});
+
+test('today uses local midnight for both rolling periods across daylight saving transitions', () => {
+	const tz = process.env.TZ;
+	try {
+		process.env.TZ = 'America/New_York';
+		for (const now of [new Date(2026,2,10,12).getTime(),new Date(2026,10,3,12).getTime()]) {
+			const db = openHistory(':memory:');
+			try {
+				const events = ['7d','30d'].flatMap(id => {
+					const {from} = range(id,now);
+					return [{...first,id,time:from},{...first,id:id+'-before',time:from-1}];
+				});
+				db.appendBatch(stream,{from:0,to:1,events});
+				const {periods} = db.today(now,{perMinute:2,spike:2,book:new Map()},true);
+				expect(periods.week).toMatchObject({...range('7d',now),total:12});
+				expect(periods.month).toMatchObject({...range('30d',now),total:36});
+			} finally { db.close(); }
+		}
+	} finally { if (tz === undefined) delete process.env.TZ; else process.env.TZ = tz; }
+});
+
+test('warm live and period snapshots agree with a cold reader through late writes, expiry, rollback and midnight', () => {
+	const path = file(), db = openHistory(path);
+	const now = new Date(2026,4,15,12).getTime(), day = 86400000;
+	const config = {perMinute:2,spike:2,book:new Map()};
+	const source = {...stream,tool:'pi',instance:'a:b'};
+	const usage = (id:string, delta:number, total:number|null=5) => ({...first,session:'c',id,time:now+delta,
+		total,input:total,output:2,durationMs:1000,amount:0.2,currency:'USD',amountType:'actual'});
+	function compare(time:number) {
+		const current = db.today(time,config,false);
+		const other = openHistory(path);
+		try {
+			const fresh = other.today(time,config,false);
+			expect(current.periods).toEqual(fresh.periods);
+			expect(current.live).toEqual(fresh.live);
+		} finally { other.close(); }
+		return current;
+	}
+	try {
+		db.appendBatch(source,{from:0,to:2,events:[usage('old',-32*day),usage('prev',-8*day)]});
+		const before = db.today(now,config,false);
+		db.appendBatch(source,{from:2,to:6,events:[usage('late',-1200),usage('b',-1000,null),usage('c',0,0),usage('future',100)]});
+		const after = compare(now);
+		expect(before.periods.all).toMatchObject({total:10,sessions:1});
+		expect(after.live).toMatchObject({hour:5,count:3,speed:2});
+		expect(after.periods.week).toMatchObject({requests:4,sessions:1,total:10});
+		db.appendBatch({...source,instance:'a'},{from:0,to:1,events:[{...usage('err',-500),session:'b:c',kind:'error'}]});
+		expect(compare(now+100).periods.all.sessions).toBe(2);
+		expect(after.periods.all.sessions).toBe(1);
+		expect(after.live?.count).toBe(3);
+		expect(()=>db.appendBatch(source,{from:6,to:8,events:[usage('bad',0),usage('c',0,999)]})).toThrow('conflict');
+		db.appendBatch(source,{from:6,to:7,events:[usage('good',200)]});
+		for (const delta of [200,58800,300000,3600200,day,0]) compare(now+delta);
+	} finally { db.close(); }
+});
+
 test('rolling charges use dated local rates and suppress growth over incomplete baselines', () => {
 	const db = openHistory(file());
 	try {
@@ -150,6 +283,26 @@ test("keeps parent evidence, zero and unknown across reopen without payload", ()
 	expect(db.event(stream, "root", "e3")?.total).toBe(0);
 	db.close();
 	expect(readFileSync(path).includes("PRIVATE_SENTINEL")).toBe(false);
+});
+
+test('canonical Codex archive recovers a restamped parent header only with corroborating fork evidence',()=>{
+	const db=openHistory(':memory:');
+	const session='01910e74-1e22-72f3-9389-9af680ea8cce';
+	const key={...stream,tool:'codex',stream:`rollout-2026-09-08-${session}.jsonl.zst`};
+	const header={session,kind:'session' as const,id:'session',time:first.time,project:'p'};
+	const old={...header,time:first.time+3600000};
+	const batch={from:0,to:2,events:[header,{...first,session}]};
+	try {
+		db.record({...key,stream:'legacy'},{from:0,to:1,events:[old]},'a','');
+		expect(()=>db.record(key,batch,'b','')).toThrow('conflict');
+		db.record({...key,stream:'child'},{from:0,to:1,events:[{...old,session:'child',parent:session,time:old.time-1}]},'c','');
+		expect(()=>db.record({...key,stream:'copy.jsonl'},batch,'d','')).toThrow('conflict');
+		expect(()=>db.record(key,{...batch,events:[{...header,project:'other'}]},'e','')).toThrow('conflict');
+		db.record(key,batch,'f','');
+		db.record({...key,generation:2},batch,'g','');
+		expect(db.event(key,session,'session')?.time).toBe(header.time);
+		expect(db.summary()).toMatchObject({known:1,total:12});
+	} finally {db.close();}
 });
 
 test('OMP project relocation preserves the first path and imports new usage without weakening conflicting measurements',()=>{
@@ -257,6 +410,56 @@ test("snapshot totals exclude failed rows, survive a rollback and never mutate p
 		expect(before).toEqual({count:0,known:0,total:null});
 		expect(failed).toEqual({count:2,known:0,total:null});
 		expect(db.summary()).toEqual({count:3,known:1,total:0});
+	} finally { db.close(); }
+});
+
+test('OMP late path binding retires verified archive copies and retains conflicting evidence for a later scan', () => {
+	const db = openHistory(':memory:');
+	const log = {...stream,tool:'omp',stream:'C:/logs/named.jsonl'};
+	const header = {kind:'session',id:'session',time:first.time,session:'actual'};
+	const usage = {...first,session:'actual',input:10,output:2};
+	const indexed = {...usage,session:'named',ompStream:'c:\\logs\\named.jsonl'};
+	try {
+		db.record({...log,stream:'stats.db'},{from:0,to:1,events:[indexed,{...indexed,id:'different'}]},'a','');
+		db.record({...log,stream:'archive.jsonl'},{from:0,to:1,events:[header,usage,{...usage,id:'different',input:20,total:22}]},'b','');
+		const before = db.sync();
+		expect([...before.rows].filter(e=>e.kind==='usage')).toHaveLength(4);
+		db.record(log,{from:0,to:1,events:[header,usage]},'c','');
+		const after = db.sync(before.cursor);
+		expect(after.append).toBe(false);
+		expect([...after.rows].filter(e=>e.kind==='usage').map(e=>[e.session,e.id,e.total])).toEqual([
+			['actual','different',22],['actual','e1',12],['named','different',12]]);
+		db.record({...log,generation:2},{from:0,to:1,events:[{...header,session:'correct'}]},'d','');
+		expect(db.event(log,'correct','different')?.total).toBe(12);
+		expect(db.summary()).toMatchObject({known:3,total:46});
+	} finally { db.close(); }
+});
+
+test('OMP path conflicts between two provisional requests cannot prove an archive duplicate', () => {
+	const db = openHistory(':memory:');
+	const log = {...stream,tool:'omp',stream:'C:/logs/named.jsonl'};
+	try {
+		db.record({...log,stream:'stats.db'},{from:0,to:1,events:[
+			{...first,session:'named',ompStream:'c:\\logs\\named.jsonl'},
+			{...first,session:'actual',ompStream:'c:\\other\\actual.jsonl'}]},'a','');
+		db.record(log,{from:0,to:1,events:[{kind:'session',id:'session',time:first.time,session:'actual'}]},'b','');
+		expect(db.summary()).toMatchObject({known:2,total:24});
+	} finally { db.close(); }
+});
+
+test('OMP binds the first valid header after an empty prefix without later appended headers stealing the path', () => {
+	const db = openHistory(':memory:');
+	const log = {...stream,tool:'omp',stream:'C:/logs/named.jsonl'};
+	const header = {kind:'session',id:'session',time:first.time,session:'actual'};
+	const path = 'c:\\logs\\named.jsonl';
+	try {
+		db.record({...log,stream:'stats.db'},{from:0,to:1,events:[{...first,session:'named',ompStream:path}]},'a','');
+		db.record(log,{from:0,to:2,events:[]},'b','');
+		db.record(log,{from:2,to:3,events:[header,{...first,session:'actual'}]},'c','');
+		expect(db.ompSessions(log.instance).get(path)).toBe('actual');
+		expect(db.summary()).toMatchObject({known:1,total:12});
+		db.record(log,{from:3,to:4,events:[{...header,session:'other'}]},'d','');
+		expect(db.ompSessions(log.instance).get(path)).toBe('actual');
 	} finally { db.close(); }
 });
 
@@ -794,20 +997,43 @@ test("imports outside the selected sessions do not exhaust the incremental queue
 	} finally { db.close(); }
 });
 
-test("a panel hidden during a large import reloads a complete snapshot", () => {
+test('large late batches remain incremental for both history and billing without replaying prior usage', () => {
 	const db = openHistory(file());
 	try {
 		db.appendBatch(stream,a);
-		const initial = db.sync();
-		expect([...initial.rows]).toHaveLength(2);
-		const imported = Array.from({length:4097},(_,i)=>({...zero,id:`import-${i}`}));
-		db.appendBatch(stream,{from:2,to:4099,events:imported});
-		const result = db.sync(initial.cursor);
-		expect(result.append).toBe(false);
-		const all = [...result.rows];
-		expect(all).toHaveLength(4099);
-		expect(all.some(row=>row.id === first.id && row.total === 12)).toBe(true);
+		let panel = db.sync(), bill = db.charges(first.time,zero.time+1);
+		expect([...panel.rows]).toHaveLength(2);
+		expect([...bill.rows]).toHaveLength(2);
+		let offset = 2;
+		for (const size of [4096,4097,9216]) {
+			const imported = Array.from({length:size},(_,i)=>({...zero,id:`${size}-${i}`,total:i+1,input:i+1}));
+			db.appendBatch(stream,{from:offset,to:offset+=size,events:imported});
+			panel = db.sync(panel.cursor);
+			bill = db.charges(first.time,zero.time+1,bill.cursor);
+			expect(panel.append && bill.append).toBe(true);
+			expect([...panel.rows].map(r=>r.id)).toEqual(imported.map(r=>r.id));
+			expect([...bill.rows].map(r=>r.input)).toEqual(imported.map(r=>r.input));
+		}
+		expect([...db.sync(panel.cursor).rows]).toEqual([]);
 	} finally { db.close(); }
+});
+
+test('a streamed range stays on one snapshot while a later session receives new usage', () => {
+	const path = file(), db = openHistory(path);
+	const reader = new Database(path,{readonly:true});
+	try {
+		db.appendBatch(stream,a);
+		const ranges = [{from:first.time,to:zero.time+1}];
+		reader.exec('BEGIN');
+		const initial = db.sync(undefined,ranges,[],reader);
+		expect(initial.rows.next().value.id).toBe('e2');
+		db.appendBatch(stream,{from:2,to:3,events:[zero]});
+		expect([...initial.rows].map(r=>r.id)).toEqual(['e1']);
+		reader.exec('COMMIT');
+		const delta = db.sync(initial.cursor,ranges);
+		expect(delta.append).toBe(true);
+		expect([...delta.rows].map(r=>r.id)).toEqual(['e3']);
+	} finally { reader.close(); db.close(); }
 });
 
 test('a v4 transcript gains order on replay and keeps its previous usage when an inserted user message remains waiting', () => {
@@ -838,6 +1064,25 @@ for (const version of [2, 3]) test(`v${version} upgrade retains usage and source
 	try {
 		expect(db.summary()).toEqual({count:2,known:1,total:12});
 		expect(db.checkpoint(stream)).toMatchObject({offset:2,anchor:"hash"});
+	} finally { db.close(); }
+});
+
+test('quota windows expire independently at the reset boundary and never become events', () => {
+	const db = openHistory(file());
+	const key = {tool:'codex',instance:'work',stream:'log',generation:0};
+	const primary = {usedPercent:7,windowMinutes:300,resetAt:2000};
+	const secondary = {usedPercent:50,windowMinutes:10080,resetAt:3000};
+	try {
+		const summary = db.summary();
+		db.record(key,{from:0,to:1,events:[],quotas:[{limitId:'a',time:1000,primary,secondary},
+			{limitId:'b',time:1000,primary,secondary}]},'first','');
+		db.record(key,{from:1,to:2,events:[],quotas:[{limitId:'b',time:1500,primary}]},'second','');
+		expect(db.quotas(999)).toEqual([]);
+		expect(db.quotas(1500).map(q=>q.limitId)).toEqual(['b','a']);
+		expect(db.quotas(2000)).toEqual([{tool:'codex',instance:'work',limitId:'a',time:1000,secondary}]);
+		expect(db.quotas(3000)).toEqual([]);
+		expect(db.events()).toEqual([]);
+		expect(db.summary()).toEqual(summary);
 	} finally { db.close(); }
 });
 

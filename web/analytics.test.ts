@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test';
 import { decodeHistoryPage } from './analytics.js';
 import { applyPrices, priceBook } from './pricing.js';
-import { activityHistory, analyze, decodePage, efficiency, efficiencyRows, inputSize, prepareHistory, range, report, summarizeHistory } from './analytics.js';
+import { activityHistory, analyze, decodePage, efficiency, efficiencyRows, inputSize, modelTrend, prepareHistory, range, report, summarizeHistory } from './analytics.js';
 
 const at = (month: number, day: number, hour = 0, year = 2024) => new Date(year, month - 1, day, hour).getTime();
 function row(time: number, data: Record<string, unknown> = {}) {
@@ -157,6 +157,19 @@ test('rolling 24 hours includes now, excludes its lower endpoint and compares th
 	expect(result.comparison?.total).toBe(2);
 	expect(result.metadata.comparisonRange).toEqual({from:span.from-day,to:span.from});
 	expect(result.trend).toHaveLength(2);
+});
+
+test('five hours rolls independently of midnight and compares equal elapsed spans', () => {
+	const now = at(3, 1, 1), width = 5 * 3600000;
+	const span = range('5h', now);
+	expect(span).toEqual({ from: now + 1 - width, to: now + 1 });
+	const options = { ...span, preset: '5h', bucket: 'hour', compare: 'previous' };
+	const result = analyze([-2*width,-width,-width+1,0,1].map((d,i) => row(now+d,{total:2**i})), options);
+	expect(result.metadata.currentWindow).toBe(true);
+	expect(result.totals.total).toBe(12);
+	expect(result.comparison?.total).toBe(2);
+	const prior = at(3,1,1,2023) + 1;
+	expect(analyze([], {...options,compare:'year'}).metadata.comparisonRange).toEqual({from:prior-width,to:prior});
 });
 
 test('local calendar presets cross leap days, Mondays and year boundaries', () => {
@@ -379,6 +392,32 @@ test('search finds mixed-case evidence, zero and unknown fields without joining 
 	expect(analyze(history,{search:'未知'}).events).toEqual(events);
 });
 
+test('search matches displayed names and original values within each field', () => {
+	const usage = row(1,{tool:'claude',entry:'terminal',amountType:'actual',currency:'USD',amount:1,total:7});
+	const error = row(2,{kind:'error',errorClass:'quota',session:'other',model:'actual',total:null});
+	const history = prepareHistory([usage,error]);
+	for (const search of ['Claude Code','claude','CODE','终端','用量','实际金额']) {
+		expect(analyze(history,{search}).events).toEqual([usage]);
+	}
+	for (const search of ['请求错误','配额','quota']) expect(analyze(history,{search}).events).toEqual([error]);
+	expect(analyze(history,{search:'actual'}).events).toEqual([usage,error]);
+	expect(analyze(history,{search:'用量实际金额'}).events).toEqual([]);
+	expect(analyze(history,{search:'实际金额',filters:{tool:'omp'}}).events).toEqual([]);
+});
+
+test('localized session status follows changes across narrowed searches, activity and reports', () => {
+	const history = prepareHistory([row(1,{kind:'active'}),row(2,{total:11})]);
+	expect(summarizeHistory(history,{search:'已'}).eventCount).toBe(0);
+	history.append([row(3,{kind:'completed'})]);
+	expect(summarizeHistory(history,{search:'已完'}).totals.total).toBe(11);
+	const search = '已完成';
+	expect(activityHistory(history,{search}).eventCount).toBe(1);
+	const result = analyze(history,{search});
+	expect(result.events).toEqual(analyze(history,{search:'completed'}).events);
+	expect(result.totals.total).toBe(11);
+	expect(JSON.parse(report(result,'json')).metadata.search).toBe('已应用（隐藏关键词）');
+});
+
 test('narrowed searches retain unselected status evidence and reset across filters, edits and new rows', () => {
 	const start = at(3,1,8);
 	const rows = [row(start,{kind:'active',id:'a'}),row(start+1,{id:'b',model:'Alpha',total:4}),
@@ -438,6 +477,67 @@ test('unknown totals remain missing and currencies never combine across price ty
 		costs: [{ currency: 'USD', amountType: 'actual', amount: 1 }, { currency: 'CNY', amountType: 'actual', amount: 0 }, { currency: 'USD', amountType: 'subscription', amount: 2 }] });
 	expect(analyze([row(1, { input: 10, output: 2 })]).totals.total).toBeNull();
 	expect(analyze([]).totals).toMatchObject({ total: null, speed: null, errorRate: null });
+});
+
+test('model trend ranks filtered usage per local day, keeping tools, providers, zero and unknown distinct', () => {
+	const shared = { model: 'shared', provider: 'host' }, midnight = at(4, 1);
+	const result = analyze([
+		row(midnight - 2, { ...shared, total: 999 }), row(midnight - 1, { ...shared, total: 100 }),
+		row(midnight, { ...shared, tool: 'pi', total: 0 }), row(midnight + 1, { input: 3 }),
+		row(midnight + 2, { ...shared, provider: 'second', total: 4 }),
+		row(midnight + 3, { ...shared, kind: 'error', total: 80 }),
+		row(midnight + 4, { ...shared, failedUsage: true, total: 5 }), row(midnight + 5, shared),
+		row(midnight + 6, { ...shared, instance: 'b', total: 500 }), row(midnight + 7, { ...shared, total: 900 }),
+	], { from: midnight - 1, to: midnight + 7, filters: { instance: 'a' } });
+	const rows = modelTrend(result.events.values(), 'day');
+	expect(rows.map(r => [r.key, r.tool, r.provider, r.model, r.count, r.known, r.total])).toEqual([
+		['2024-04-01', 'omp', 'host', 'shared', 2, 1, 5], ['2024-04-01', 'omp', 'second', 'shared', 1, 1, 4],
+		['2024-04-01', 'pi', 'host', 'shared', 1, 1, 0], ['2024-04-01', 'omp', '未知', '未知', 1, 0, null],
+		['2024-03-31', 'omp', 'host', 'shared', 1, 1, 100],
+	]);
+	expect(modelTrend(result.events, 'week').map(r => r.key)).toEqual([
+		'2024-04-01', '2024-04-01', '2024-04-01', '2024-04-01', '2024-03-25',
+	]);
+	expect(modelTrend([row(midnight, { kind: 'error' })], 'day')).toEqual([]);
+});
+
+test('monthly model usage sums measured counters and exact amounts separately by currency and type', () => {
+	const charge = { provider: 'host', model: 'm', amountType: 'actual', currency: 'USD' };
+	const rows = [row(at(3, 5), { ...charge, amount: 0.1, input: 7, cacheRead: 5, total: 9 }),
+		row(at(3, 6), { ...charge, amount: 0.2, output: 2, cacheRead: 1, total: 0 }),
+		row(at(3, 6, 1), { ...charge, amount: 0, currency: 'CNY' }),
+		row(at(3, 6, 2), { ...charge, amount: 4, amountType: 'subscription' }),
+		row(at(3, 6, 3), { ...charge, input: 0 })];
+	expect(modelTrend(rows, 'month')).toEqual([{
+		key: '2024-03', tool: 'omp', provider: 'host', model: 'm', count: 5, known: 2, total: 9,
+		input: 7, output: 2, cacheRead: 6, cacheWrite: null, unpriced: 1,
+		costs: [{ currency: 'USD', amountType: 'actual', amount: 0.3 }, { currency: 'CNY', amountType: 'actual', amount: 0 },
+			{ currency: 'USD', amountType: 'subscription', amount: 4 }],
+	}]);
+});
+
+test('manual model trend reports escape cells, hide identifiers and omit details from ordinary summaries', () => {
+	const time = at(6, 1), model = '=a|b', provider = ' @host';
+	const result = analyze([row(time, { model, provider, session: 'private-session', request: 'private-request', id: 'private-id',
+		total: 8, output: 0, cacheWrite: 3, amount: 0.5, amountType: 'local', currency: 'CNY' }),
+		row(time + 1, { model: 'excluded', total: 99 })],
+		{ search: 'private-id', filters: { session: 'private-session' }, groupBy: 'request' });
+	const details = modelTrend(result.events, 'day');
+	const json = report(result, 'json', details), csv = report(result, 'csv', details), md = report(result, 'md', details);
+	for (const text of [json, csv, md]) {
+		expect(text).not.toContain('private-');
+		expect(text).not.toContain('excluded');
+	}
+	expect(JSON.parse(json).modelTrend).toEqual([{ key: '2024-06-01', tool: 'omp', provider, model, count: 1, known: 1,
+		total: 8, input: null, output: 0, cacheRead: null, cacheWrite: 3, unpriced: 0,
+		costs: [{ amount: 0.5, currency: 'CNY', amountType: 'local' }] }]);
+	const line = csv.split('\r\n').find(s => s.startsWith('"时段模型明细"'));
+	expect(line).toContain(`"'=a|b","1","1","8","未知","0","未知","3"`);
+	expect(line).toContain(`"omp","' @host","2024-06-01"`);
+	expect(line).toContain('本地估算 CNY 0.5');
+	expect(md).toContain('| 2024-06-01 | omp |  @host | =a\\|b | 1 | 1 | 8 | 未知 | 0 | 未知 | 3 | 0 | 本地估算 CNY 0.5 |');
+	expect(JSON.parse(report(result, 'json')).modelTrend).toBeUndefined();
+	for (const format of ['csv', 'md']) expect(report(result, format)).not.toContain('时段模型明细');
 });
 
 test('pricing distinguishes recorded zero, incomplete cost fields and non-usage events in the same session', () => {
@@ -670,6 +770,9 @@ test('filtered status evidence follows local hours across half-hour DST changes 
 		const rows = [row(rollback - 2), row(rollback - 1, { kind: 'active' }), row(rollback, { kind: 'completed' }),
 			row(rollback + 1), row(midnight - 2), row(midnight - 1, { kind: 'failed' }), row(midnight, { kind: 'completed' }),
 			row(jump - 1), row(jump), row(jump + 1800000)];
+		expect(modelTrend([row(rollback), row(rollback - 1)], 'hour').map(r => r.key)).toEqual([
+			'2024-04-07 01:00 +10:30', '2024-04-07 01:00 +11:00',
+		]);
 		const filters = { kind: 'usage' };
 		const year = activityHistory([...rows, row(midnight + 1)], { filters }).years.get(2024);
 		expect(year.days.size).toBe(3);

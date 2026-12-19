@@ -1,6 +1,6 @@
 ﻿$ErrorActionPreference = 'Stop'
 Import-Module "$PSHOME\Modules\Microsoft.PowerShell.Utility\Microsoft.PowerShell.Utility.psd1"
-$root = Join-Path (Split-Path $PSScriptRoot) ('.tmp\monitor install ' + [guid]::NewGuid())
+$root = Join-Path (Split-Path $PSScriptRoot) ('.tmp\desktop-monitor-install-' + [guid]::NewGuid())
 $payload = Join-Path $root 'payload'
 $target = Join-Path $root 'Local\Programs\AgentMeter'
 $desktop = Join-Path $root 'Desktop'
@@ -24,6 +24,8 @@ try {
     }
     Copy-Item "$PSScriptRoot\monitor-install.ps1" $installer
     Set-Content "$payload\resources\app\.tmp\monitor-worker.exe" 'synthetic'
+    $dll = 'resources\app\.tmp\e_sqlcipher.dll'
+    Set-Content "$payload\$dll" 'cipher-v1'
     Set-Content "$payload\obsolete.dll" 'v1'
     Publish-Fixture 'v1'
     Install-Fixture
@@ -31,6 +33,14 @@ try {
     if ($link.TargetPath -ne $exe -or (Get-Content $exe) -ne 'v1') { throw 'Broken installation' }
     Set-Content $history 'synthetic history'
     Remove-Item "$payload\obsolete.dll"
+    Remove-Item "$payload\$dll"
+    Publish-Fixture 'v2'
+    $rejected = $false
+    try { Install-Fixture } catch { $rejected = $_.Exception.Message -like '安装清单不完整*' }
+    if (!$rejected -or (Get-Content $exe) -ne 'v1' -or (Get-Content "$target\current\$dll") -ne 'cipher-v1') {
+        throw 'Upgrade without SQLCipher did not preserve the working installation'
+    }
+    Set-Content "$payload\$dll" 'cipher-v2'
     Publish-Fixture 'v2'
     Set-Content "$payload\AgentMeter.exe" 'corrupt'
     # Interrupted immediately after moving the working version out of current.

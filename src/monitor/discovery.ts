@@ -1,9 +1,9 @@
-import { readdir } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { lstat, readdir, realpath } from "node:fs/promises";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import * as lines from "./adapters/lines";
 import * as documents from "./adapters/documents";
 import * as databases from "./adapters/databases";
-import type { UsageEvent } from "./events";
+import type { Batch } from "./events";
 import type { Registration } from "./history";
 
 export interface Reader {
@@ -11,12 +11,13 @@ export interface Reader {
 	matches(tool: string, relative: string): boolean;
 	read(input: { tool: string; file: string; relative: string; offset: number; size: number; modified: number;
 		ompSessions?: ReadonlyMap<string,string>; ompCutoff?: (session: string) => number; checkParentReplay?:boolean }):
-		Promise<{ next: number; events: UsageEvent[]; parentReplay?:UsageEvent[] }>;
+		Promise<{ next: number } & Pick<Batch, 'events' | 'parentReplay' | 'quotas'>>;
 	exclude?(tool: string, dir: string): boolean;
 }
 
 export interface Catalog {
 	home?: string;
+	restricted?: boolean;
 	readers: Reader[];
 	defaults(): Promise<Registration[]>;
 }
@@ -24,7 +25,13 @@ export interface Catalog {
 const tools = ["omp", "codex", "claude", "opencode", "gemini", "cursor", "antigravity", "pi", "dsh"];
 const modules = [lines, documents, databases];
 
-export function discover(home: string): Catalog {
+export async function restrictedPath(path:string) {
+	const info = await lstat(path);
+	if (info.isSymbolicLink() || (!info.isDirectory() && (!info.isFile() || info.nlink !== 1)) || relative(path,await realpath(path)) !== '') throw Error('Unsafe collector path');
+	return info;
+}
+
+export function discover(home: string, roots?: unknown): Catalog {
 	const entries: Registration[] = [];
 	for (const tool of tools) {
 		const paths = new Set(modules.flatMap(mod => (mod.roots as Record<string, string[]>)[tool] ?? []));
@@ -33,9 +40,23 @@ export function discover(home: string): Catalog {
 			entries.push({ tool, instance: "default", root: resolve(home, target) });
 		}
 	}
+	const readers = [{ ...lines, incremental: true }, documents, databases];
+	if (roots !== undefined) {
+		if (!isAbsolute(home) || resolve(home) !== home || !Array.isArray(roots) || !roots.length) throw Error('Invalid collector scope');
+		const allowed = roots.map(root=>{
+			if (typeof root !== 'string' || !isAbsolute(root) || resolve(root) !== root) throw Error('Invalid collector root');
+			const fixed = entries.find(entry=>relative(entry.root,root)==='');
+			if (fixed) return fixed;
+			const profile = /^\.omp\/profiles\/([\p{L}\p{N}_-](?:[\p{L}\p{N}_.-]*[\p{L}\p{N}_-])?)\/(?:agent\/sessions|stats\.db)$/iu.exec(relative(home,root).split(sep).join('/'));
+			if (!profile) throw Error('Unsupported collector root');
+			return {tool:'omp',instance:`profile/${profile[1]}`,root};
+		});
+		// Do not enumerate profiles or probe PID files and hooks outside the grant.
+		return {readers,restricted:true,defaults:async()=>allowed};
+	}
 	return {
 		home,
-		readers: [{ ...lines, incremental: true }, documents, databases],
+		readers,
 		async defaults() {
 			const profiles = join(home, ".omp", "profiles");
 			const roots = entries.slice();

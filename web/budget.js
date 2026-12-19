@@ -3,17 +3,33 @@ import { Amount } from './amount.js';
 
 export const defaults = { budgets: [], sessionTokens: 1_000_000, perMinute: 20, spike: 2 };
 
+function validateThreshold(field, label, value, min) {
+	if (Number.isSafeInteger(value) && value >= min) return;
+	let message;
+	if (!Number.isFinite(value)) message = `${label}请填写至少为 ${min} 的整数。`;
+	else if (value < min) message = `${label}至少为 ${min}。`;
+	else if (value > Number.MAX_SAFE_INTEGER) message = `${label}不能超过 9,007,199,254,740,991。`;
+	else message = `${label}须为整数。`;
+	throw Object.assign(new RangeError(message), { field });
+}
+
 export function validatePolicy({ budgets, sessionTokens, perMinute, spike }) {
 	if (!Array.isArray(budgets)) throw new TypeError('预算列表无效。');
 	const currencies = new Set();
-	for (const { currency, limit } of budgets) {
-		if (typeof currency !== 'string' || !/^[A-Z]{3}$/.test(currency) || !Number.isFinite(limit) || limit <= 0)
-			throw new TypeError('请输入三个字母的币种和大于零的预算。');
-		if (currencies.has(currency)) throw new Error(`${currency} 已设置预算，每个币种只需填写一次。`);
+	for (let index = 0; index < budgets.length; index++) {
+		const { currency, limit } = budgets[index];
+		if (typeof currency !== 'string' || !/^[A-Z]{3}$/.test(currency))
+			throw Object.assign(new TypeError('币种须为三个英文字母。'), { index, field: 'currency' });
+		if (currencies.has(currency))
+			throw Object.assign(new Error(`${currency} 已设置预算，每个币种只需填写一次。`), { index, field: 'currency' });
+		if (!Number.isFinite(limit) || limit <= 0)
+			throw Object.assign(new TypeError(`${currency} 每月限额须大于 0。`), { index, field: 'limit' });
 		currencies.add(currency);
 	}
-	if (!Number.isSafeInteger(sessionTokens) || sessionTokens < 1 || !Number.isSafeInteger(perMinute) || perMinute < 2
-		|| !Number.isFinite(spike) || spike <= 1) throw new RangeError('请检查提醒阈值，突增倍数须大于 1。');
+	if (!Number.isFinite(spike) || spike <= 1)
+		throw Object.assign(new RangeError('突增倍数须大于 1。'), { field: 'spike' });
+	validateThreshold('sessionTokens', '单会话 Token 阈值', sessionTokens, 1);
+	validateThreshold('perMinute', '60 秒内请求次数', perMinute, 2);
 }
 
 export function watchSpan(now = Date.now()) {
@@ -24,7 +40,7 @@ export function watchSpan(now = Date.now()) {
 }
 
 function account(currency, limit = null) {
-	return { currency, limit, actual: new Amount(), estimated: new Amount(), count: 0 };
+	return { currency, limit, actual: new Amount(), estimated: new Amount(), hasEstimate: false, count: 0 };
 }
 
 function totalCharge({ actual, estimated }) {
@@ -37,8 +53,11 @@ function totalCharge({ actual, estimated }) {
 const rounded = value => Number(value.toPrecision(14));
 function addCharge(entry, row) {
 	entry.count++;
-	const amount = row.amountType === 'actual' ? entry.actual : entry.estimated;
-	amount.add(row.amount);
+	if (row.amountType === 'actual') entry.actual.add(row.amount);
+	else {
+		entry.hasEstimate = true;
+		entry.estimated.add(row.amount);
+	}
 }
 
 // Preserve currency boundaries and source zeroes when summarizing a filtered report.
@@ -50,7 +69,8 @@ export function intervalCosts(costs) {
 		if (!entry) accounts.set(cost.currency,entry = account(cost.currency));
 		addCharge(entry,cost);
 	}
-	return Array.from(accounts.values(),entry => ({currency:entry.currency, spent:totalCharge(entry).number(), estimated:entry.estimated.number()}));
+	return Array.from(accounts.values(),entry => ({currency:entry.currency, spent:totalCharge(entry).number(),
+		estimated:entry.estimated.number(), hasEstimate:entry.hasEstimate}));
 }
 
 // Reuse project groups so attribution, filters and session drilldown always agree.
@@ -99,7 +119,7 @@ function forecast(cost, elapsed, days) {
 	else if (forecast > limit) status = 'forecast';
 	else if (spent >= rounded(limit * 0.8)) status = 'near';
 	const result = { currency: cost.currency, limit, actual: actual.number(), estimated: estimated.number(), count,
-		spent, daily, forecast, remaining, status };
+		hasEstimate: cost.hasEstimate, spent, daily, forecast, remaining, status };
 	batchAmounts.set(result, { actual: { ...actual }, estimated: { ...estimated } });
 	return result;
 }
@@ -128,6 +148,7 @@ export function spending(budgets) {
 					accounts.set(cost.currency, entry = account(cost.currency));
 				}
 				entry.count += cost.count;
+				entry.hasEstimate ||= cost.hasEstimate;
 				const amounts = batchAmounts.get(cost);
 				if (amounts) {
 					entry.actual.combine(amounts.actual.units, amounts.actual.scale);

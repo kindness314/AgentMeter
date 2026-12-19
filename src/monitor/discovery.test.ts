@@ -26,6 +26,26 @@ function entry(n: number) {
 		} });
 }
 
+test('restricted collector reads only granted roots and rejects directory redirection',async()=>{
+	const {home,path,file} = setup();
+	const root = join(home,'.claude','projects'), other = join(home,'.claude','transcripts');
+	writeFileSync(file,entry(1)+'\n');
+	mkdirSync(other);
+	writeFileSync(join(other,'other.jsonl'),entry(10)+'\n');
+	for (const scope of [null,[],[home],[join(home,'..','sessions')],['.claude']]) expect(()=>discover(home,scope)).toThrow();
+	const catalog = discover(home,[root]);
+	const service = startMonitor(path,catalog);
+	try {
+		await service.refresh();
+		expect(service.snapshot().total).toBe(4);
+		expect(await service.add('claude',other)).toBe(false);
+		renameSync(root,root+'.old');
+		symlinkSync(other,root,'junction');
+		await service.refresh(true);
+		expect(service.snapshot().status).toBe('failed');
+		expect(service.snapshot().total).toBe(4);
+	} finally { await service.stop(); }
+});
 test("discovers safe logs, resumes, survives truncation and duplicate archive imports", async () => {
 	const { home, path, source, file } = setup();
 	writeFileSync(file, entry(1) + "\n" + entry(2).slice(0, 25));
@@ -612,6 +632,42 @@ test("omp keeps historical sessions that exist only in stats.db while preferring
 		await service.rebuild();
 		expect(service.snapshot()).toMatchObject({ known: 4, total: 22 });
 	} finally { await service.stop(); }
+});
+
+test('omp late titled transcript reconciles only its own stats after restart and invalidates the panel cursor', async () => {
+	const {home,path} = setup();
+	const dir = join(home,'.omp','agent','sessions');
+	mkdirSync(dir,{recursive:true});
+	const file = join(dir,'named.jsonl'), time = 1700000000000;
+	const db = new Database(join(home,'.omp','stats.db'));
+	db.exec('CREATE TABLE messages(session_file TEXT,entry_id TEXT,timestamp INTEGER,input_tokens INTEGER,output_tokens INTEGER)');
+	const add = (name:string,id:string,t:number) => db.run('INSERT INTO messages VALUES (?,?,?,3,2)',[name,id,t]);
+	add(file.replaceAll('\\','/'),'same',time-1);
+	add(file,'alias',time+1);
+	add(file,'older',time-10);
+	add(join(dir,'other','named.jsonl'),'other',time);
+	let service = startMonitor(path,discover(home));
+	try {
+		await service.refresh();
+		expect(service.snapshot()).toMatchObject({known:4,total:20});
+		await service.stop();
+		service = startMonitor(path,discover(home));
+		await service.refresh();
+		const before = service.sync();
+		expect([...before.rows].filter(e=>e.kind==='usage')).toHaveLength(4);
+		writeFileSync(file,[{type:'session',id:'actual',timestamp:time},
+			{type:'message',id:'same',timestamp:time,message:{role:'assistant',usage:{input:3,output:2}}},
+			{type:'message',id:'real',timestamp:time+1,message:{role:'assistant',usage:{input:3,output:2}}}]
+			.map(row=>JSON.stringify(row)+'\n').join(''));
+		await service.refresh();
+		const after = service.sync(before.cursor);
+		expect(after.append).toBe(false);
+		expect([...after.rows].filter(e=>e.kind==='usage').map(e=>[e.session,e.id])).toEqual([
+			['actual','older'],['actual','real'],['actual','same'],['named','other']]);
+		add(file,'late',time-5);
+		expect(await service.rebuild()).toBe(true);
+		expect(service.snapshot()).toMatchObject({known:5,total:25});
+	} finally { db.close(); await service.stop(); }
 });
 
 test('omp resolves a titled log by its exact path before stats backfill, including after restart', async () => {

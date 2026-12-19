@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import type { Stats } from "node:fs";
 import { lstat, open, readdir, realpath, stat } from "node:fs/promises";
 import { basename, isAbsolute, join, relative, sep } from "node:path";
-import type { Catalog, Reader } from "./discovery";
+import { restrictedPath, type Catalog, type Reader } from "./discovery";
 import type { Checkpoint, History, Registration } from "./history";
 import type { StreamKey } from "./events";
 
@@ -60,8 +60,8 @@ async function knownLogs(history: History, readers: Reader[], {tool,instance}: R
 }
 
 async function list(root: string, readers: Reader[], tool: string, files: Candidate[], stopped: () => boolean,
-	observe?: (root: string, info: Stats) => void) {
-	const info = await stat(root);
+	observe?: (root: string, info: Stats) => void, restricted = false) {
+	const info = restricted ? await restrictedPath(root) : await stat(root);
 	function push(file: string, relative: string) {
 		const reader = readers.find(r => r.matches(tool, relative));
 		if (reader) files.push({ file, relative, reader });
@@ -74,6 +74,7 @@ async function list(root: string, readers: Reader[], tool: string, files: Candid
 	const pending = [""];
 	while (pending.length && !stopped()) {
 		const dir = pending.pop()!;
+		if (dir && restricted) await restrictedPath(join(root,dir));
 		for (const entry of await readdir(join(root, dir), { withFileTypes: true })) {
 			if (entry.isSymbolicLink() || forbidden.test(entry.name)) continue;
 			const rel = dir ? `${dir}/${entry.name}` : entry.name;
@@ -85,13 +86,13 @@ async function list(root: string, readers: Reader[], tool: string, files: Candid
 }
 
 // Detect truncation followed by regrowth even when the new file is longer than the saved cursor.
-async function anchor(file: string, end: number) {
+async function anchor(file: string, end: number, info: Stats) {
 	const handle = await open(file, "r");
 	try {
 		const length = Math.min(end, 4096);
 		const buffer = Buffer.allocUnsafe(length);
 		const { bytesRead } = await handle.read(buffer, 0, length, end - length);
-		if (bytesRead !== length) throw new Error("malformed");
+		if (bytesRead !== length || fileStamp(await handle.stat()) !== fileStamp(info)) throw new Error("malformed");
 		return createHash("sha256").update(buffer).digest("hex");
 	} finally { await handle.close(); }
 }
@@ -162,9 +163,13 @@ async function ingest(history: History, source: Report, item: Candidate, force: 
 	const previous = item.checkpoint ?? history.checkpoint(key);
 	const incremental = reader.incremental && /\.jsonl$/i.test(relative);
 	// Revisit old checkpoints once when the decoding rules change.
+	// Reuse the existing walk. Keep the new stamp once upgraded, even if the log grows or ages out.
+	const quotaReplay = tool === 'codex' && incremental && (previous?.stamp.startsWith('v10q/') ||
+		(info.size <= 16*1024*1024 && info.mtimeMs >= Date.now()-7*86400000));
 	const version = tool === 'claude' ? 'v10/' : tool === 'opencode' ? 'v3/' :
-		tool === 'codex' ? 'v10/' : tool === 'pi' ? 'v5/' :
-		tool === 'dsh' ? 'v7/' :
+		quotaReplay ? 'v10q/' : tool === 'codex' ? 'v10/' : tool === 'pi' ? 'v5/' :
+		// v7 also checkpointed lower generations that had never been decoded.
+		tool === 'dsh' ? 'v8/' :
 		tool === 'antigravity' && /\.db$/i.test(file) ? 'v5/' :
 		tool === 'gemini' && relative.endsWith('.jsonl') ? 'v4/' :
 		tool === 'omp' ? ompVersion :
@@ -177,16 +182,18 @@ async function ingest(history: History, source: Report, item: Candidate, force: 
 	let offset = 0;
 	if (previous) {
 		key.generation = previous.generation + 1;
-		if (!force && incremental && previous.stamp.startsWith(version) && info.size > previous.offset && previous.anchor === await anchor(file, previous.offset)) {
+		if (!force && incremental && previous.stamp.startsWith(`${version}${info.ino}/`) && info.size > previous.offset && previous.anchor === await anchor(file, previous.offset, info)) {
 			offset = previous.offset;
 			key.generation = previous.generation;
 		}
 	}
 	const ompIndex = tool === 'omp' && /stats\.db$/i.test(file);
 	const ompCutoff = ompIndex ? sessionCutoffs(history,key) : undefined;
-	const batch = await reader.read({ tool, file, relative, offset, size: info.size, modified: info.mtimeMs,
+	const input = { tool, file, relative, offset, size: info.size, modified: info.mtimeMs,
+		logInfo: incremental ? info : undefined, previousAnchor: offset ? previous?.anchor : undefined,
 		checkParentReplay: tool === 'codex' && previous?.stamp.startsWith('v9/'),
-		ompSessions: ompIndex ? history.ompSessions(instance) : undefined, ompCutoff });
+		ompSessions: ompIndex ? history.ompSessions(instance) : undefined, ompCutoff };
+	const batch = await reader.read(input);
 	const next = batch.next;
 	let events = batch.events;
 	// A remaining live transcript does not imply the index contains no older sessions.
@@ -199,8 +206,8 @@ async function ingest(history: History, source: Report, item: Candidate, force: 
 		events = events.filter(event => !history.event(key,event.session,'session'));
 	}
 	if (next === offset && events.length === 0) return;
-	const mark = incremental ? await anchor(file, next) : "";
-	return [key, { from: offset, to: next, events, parentReplay:batch.parentReplay }, stamp, mark];
+	const mark = !incremental ? "" : 'anchor' in batch && typeof batch.anchor === 'string' ? batch.anchor : await anchor(file, next, info);
+	return [key, { from: offset, to: next, events, parentReplay:batch.parentReplay, quotas:batch.quotas }, stamp, mark];
 }
 
 export async function scan(history: History, catalog: Catalog, directory: string, report: Report, roots: Registration[],
@@ -220,6 +227,7 @@ export async function scan(history: History, catalog: Catalog, directory: string
 			const path = resolved?.get(entry);
 			if (path?.status === 'rejected') throw path.reason;
 			const root = path?.value ?? await realpath(entry.root);
+			if (catalog.restricted && relative(entry.root,root) !== '') throw Error('Unsafe collector root');
 			if (contains(directory, root) || contains(root, directory)) throw new Error("overlap");
 			const paths = hints?.get(root);
 			let logs;
@@ -231,7 +239,7 @@ export async function scan(history: History, catalog: Catalog, directory: string
 				}
 			}
 			if (logs) files.push(...logs);
-			else await list(root, catalog.readers, report.tool, files, stopped, observe);
+			else await list(root, catalog.readers, report.tool, files, stopped, observe,catalog.restricted);
 			present = true;
 		} catch (error) {
 			if ((error as NodeJS.ErrnoException).code !== "ENOENT") fail(error);
@@ -305,7 +313,7 @@ export async function scan(history: History, catalog: Catalog, directory: string
 			if (seen.has(identity)) requests.push(null);
 			else {
 				seen.add(identity);
-				requests.push(files[i].metadata ?? stat(path));
+				requests.push(catalog.restricted ? restrictedPath(path) : files[i].metadata ?? stat(path));
 			}
 		}
 		for (const result of await Promise.allSettled(requests)) {
@@ -326,7 +334,8 @@ export async function scan(history: History, catalog: Catalog, directory: string
 	report.duplicateFiles = duplicates;
 	const accepted = read + unchanged;
 	report.status = report.error ? "failed" : accepted ? "active" : present ? "empty" : "missing";
-	if (accepted) {
+	// A committed batch is resumable, but it does not certify the entire source.
+	if (accepted && !stopped() && !report.error && !hints) {
 		if (changed || !report.lastSuccess || time - report.lastSuccess >= 60000) {
 			history.markSuccess(report, time);
 			report.lastSuccess = time;

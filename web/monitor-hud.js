@@ -1,5 +1,5 @@
 import { formatTokens } from './token-format.js';
-import { spendText } from './amount.js';
+import { budgetPercent, spendText } from './amount.js';
 
 const api = window.surface;
 const $ = id => document.getElementById(id);
@@ -46,10 +46,7 @@ function renderBudget(cost) {
 	if (!cost) return;
 	const { currency, limit, remaining, spent, warnings, label, unpriced, estimated } = cost;
 	const known = remaining != null;
-	const percent = 100 * spent / limit;
-	const rounded = +percent.toFixed(1);
-	let usage = known ? `${rounded}%` : '';
-	if (rounded === 100 && remaining) usage = remaining < 0 ? '>100%' : '<100%';
+	const usage = budgetPercent(cost, true);
 	const amount = known ? Number(Math.abs(remaining).toPrecision(5)).toString() : '';
 	const state = !known || warnings ? label : '剩余';
 	const detail = warnings && remaining > 0 ? ` · 余 ${amount}` : remaining === 0 || !known ? '' : ` ${amount}`;
@@ -57,7 +54,7 @@ function renderBudget(cost) {
 	$('remaining').textContent = `${state}${detail}${warnings > 1 ? ` (+${warnings - 1})` : ''}`;
 	button.className = warnings ? 'warning' : '';
 	button.title = [`本月全部工具 · ${currency} · ${label}`, known ? `已用 ${spent} / ${limit}，剩余 ${remaining}` : `限额 ${limit}`,
-		estimated ? `含估算 ${estimated}` : '', unpriced ? `另有 ${exact(unpriced)} 条未计价` : '',
+		cost.hasEstimate ? `含估算 ${estimated}` : '', unpriced ? `另有 ${exact(unpriced)} 条未计价` : '',
 		warnings > 1 ? `${warnings} 个币种有提醒` : '', '点击查看全部预算'].filter(Boolean).join('\n');
 }
 function renderMetrics(current) {
@@ -267,11 +264,13 @@ function renderTaskbar() {
 	pin.style.opacity = data.layout.opacity/100;
 	const unavailable = data.status === 'stopped' || data.status === 'scanning';
 	const [label,count] = sessionIndicator();
-	$('taskbar-total').textContent = formatTokens(data.total);
+	const issue = data.status === 'failed' ? '采集异常' : data.status === 'empty' ? '无来源' : '';
+	$('taskbar-total').textContent = issue || formatTokens(data.total);
+	$('taskbar-total').classList.toggle('warning',!!issue);
 	$('taskbar-label').textContent = unavailable ? (data.status === 'stopped' ? '已停止' : '扫描中') : label;
 	$('taskbar-count').textContent = unavailable ? '—' : number(count);
 	pin.classList.toggle('pending',!!(data.waiting || data.unverified || data.failed || unavailable));
-	pin.title = [`今日 ${exact(data.total)} Token`,health(data),waitingTitle(data.tools),data.unverified ? `待核实 ${data.unverified}` : '',
+	pin.title = [issue,`今日 ${exact(data.total)} Token`,health(data),waitingTitle(data.tools),data.unverified ? `待核实 ${data.unverified}` : '',
 		'悬停或点击向上展开',data.layout.locked ? '已锁定拖动' : '左右拖动调整位置'].filter(Boolean).join(' · ');
 	pin.setAttribute('aria-label',`AgentMeter · ${pin.innerText.replace(/\n/g,' ')} · 查看明细`);
 }
@@ -447,6 +446,8 @@ function render() {
 					order = ids;
 					localStorage.setItem('surfaceOrder',ids.join(','));
 					render();
+					const moved = $(arrow.id);
+					(moved.disabled ? $(`${tool}-${-shift}`) : moved).focus();
 				});
 				arrow.id = `${tool}-${shift}`;
 				arrow.title = `${shift<0?'上移':'下移'} ${label}`;
@@ -479,6 +480,18 @@ for (const [index,item] of modes.querySelectorAll('button').entries()) {
 	item.onclick = () => {
 		closeModes();
 		if (index !== data.mode) api.mode(index);
+	};
+	item.onkeydown = event => {
+		let target;
+		switch (event.key) {
+			case 'ArrowLeft': target = item.previousElementSibling ?? modes.lastElementChild; break;
+			case 'ArrowRight': target = item.nextElementSibling ?? modes.firstElementChild; break;
+			case 'Home': target = modes.firstElementChild; break;
+			case 'End': target = modes.lastElementChild; break;
+			default: return;
+		}
+		event.preventDefault();
+		target.focus({preventScroll:true});
 	};
 }
 $('mode').onclick = () => {
@@ -571,6 +584,12 @@ async function refresh() {
 		if (token !== request) return;
 		last = '';
 		$('status').textContent = '读取失败，正在重试';
+		if (!$('taskbar').hidden) {
+			$('taskbar-total').textContent = '读取失败';
+			$('taskbar-total').classList.add('warning');
+			$('taskbar').title = $('status').textContent;
+			$('taskbar').setAttribute('aria-label',$('taskbar').title);
+		}
 		if (!$('strip').hidden) {
 			$('strip').textContent = '读取失败';
 			$('strip').classList.add('warning');

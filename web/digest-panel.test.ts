@@ -17,6 +17,13 @@ test('archive export preserves incomplete coverage, real zero, and subscription 
 	expect(JSON.parse(digestText(digest,'json')).tools[1].total).toBeNull();
 });
 
+test('Markdown and CSV match the archived amount even beyond 14 significant digits', () => {
+	const amount = 123456.12345678912;
+	const report = { ...digest, costs: [{currency:'USD',amountType:'estimated',amount}] };
+	const saved = JSON.parse(digestText(report,'json')).costs[0].amount;
+	for (const format of ['md','csv']) expect(digestText(report,format)).toContain(`USD ${saved}`);
+});
+
 test('archive totals and per-tool values retain every digit when exported', () => {
 	const report = { ...digest, total: 1234567, tools: [{ ...digest.tools[0], total: 1234567 }] };
 	expect(digestText(report,'md')).toContain('| 全部 | 1234567 |');

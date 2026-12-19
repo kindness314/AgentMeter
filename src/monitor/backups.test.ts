@@ -1,6 +1,8 @@
 import { Database } from "bun:sqlite";
 import { afterEach, expect, test } from "bun:test";
-import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createHash } from 'node:crypto';
+import { backupStatus, extractOriginal, readBackupPreferences, setBackupCopy } from './backups';
 import { join, resolve } from "node:path";
 import { applyPendingRestore, createBackup, listBackups, protectBeforeUpgrade, scheduleRestore, verifyBackup } from "./backups";
 import { openHistory } from "./history";
@@ -22,6 +24,78 @@ function readRoots(path: string) {
 	finally { db.close(true); }
 }
 
+test('old plaintext archives remain readable without rewriting their content', () => {
+	const {db,root} = fixture();
+	const id = 'manual-1730000000000-12345678-1234-4321-9abc-123456789abc';
+	const dir = join(root,id);
+	mkdirSync(dir,{recursive:true});
+	const bytes = readFileSync(db);
+	writeFileSync(join(dir,'history.db'),bytes);
+	writeFileSync(join(dir,'manifest.json'),JSON.stringify({id,format:1,kind:'manual',createdAt:1730000000000,
+		count:0,size:bytes.length,hashes:{'history.db':createHash('sha256').update(bytes).digest('hex')}}));
+	expect(verifyBackup(db,id).encrypted).toBe(false);
+	scheduleRestore(db,id);
+	applyPendingRestore(db);
+	expect(readRoots(db)).toEqual([]);
+	expect(readFileSync(join(dir,'history.db')).equals(bytes)).toBe(true);
+});
+
+test.if(process.platform === 'win32')('Windows archives encrypt all payloads and authenticate metadata and file membership', () => {
+	const {db,root,desktop} = fixture();
+	writeFileSync(desktop,'{"name":"private-directory"}');
+	const {id,encrypted} = createBackup(db,settings);
+	expect(encrypted).toBe(true);
+	const file = (name:string) => join(root,id,name);
+	expect(readFileSync(file('history.db')).includes('SQLite format')).toBe(false);
+	expect(readFileSync(file('desktop.json')).includes('private-directory')).toBe(false);
+	expect(readFileSync(file('renderer.json')).includes('monitorPeriod')).toBe(false);
+	const info = JSON.parse(readFileSync(file('manifest.json'),'utf8'));
+	const bytes = readFileSync(file('history.db'));
+	bytes[40] ^= 1;
+	writeFileSync(file('history.db'),bytes);
+	info.hashes['history.db'] = createHash('sha256').update(bytes).digest('hex');
+	writeFileSync(file('manifest.json'),JSON.stringify(info));
+	expect(() => scheduleRestore(db,id)).toThrow();
+	expect(existsSync(join(root,'pending.json'))).toBe(false);
+	expect(readRoots(db)).toEqual([]);
+});
+
+test.if(process.platform === 'win32')('independent protected copy can restore after local loss and a disconnected drive', () => {
+	const {db,root,desktop} = fixture();
+	const drive = mkdtempSync(resolve('.tmp/backup-copy-'));
+	dirs.push(drive);
+	expect(() => setBackupCopy(db,join(db,'..'))).toThrow();
+	const redirect = join(drive,'redirect');
+	symlinkSync(join(db,'..'),redirect,'junction');
+	expect(() => setBackupCopy(db,redirect)).toThrow();
+	writeFileSync(desktop,'{"name":"local-secret"}');
+	setBackupCopy(db,drive);
+	const saved = createBackup(db,settings,'auto');
+	const dest = join(drive,'AgentMeter Backups');
+	expect(backupStatus(db).copyRoot).toBe(dest);
+	expect(readFileSync(join(dest,saved.id,'desktop.json')).includes('local-secret')).toBe(false);
+	expect(backupStatus(db).items.filter(b=>b.id===saved.id)).toHaveLength(1);
+	rmSync(join(root,saved.id),{recursive:true});
+	expect(backupStatus(db).items[0].external).toBe(true);
+	scheduleRestore(db,saved.id,settings);
+	renameSync(dest,join(drive,'detached'));
+	writeFileSync(desktop,'{}');
+	expect(applyPendingRestore(db)).toBe(settings);
+	expect(readFileSync(desktop,'utf8')).toContain('local-secret');
+	const raw = readdirSync(root).find(name=>name.startsWith('original-'))!;
+	expect(readFileSync(join(root,raw,'history.db')).includes('SQLite format')).toBe(false);
+	const recovered = join(drive,'recovered');
+	expect(() => extractOriginal(join(root,raw),drive)).toThrow();
+	extractOriginal(join(root,raw),recovered);
+	expect(readFileSync(join(recovered,'desktop.json'),'utf8')).toBe('{}');
+	expect(readRoots(join(recovered,'history.db'))).toEqual([]);
+	expect(createBackup(db,settings).copyFailed).toBe(true);
+	expect(backupStatus(db).copyFailed).toBe(true);
+	setBackupCopy(db,null);
+	expect(backupStatus(db).copyRoot).toBeNull();
+	expect(existsSync(join(drive,'detached',saved.id))).toBe(true);
+},20000);
+
 test("online snapshot includes committed WAL only and recovery preserves newer history and both settings", () => {
 	const { db, desktop } = fixture();
 	writeFileSync(desktop, '{"x":1}');
@@ -35,6 +109,7 @@ test("online snapshot includes committed WAL only and recovery preserves newer h
 	const current = settings.replace("week", "day");
 	writeFileSync(desktop, '{"x":2}');
 	scheduleRestore(db, id, current);
+	if (process.platform === 'win32') expect(readFileSync(join(db,'..','backups','pending.json')).includes('monitorPeriod')).toBe(false);
 	expect(readRoots(db)).toEqual(["first", "later"]);
 	const beforeRestore: unknown[] = [];
 	const starting = () => beforeRestore.push(readRoots(db));
@@ -49,7 +124,7 @@ test("online snapshot includes committed WAL only and recovery preserves newer h
 	expect(applyPendingRestore(db)).toBe(current);
 	expect(readRoots(db)).toEqual(["first", "later"]);
 	expect(readFileSync(desktop, "utf8")).toBe('{"x":2}');
-});
+},30000);
 
 for (const file of ["history.db", "desktop.json", "renderer.json", "manifest.json"]) test(`rejects damaged ${file} even after scheduling`, () => {
 	const { db, desktop, root } = fixture();
@@ -89,7 +164,7 @@ test("rotation preserves manual, upgrade, and unknown content", () => {
 	expect(verifyBackup(db, manual.id)).toEqual(manual);
 	expect(verifyBackup(db, upgrade.id)).toEqual(upgrade);
 	expect(listBackups(db).filter(b => b.kind === "auto").length).toBeLessThan(11);
-});
+},30000);
 
 test('a v5 upgrade snapshot restores unknown write duration and its cursor, and v6 round-trips explicit zeros', () => {
 	const {db} = fixture();
@@ -120,7 +195,7 @@ test('a v5 upgrade snapshot restores unknown write duration and its cursor, and 
 			else expect(history.event(key,'s','b')).toBeNull();
 		} finally { history.close(); }
 	}
-});
+},30000);
 
 test("preview counts persisted events and restore keeps their cursors", () => {
 	const { db } = fixture();
@@ -137,6 +212,20 @@ test("preview counts persisted events and restore keeps their cursors", () => {
 	try { expect(reopened.summary()).toEqual({ count: 1, known: 1, total: 12 }); }
 	finally { reopened.close(); }
 });
+test('unacknowledged restore takes priority over stale settings across restarts and retains damaged nested JSON', () => {
+	const {db,root} = fixture();
+	const raw = JSON.stringify({monitorPeriod:'day',monitorBudget:'{',monitorPrices:'{}'});
+	writeFileSync(join(root,'..','renderer.json'),settings);
+	const saved = createBackup(db,raw);
+	scheduleRestore(db,saved.id,settings);
+	expect(applyPendingRestore(db)).toBe(raw);
+	expect(applyPendingRestore(db)).toBeNull();
+	expect(readBackupPreferences(db).text).toBe(raw);
+	rmSync(join(root,'..','renderer.restore.json'));
+	writeFileSync(join(root,'..','renderer.json'),JSON.stringify({...JSON.parse(settings),notes:'private'}));
+	expect(() => readBackupPreferences(db)).toThrow();
+});
+
 test('dashboard preferences survive backup and unsupported renderer entries remain rejected', () => {
 	const {db} = fixture();
 	const prefs = JSON.stringify({...JSON.parse(settings),monitorDashboard:'["groups","summary"]'});

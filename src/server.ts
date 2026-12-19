@@ -373,13 +373,14 @@ export function attachAdapter(adapter: DashboardAdapter): void {
 export async function startServer(
 	adapter: DashboardAdapter,
 	preferredPort?: number,
-	options: { strictPort?: boolean; paths?: Paths } = {},
+	options: { strictPort?: boolean; paths?: Paths; onAdminPassword?: (password: string, port: number) => void } = {},
 ): Promise<ServerHandle> {
 	if (active) {
 		active.adapter = adapter;
 		return active.handle;
 	}
 	const paths = options.paths ?? resolvePaths();
+	const adminEnabled = Boolean(options.onAdminPassword);
 	const clients = new Set<ReadableStreamDefaultController<Uint8Array>>();
 	const refreshBroker = new SessionRefreshBroker(path.resolve(paths.modelsFile));
 	let refreshing: Promise<{ ok: boolean; message: string; extra?: unknown }> | null = null;
@@ -433,8 +434,13 @@ export async function startServer(
 					if (!isLoopbackHost(req, portNow)) return new Response("forbidden", { status: 403 });
 					if (!isOwnOrigin(req, portNow) || req.headers.get('sec-fetch-site') === 'cross-site') return json({ok:false},403);
 					const role = access.role(req.headers.get('authorization'));
+					const summary = url.pathname === '/api/summary';
+					if (role === 'summary' && (!summary || req.method !== 'GET')) return json({ok:false},403);
 					if (url.pathname !== '/api/health') {
-						if (!role) return new Response('Authentication required', { status: 401, headers: {
+						// Re-challenge a cached viewer on the same realm and root path used by the API.
+						const adminLogin = url.pathname === '/admin' && req.method === 'GET';
+						if (adminLogin && !adminEnabled) return json({ ok: false, message: '未启用管理模式' }, 404);
+						if (!role || (adminLogin && role === 'viewer')) return new Response('Authentication required', { status: 401, headers: {
 							'WWW-Authenticate': `Basic realm="omp-${access.realm}"`, 'Cache-Control': 'no-store',
 						} });
 						const session = url.pathname.startsWith('/api/session-refresh/');
@@ -468,6 +474,14 @@ export async function startServer(
 								proof: access.proof(req.headers.get('x-omp-challenge')), ready, collection: { ageMs } });
 						}
 						const current = active?.adapter ?? adapter;
+						if (summary) {
+							if (req.method !== 'GET') return json({},405);
+							const stats = current.snapshots ? current.snapshots()?.stats : statsSnapshot(paths);
+							if (!stats || stats.error) return json({},503);
+							const {requests, sessions, total, cost, toolCalls, failed} = stats.today;
+							const totals = {requests, sessions, tokens:total, cost, toolCalls, failed};
+							return Object.values(totals).every(Number.isFinite) ? json(totals) : json({},503);
+						}
 						if ((url.pathname === "/api/state" || url.pathname === "/api/live") && current.snapshots && !current.snapshots()) {
 							const collection = current.collectionStatus?.();
 							return json({ ok: false, message: collection?.error ? "用量采集失败，正在恢复" : "正在汇总会话", collection }, 503);
@@ -532,6 +546,7 @@ export async function startServer(
 						if (req.method !== "GET") return new Response("method not allowed", { status: 405 });
 						const assets: Record<string, string> = {
 							"/": "index.html",
+							"/admin": "index.html",
 							"/index.html": "index.html",
 							"/app.js": "app.js",
 							"/styles.css": "styles.css",
@@ -575,7 +590,7 @@ export async function startServer(
 	}
 
 	const actualPort = server.port ?? base;
-	try { access = issueAccess(actualPort, paths.home); }
+	try { access = issueAccess(actualPort, paths.home, options.onAdminPassword); }
 	catch (error) { server.stop(true); throw error; }
 	void catalogSnapshot(paths);
 	void settingsSnapshot(paths);

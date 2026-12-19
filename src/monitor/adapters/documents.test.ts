@@ -14,7 +14,7 @@ async function collect(tool: string, relative: string, data: string | Buffer, ne
 		if (newer) await writeFile(`${dir}/${newer}`, "");
 		const size = Buffer.byteLength(data);
 		const batch = await read({tool, relative, file, modified, size, offset: 0});
-		expect(batch.next).toBe(size);
+		expect(batch.next).toBe(newer ? 0 : size);
 		expect(JSON.stringify(batch.events)).not.toContain("PRIVATE");
 		return batch.events;
 	} finally {

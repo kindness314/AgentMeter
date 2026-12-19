@@ -1,10 +1,23 @@
 const displayAmount = new Intl.NumberFormat('zh-CN',{maximumFractionDigits:4});
 export function spendText(costs, unpriced, subscriptions, compact = false) {
 	if (!costs.length) return subscriptions && !unpriced ? '仅有订阅等价' : '暂无计价';
-	const estimated = costs.some(c => c.estimated);
+	const estimated = costs.some(c => c.hasEstimate);
 	const label = (unpriced ? '部分' : '') + (estimated ? (compact ? '估算' : '费用（含估算）') : '费用');
 	const values = costs.map(({currency,spent}) => `${currency} ${spent > 0 && spent < 0.0001 ? '<0.0001' : displayAmount.format(spent)}`);
 	return `${label} ${values.join(' · ')}`;
+}
+
+const budgetRate = new Intl.NumberFormat('zh-CN', { style: 'percent', maximumFractionDigits: 2 });
+const compactRate = new Intl.NumberFormat('zh-CN', { style: 'percent', maximumFractionDigits: 1, useGrouping: false });
+export function budgetPercent({ spent, limit, remaining }, compact = false) {
+	if (remaining == null) return '';
+	const ratio = spent / limit;
+	if (!Number.isFinite(ratio)) return '>100%';
+	if (compact && ratio >= 10000) return '>999999%';
+	const text = (compact ? compactRate : budgetRate).format(ratio);
+	if (text === '0%' && spent > 0) return compact ? '<0.1%' : '<0.01%';
+	if (text === '100%' && remaining !== 0) return remaining < 0 ? '>100%' : '<100%';
+	return text;
 }
 
 // Keep decimal digits at the finest scale seen, including scientific notation.

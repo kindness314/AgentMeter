@@ -2,12 +2,12 @@
 .session-flow .warning + .timeline { margin-top: 8px; }
 .session-flow .flow-summary { font-size: 13px; row-gap: 3px; }
 .flow-summary > :last-child { margin-left: auto; }
-.flow-axis { display: grid; grid-template-columns: minmax(min-content, 1fr); overflow-x: auto; padding: 6px 3px; }
+.flow-axis { position: relative; display: grid; grid-template-columns: minmax(min-content, 1fr); overflow-x: auto; padding: 6px 3px; }
 .flow-plot { display: flex; gap: 3px; border-bottom: 1px solid var(--border); }
 .flow-slot {
 	position: relative;
 	flex: 1;
-	min-width: 26px;
+	min-width: 24px;
 	display: grid;
 	grid-template-rows: 22px 72px;
 	gap: 0;

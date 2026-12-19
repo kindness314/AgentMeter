@@ -1,13 +1,14 @@
 const { existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } = require("node:fs");
 const { randomUUID } = require('node:crypto');
 const { writeFile } = require("node:fs/promises");
-const { createSurfaces } = require("./monitor-hud.cjs");
+const { createSurfaces, acceptsFrame } = require("./monitor-hud.cjs");
 const { spawn } = require("node:child_process");
 const { createInterface } = require("node:readline");
 const path = require("node:path");
 const { pathToFileURL } = require("node:url");
 const { bindLifetime } = require("./monitor-lifetime.cjs");
 const { createWatchHost } = require("./monitor-watch.cjs");
+const { authorize, collectorCommand, settingsFrame } = require('./monitor-isolation.cjs');
 
 const page = path.resolve(__dirname, "../web/monitor.html");
 const worker = path.resolve(__dirname, "../.tmp/monitor-worker.exe");
@@ -30,9 +31,17 @@ function startupGuard(fail, clock) {
 }
 
 function serialPreferences(save) {
-	let confirmed, tail = Promise.resolve();
-	return text => {
+	let confirmed, queued, tail = Promise.resolve();
+	return (text, group) => {
+		// Only pending date changes with otherwise identical settings can supersede each other.
+		if (group !== undefined && queued?.group === group) {
+			queued.text = text;
+			return tail;
+		}
+		const item = queued = { text, group };
 		async function apply() {
+			if (queued === item) queued = undefined;
+			const {text} = item;
 			if (text === confirmed) return true;
 			// A failed acknowledgement may still leave the new file on disk.
 			confirmed = undefined;
@@ -51,7 +60,12 @@ function connect(command, notify) {
 	const child = spawn(executable, args, { windowsHide: true, stdio: ["pipe", "pipe", "ignore"],
 		env: { USERPROFILE, HOME, PATH, SystemRoot, TEMP, TMP } });
 	const queue = [];
-	let ready, failed = false;
+	let ready, failed = false, active, paged = false;
+	function dispatch() {
+		if (failed || active || !queue.length) return;
+		active = queue[0];
+		child.stdin.write(active.more ? '{"type":"more"}\n' : active.line);
+	}
 	const watches = createWatchHost(message => {
 		if (failed || !child.stdin.writable) return;
 		let line = JSON.stringify(message);
@@ -78,7 +92,7 @@ function connect(command, notify) {
 	lines.on("line", line => {
 		if (failed) return;
 		// Forward full history pages unchanged. Consume the smaller billing projection as it arrives.
-		const pending = queue[0];
+		const pending = active;
 		if (line[0] === '[' && (pending?.type === 'events' || pending?.type === 'charges')) {
 			if (pending.receive) pending.receive(line);
 			else pending.pages.push(line);
@@ -87,13 +101,29 @@ function connect(command, notify) {
 		let message;
 		try { message = JSON.parse(line); } catch { fail(); return; }
 		if (message.type === 'maintenance') return guard.maintenance();
-		if (message.type === "ready") return ready.resolve();
+		if (message.type === "ready") {
+			paged = message.paged === true;
+			return ready.resolve(message);
+		}
 		// Unsolicited changes do not consume a queued snapshot or event-page response.
 		if (message.type === "changed") return notify();
 		if (message.type === 'watch') return watches.watch(message.id,message.root);
 		if (message.type === 'unwatch') return watches.unwatch(message.id);
 		if (!pending) return;
+		active = undefined;
+		if (message.type === 'more') {
+			pending.more = true;
+			// Give waiting live reads one turn, then continue the same snapshot.
+			const urgent = queue.filter(item => item.live);
+			if (urgent.length) {
+				const rest = queue.filter(item => !item.live);
+				queue.length = 0;
+				queue.push(...urgent, ...rest);
+			}
+			return dispatch();
+		}
 		queue.shift();
+		dispatch();
 		if (message.type === "summary" || message.type === "overview") pending.resolve(message);
 		else if (message.type === 'end' && pending.receive) pending.resolve(message);
 		else if (message.type === "end") pending.resolve({pages:pending.pages,append:message.append,cursor:message.cursor});
@@ -102,12 +132,15 @@ function connect(command, notify) {
 	function request(type, fields = {}, receive) {
 		const fallback = type === 'dashboard' ? { status: 'stopped', sources: [] } : false;
 		if (failed) return Promise.resolve(fallback);
-		const current = type === 'dashboard' && queue.find(item => item.type === type);
+		const live = type === 'dashboard' || type === 'today';
+		const current = live && queue.find(item => item.type === type);
 		if (current) return current.promise;
-		const item = { ...Promise.withResolvers(), type, fallback, receive };
+		const stream = paged && (type === 'events' || type === 'charges');
+		const line = JSON.stringify({ type, ...fields, paged: stream || undefined }) + '\n';
+		const item = { ...Promise.withResolvers(), type, fallback, receive, live, line };
 		if (type === "events" && !receive) item.pages = [];
 		queue.push(item);
-		child.stdin.write(JSON.stringify({ type, ...fields }) + "\n");
+		dispatch();
 		return item.promise;
 	}
 	async function stop() {
@@ -130,8 +163,8 @@ function trayImage(nativeImage) {
 	return nativeImage.createFromBitmap(pixels, { width: 16, height: 16 });
 }
 
-async function startDesktop(directory, command = file => [worker, file, '--desktop-watch']) {
-	const { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, Tray } = require("electron");
+async function startDesktop(directory, command = file => [worker, file, '--desktop-watch'], enhanced = false) {
+	const { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, net, Tray } = require("electron");
 	const botHeartToken = process.env.OMP_SEE_BOTHEART_TOKEN;
 	delete process.env.OMP_SEE_BOTHEART_TOKEN;
 	let tray, win, lifetime, surfaces, botHeart;
@@ -145,7 +178,9 @@ async function startDesktop(directory, command = file => [worker, file, '--deskt
 		const width = Math.min(bounds.width, area.width), height = Math.min(bounds.height, area.height);
 		bounds = {width, height, x: area.x + Math.floor((area.width-width)/2), y: area.y + Math.floor((area.height-height)/2)};
 	}
-	const connection = connect(command(path.join(directory, "history.db")), () => {
+	if (enhanced) require('node:fs').mkdirSync(directory, {recursive:true});
+	const launch = enhanced ? collectorCommand(process.env.ProgramW6432 || process.env.ProgramFiles) : command(path.join(directory, 'history.db'));
+	const connection = connect(launch, () => {
 		if (win && !win.isDestroyed() && win.isVisible()) win.webContents.send("monitor:changed");
 		surfaces?.changed();
 	});
@@ -154,24 +189,30 @@ async function startDesktop(directory, command = file => [worker, file, '--deskt
 	const preferences = path.join(directory, 'renderer.json');
 	const restored = path.join(directory, 'renderer.restore.json');
 	const settings = { hud: true, quick: false };
+	let requireConsent;
+	function sync(kind, text) {
+		if (enhanced) connection.child.stdin.write(settingsFrame(kind,text));
+	}
 	function save() {
 		writeFileSync(settingsPath + ".new", JSON.stringify(settings));
 		renameSync(settingsPath + ".new", settingsPath);
+		sync('desktop', JSON.stringify(settings));
 	}
 	async function snapshot() {
 		return { ...await connection.request('dashboard'), hud: settings.hud, quick: settings.quick };
 	}
-	function handle(name, action) {
-		const channel = `monitor:${name}`;
+	function register(channel, handler) {
+		ipcMain.handle(channel, handler);
 		channels.push(channel);
-		const owner = win.webContents;
-		ipcMain.handle(channel, (event, ...args) => {
-			// app.exit can destroy the window while a renderer invocation is queued.
-			if (owner.isDestroyed() || win.isDestroyed()) return;
+	}
+	function handle(name, action) {
+		const owner = win.webContents, expected = pathToFileURL(page).href;
+		register(`monitor:${name}`, async (event, ...args) => {
 			const frame = event.senderFrame;
-			if (event.sender !== owner || !frame || frame !== owner.mainFrame || frame.url !== pathToFileURL(page).href) {
-				throw new Error("Unauthorized frame");
-			}
+			const valid = () => !owner.isDestroyed() && !win.isDestroyed() && event.senderFrame === frame && acceptsFrame(event,owner,expected);
+			if (enhanced && ['add','remove','chooseBackupCopy','disableBackupCopy'].includes(name)) throw Error('Unsupported collector action');
+			await authorize(name, requireConsent, valid);
+			if (!valid()) throw Error('MONITOR_CONSENT_DENIED');
 			return action(...args);
 		});
 	}
@@ -184,15 +225,21 @@ async function startDesktop(directory, command = file => [worker, file, '--deskt
 		win?.hide();
 		await connection.stop();
 		win?.destroy();
+		// Keep the sender checks in place for queued HUD reads while the worker stops.
 		for (const channel of channels) ipcMain.removeHandler(channel);
 	}
 	try {
-		await connection.startup;
-		if (existsSync(settingsPath)) Object.assign(settings, JSON.parse(readFileSync(settingsPath, "utf8")));
+		const ready = await connection.startup;
+		if (enhanced) {
+			if (ready.desktop) Object.assign(settings, JSON.parse(Buffer.from(ready.desktop,'base64').toString()));
+			if (ready.restored) writeFileSync(restored, Buffer.from(ready.restored,'base64'));
+			else if (existsSync(restored)) unlinkSync(restored);
+		} else if (existsSync(settingsPath)) Object.assign(settings, JSON.parse(readFileSync(settingsPath, "utf8")));
 		win = new BrowserWindow({ ...bounds, minWidth: 800, minHeight: 600, show: false,
 			backgroundColor: "#0a0d11", webPreferences: { preload: path.join(__dirname, "monitor-preload.cjs"),
 				contextIsolation: true, nodeIntegration: false, sandbox: true } });
 		lifetime = bindLifetime(app, win, cleanup);
+		requireConsent = require('./monitor-consent.cjs').createConsent(enhanced, win);
 		// A quick restore on Windows can leave document.hidden stale after the native window is visible.
 		function sendVisibility() {
 			win.webContents.send('monitor:visibility', win.isVisible() && !win.isMinimized());
@@ -221,7 +268,7 @@ async function startDesktop(directory, command = file => [worker, file, '--deskt
 			if (end && !win.isDestroyed()) win.webContents.send('monitor:page', id, count, null);
 			return end && {append:end.append, cursor:end.cursor};
 		}
-		surfaces = createSurfaces({ snapshot: () => connection.request('today'),
+		surfaces = createSurfaces({ register, snapshot: () => connection.request('today'),
 			charges: (period, receive) => connection.request('charges', period, receive), settings, save, testDisplay, open(tool) {
 			lifetime.show();
 			win.webContents.send("monitor:filter", tool);
@@ -236,13 +283,16 @@ async function startDesktop(directory, command = file => [worker, file, '--deskt
 			} else console.warn('BotHeart 接口端口无效');
 		}
 		handle("snapshot", snapshot);
+		handle('enhanced', () => enhanced);
 		const { readCatalog, updateCatalog } = await import('./monitor-prices.mjs');
 		let catalog, downloading;
 		try { catalog = readCatalog(directory); } catch { catalog = false; }
+		if (enhanced && catalog) sync('prices', JSON.stringify(catalog));
 		handle('catalog', () => catalog);
 		handle('updateCatalog', async () => {
-			if (!downloading) downloading = updateCatalog(directory,catalog || null).then(async next => {
+			if (!downloading) downloading = updateCatalog(directory,catalog || null,net.fetch).then(async next => {
 				catalog = next;
+				if (enhanced) sync('prices', JSON.stringify(catalog));
 				const synced = await connection.request('preferences');
 				surfaces?.changed();
 				return {catalog,synced};
@@ -260,18 +310,28 @@ async function startDesktop(directory, command = file => [worker, file, '--deskt
 			const temp = `${preferences}.${randomUUID()}`;
 			writeFileSync(temp, text, {flag:'wx'});
 			renameSync(temp, preferences);
+			sync('renderer', text);
 			if (!await connection.request('preferences')) return false;
-			if (existsSync(restored)) unlinkSync(restored);
+			if (existsSync(restored)) {
+				if (enhanced) connection.child.stdin.write('!restored\n');
+				unlinkSync(restored);
+			}
 			surfaces?.changed();
 			return true;
 		});
 		handle('preferences', value => {
 			if (!value || !keys.every(key => value[key] === null || typeof value[key] === 'string')) return false;
-			return savePreferences(JSON.stringify(value, keys));
+			return savePreferences(JSON.stringify(value, keys), JSON.stringify([value.monitorBudget,value.monitorPrices,value.monitorDashboard]));
 		});
 		handle('digests', () => connection.request('digests'));
 		handle('backups', () => connection.request('backups'));
 		handle('backup', () => connection.request('backup'));
+		handle('chooseBackupCopy', async () => {
+			const selected = await dialog.showOpenDialog(win,{title:'选择加密副本所在目录',properties:['openDirectory','dontAddToRecent']});
+			if (selected.canceled || !selected.filePaths.length) return null;
+			return connection.request('backupCopy',{root:selected.filePaths[0]});
+		});
+		handle('disableBackupCopy', () => connection.request('backupCopy',{root:null}));
 		handle('cancelRestore', () => connection.request('cancelRestore'));
 		for (const action of ['restore','verify']) handle(action, id => typeof id === 'string' && id.length < 128 && connection.request(action, {id}));
 		handle('layout', () => surfaces.layout());
@@ -325,4 +385,4 @@ async function startDesktop(directory, command = file => [worker, file, '--deskt
 		throw error;
 	}
 }
-module.exports = { startDesktop, startupGuard, serialPreferences };
+module.exports = { startDesktop, startupGuard, serialPreferences, acceptsFrame };

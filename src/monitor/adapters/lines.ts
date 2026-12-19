@@ -1,9 +1,10 @@
-import { closeSync, createReadStream, openSync, readSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { closeSync, createReadStream, fstatSync, openSync, readSync, type Stats } from 'node:fs';
 import { pipeline } from 'node:stream/promises';
 import { setImmediate } from 'node:timers/promises';
 import { createGunzip } from 'node:zlib';
 import { scanArchive } from './zstd';
-import { fillsClaudeCache, type PendingUsage, type UsageEvent } from '../events';
+import { fillsClaudeCache, type PendingUsage, type QuotaReading, type UsageEvent } from '../events';
 
 export const roots: Record<string, string[]> = {
 	omp: ['.omp/agent/sessions'], pi: ['.pi/agent/sessions'],
@@ -90,7 +91,7 @@ interface State {
 	recent?: [string, true | PendingUsage][];
 }
 // Cold resume replays metadata only. Keep hot append cursors bounded and free of message content.
-const cursors = new Map<string, State>();
+const cursors = new Map<string, {state: State; anchor: string}>();
 const split = '输入、输出、缓存读写分列';
 function tokens(u: Row, tool: string) {
 	const codex = tool === 'codex';
@@ -180,7 +181,18 @@ function answered(state: State, id: unknown) {
 	return key && state.questions?.delete(key) && !state.questions.size;
 }
 
-function decode(tool: string, relative: string, state: State, row: Row, position: number): UsageEvent[] {
+function quotaWindow(value: unknown, time: number, now: number) {
+	const {used_percent:usedPercent,window_minutes:windowMinutes,resets_at} = object(value);
+	// The upstream RateLimitWindow permits usage above 100 percent.
+	if (typeof usedPercent !== 'number' || !Number.isFinite(usedPercent) || usedPercent < 0) return;
+	if (typeof windowMinutes !== 'number' || !Number.isSafeInteger(windowMinutes) || windowMinutes <= 0 || windowMinutes > 31*1440) return;
+	const resetAt = (count(resets_at) ?? 0)*1000;
+	if (resetAt <= now || resetAt > time + windowMinutes*60000 + 1000) return;
+	return {usedPercent,windowMinutes,resetAt};
+}
+
+function decode(tool: string, relative: string, state: State, row: Row, position: number,
+	collectQuota?: (limits: Row, time: number) => void): UsageEvent[] {
 	const p = object(row.payload);
 	const m = row.type === 'model_usage' ? row : object(row.message);
 	const stamp = row.timestamp ?? p.timestamp ?? m.timestamp;
@@ -258,6 +270,9 @@ function decode(tool: string, relative: string, state: State, row: Row, position
 		project: state.project, provider: state.provider, model: state.model, entry: state.entry, request };
 	if (header) return [{ ...event, id: 'session', kind: 'session' }];
 	if (codex && row.type === 'event_msg' && p.type === 'token_count') {
+		if (!inherited && p.rate_limits && (typeof stamp === 'string' || typeof stamp === 'number')) {
+			collectQuota?.(object(p.rate_limits),time);
+		}
 		const info = object(p.info);
 		const result = codexUsage(state, info);
 		if (!result || inherited) return [];
@@ -416,7 +431,15 @@ function eventBase({ session, time, project, parent, origin }: UsageEvent) {
 	return { session, time, project, parent, origin };
 }
 
-export async function read(input: { tool: string; file: string; relative: string; offset: number; modified: number; size: number; checkParentReplay?:boolean }) {
+function logAnchor(fd: number, end: number, decoded?: Buffer) {
+	const length = Math.min(end,4096);
+	const buffer = Buffer.allocUnsafe(length);
+	if (readSync(fd,buffer,0,length,end-length) !== length) throw Error('malformed');
+	if (decoded && !buffer.subarray(length-decoded.length).equals(decoded)) throw Error('malformed');
+	return createHash('sha256').update(buffer).digest('hex');
+}
+
+export async function read(input: { tool: string; file: string; relative: string; offset: number; modified: number; size: number; checkParentReplay?:boolean; logInfo?:Stats; previousAnchor?:string }) {
 	const { tool, file, relative, offset, size } = input;
 	if (!matches(tool, relative)) throw Error('unsupported');
 	const events: UsageEvent[] = [];
@@ -424,13 +447,22 @@ export async function read(input: { tool: string; file: string; relative: string
 	const zstd = /\.zst$/i.test(relative);
 	const compressed = zstd || /\.gz$/i.test(relative);
 	const key = `${tool}:${file}`;
-	const cached = cursors.get(key);
-	const state: State = !compressed && offset && cached?.next === offset ? { ...cached } : { next: 0 };
-	if (state.questions) state.questions = new Set(state.questions);
-	if (state.counterIds) state.counterIds = new Map(state.counterIds);
-	// Measured Claude segments can gain a price and cache writes independently.
-	const seen = new Map(state.recent);
+	let state: State = { next: 0 };
+	let anchor: string | undefined;
+	let seen = new Map<string,true | PendingUsage>();
 	let records = 0;
+	let quotas: Map<string,QuotaReading> | undefined;
+	function collectQuota(limits: Row, time: number) {
+		const now = Date.now();
+		if (!Number.isSafeInteger(time) || time <= 0 || time > now) return;
+		// Codex uses the legacy codex meter when the optional limit ID is absent.
+		const limitId = text(limits.limit_id ?? 'codex');
+		if (!limitId?.trim() || (quotas?.get(limitId)?.time ?? 0) > time) return;
+		const primary = quotaWindow(limits.primary,time,now), secondary = quotaWindow(limits.secondary,time,now);
+		if (!primary && !secondary) return;
+		quotas ??= new Map();
+		quotas.set(limitId,{limitId,time,primary,secondary});
+	}
 	let legacy: State | undefined, parentReplay: UsageEvent[] | undefined;
 	function consume(line: Buffer, length: number, pendingTail = false) {
 		const position = state.next;
@@ -456,7 +488,7 @@ export async function read(input: { tool: string; file: string; relative: string
 			parentReplay!.push(event);
 		}
 		if (embedded) { state.embeddedParent = true; return; }
-		for (const event of decode(tool, relative, state, row, position)) {
+		for (const event of decode(tool, relative, state, row, position, position >= offset ? collectQuota : undefined)) {
 			orderState(event,position);
 			if (!Number.isSafeInteger(event.time)) throw Error('malformed');
 			const identity = `${event.session}\0${event.id}`;
@@ -508,24 +540,51 @@ export async function read(input: { tool: string; file: string; relative: string
 			// Avoid a stream pipeline per transcript. Keep the original stat boundary even during appends.
 			const fd = openSync(file, 'r');
 			try {
-				let position = state.next;
+				const before = input.logInfo ?? fstatSync(fd);
+				const cached = offset && cursors.get(key);
+				if (cached && cached.state.next === offset && cached.anchor === (input.previousAnchor ?? logAnchor(fd,offset))) {
+					state = {...cached.state};
+					if (state.questions) state.questions = new Set(state.questions);
+					if (state.counterIds) state.counterIds = new Map(state.counterIds);
+					if (state.recent) seen = new Map(state.recent);
+				}
+				const resumed = state.next;
+				let position = resumed;
+				let last: Buffer | undefined;
 				while (position < size) {
 					const buffer = Buffer.allocUnsafe(Math.min(block, size - position));
 					const n = readSync(fd, buffer, 0, buffer.length, position);
 					if (!n) throw Error('malformed');
-					scan(n === buffer.length ? buffer : buffer.subarray(0, n));
+					last = n === buffer.length ? buffer : buffer.subarray(0, n);
+					scan(last);
 					position += n;
 					if (position < size) await setImmediate();
 				}
+				if (pending) consume(parts.length === 1 ? parts[0] : Buffer.concat(parts,pending),pending,true);
+				// Bind progress to the same open file even if the path is rotated before commit.
+				const start = Math.max(0,state.next-4096), base = size - (last?.length ?? 0);
+				if (state.next) anchor = last && start >= base
+					? createHash('sha256').update(last.subarray(start-base,state.next-base)).digest('hex')
+					: logAnchor(fd,state.next,last?.subarray(0,Math.max(0,state.next-base)));
+				const after = fstatSync(fd);
+				if (before.ino !== after.ino || after.size < before.size) throw Error('malformed');
+				if (after.size === before.size) {
+					if (before.mtimeMs !== after.mtimeMs || before.ctimeMs !== after.ctimeMs) throw Error('malformed');
+				} else {
+					// Growth is safe only while both the resumed prefix and decoded boundary still agree.
+					if (start < base && base !== resumed) throw Error('malformed');
+					if (input.previousAnchor && input.previousAnchor !== logAnchor(fd,offset)) throw Error('malformed');
+					if (anchor && anchor !== logAnchor(fd,state.next)) throw Error('malformed');
+				}
 			} finally { closeSync(fd); }
 		}
-		if (pending) consume(parts.length === 1 ? parts[0] : Buffer.concat(parts, pending), pending, !compressed);
+		if (compressed && pending) consume(parts.length === 1 ? parts[0] : Buffer.concat(parts, pending), pending);
 	} catch (error) {
 		if (error instanceof Error && error.message === 'unsupported') throw error;
 		throw Error(['EPERM','EACCES','EBUSY','ENOENT'].includes((error as NodeJS.ErrnoException).code ?? '') ? 'locked' : 'malformed');
 	}
 	if (records && !state.session) throw Error('unsupported');
-	if (!compressed && state.next) {
+	if (anchor) {
 		cursors.delete(key);
 		if (cursors.size >= 256) cursors.delete(cursors.keys().next().value!);
 		// Segments of a streamed reply can straddle polls and have different timestamps.
@@ -534,7 +593,7 @@ export async function read(input: { tool: string; file: string; relative: string
 			let skip = seen.size - 64;
 			for (const identity of seen.keys()) if (skip-- <= 0) state.recent.push([identity,seen.get(identity)!]);
 		}
-		cursors.set(key, state);
+		cursors.set(key, {state,anchor});
 	}
-	return { next: compressed ? size : state.next, events, parentReplay };
+	return { next: compressed ? size : state.next, anchor, events, parentReplay, quotas: quotas && Array.from(quotas.values()) };
 }

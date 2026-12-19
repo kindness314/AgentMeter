@@ -22,6 +22,11 @@ function keyForDimension(dimension) {
 	};
 }
 
+export function changeValue(row, currency) {
+	if (!currency) return row.total;
+	return row.currency === currency && billable(row) ? row.amount : null;
+}
+
 // Attribute known totals only. No matches in either period is different from a measured zero.
 export function changes(history, metadata, dimension, currency) {
 	const groups = new Map();
@@ -36,7 +41,7 @@ export function changes(history, metadata, dimension, currency) {
 		}
 		const side = item[period];
 		side.count++;
-		const value = currency ? (row.currency === currency && billable(row) ? row.amount : null) : row.total;
+		const value = changeValue(row, currency);
 		if (value == null) return;
 		side.samples++;
 		if (currency) (side.value ??= new Amount()).add(value);
@@ -152,7 +157,11 @@ export function diagnostics(events) {
 		if (row.kind === 'tool_error') { item.toolErrors++; continue; }
 		if (!row.failedUsage) {
 			item.requests++;
-			if (row.request) item.attempts = Math.max(item.attempts, attemptCount(state.attempts ??= new Map(), row));
+			if (row.request) {
+				const count = attemptCount(state.attempts ??= new Map(), row);
+				if (count === 3) (item.retryRequests ??= new Set()).add(row.request);
+				item.attempts = Math.max(item.attempts, count);
+			}
 		}
 		if (row.kind === 'error') { item.errors++; continue; }
 		item.count++;

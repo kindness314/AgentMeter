@@ -10,6 +10,11 @@ const quickSize = {width: 374,height: 520};
 const ratio = value => Math.max(0, Math.min(1, value));
 const defaults = {metrics:['total','health','rate','alerts','budget','tools'],fontSize:13,opacity:100,locked:false};
 
+function acceptsFrame(event,owner,url) {
+	const frame = event.senderFrame;
+	return event.sender === owner && !!frame && !frame.detached && frame === owner.mainFrame && frame.url === url;
+}
+
 function validateLayout(value, displays) {
 	const {metrics,fontSize,opacity,locked,display,mode,taskbarX} = value ?? {};
 	if (!Array.isArray(metrics) || !metrics.length || metrics.length > defaults.metrics.length ||
@@ -152,7 +157,7 @@ function createBudgetReader(charges) {
 		const daily = reply.append && prior.day === day.from ? prior.daily : today;
 		if (daily !== today) daily.merge(today.result(now));
 		const {costs,unpriced,subscriptions} = daily.result(now);
-		const summary = {daily:{unpriced,subscriptions,costs:costs.map(({currency,spent,estimated})=>({currency,spent,estimated}))}};
+		const summary = {daily:{unpriced,subscriptions,costs:costs.map(({currency,spent,estimated,hasEstimate})=>({currency,spent,estimated,hasEstimate}))}};
 		let totals;
 		if (batch) {
 			totals = reply.append ? prior.totals : budget.spending(budgets);
@@ -169,7 +174,7 @@ function createBudgetReader(charges) {
 		const top = costs.reduce((a,b) => fraction(b) > fraction(a) ? b : a);
 		return { currency: top.currency, remaining: top.remaining, spent: top.spent, limit: top.limit,
 			status: top.status, label: budget.budgetStatus[top.status], warnings: costs.filter(budget.budgetWarning).length,
-			unpriced, estimated: top.estimated };
+			unpriced, estimated: top.estimated, hasEstimate: top.hasEstimate };
 	}
 	return { configure, read };
 }
@@ -206,7 +211,7 @@ function createTodayReader(snapshot, notify, budget) {
 	};
 }
 
-function createSurfaces({snapshot,charges,open,settings,save,testDisplay}) {
+function createSurfaces({register,snapshot,charges,open,settings,save,testDisplay}) {
 	const {BrowserWindow,ipcMain,screen} = require('electron');
 	const file = path.join(__dirname,'../web/monitor-hud.html');
 	const url = pathToFileURL(file).href;
@@ -376,14 +381,13 @@ function createSurfaces({snapshot,charges,open,settings,save,testDisplay}) {
 		return true;
 	}
 	function sender(event) {
-		if (event.senderFrame?.url !== url || event.senderFrame !== event.sender.mainFrame) return;
-		return [hud,quick,pin].find(win => win && !win.isDestroyed() && win.webContents === event.sender);
+		return [hud,quick,pin].find(win => win && !win.isDestroyed() && acceptsFrame(event,win.webContents,url));
 	}
 	function surfaceLayout(win) {
 		return {mode,trigger:win === pin,docked:mode !== taskbarMode && !!position?.side,
 			layout:win === quick ? defaults : style,glass:win === hud ? lens?.state() : null};
 	}
-	ipcMain.handle('surface:read', async event => {
+	register('surface:read', async event => {
 		const win = sender(event);
 		if (!win) return;
 		return {...await today.read(),quick:win === quick,...surfaceLayout(win)};
@@ -500,7 +504,6 @@ function createSurfaces({snapshot,charges,open,settings,save,testDisplay}) {
 	refreshHud();
 	return {toggleHud,toggleQuick,trayClick,configureBudget,layout,configureLayout,readToday:today.read,changed:today.changed,destroy() {
 		for (const name of changes) screen.off(name,reposition);
-		ipcMain.removeHandler('surface:read');
 		ipcMain.off('surface:command',command);
 		lens?.release();
 		if (lens) require('@hicccc77/electron-liquid-glass').shutdown();
@@ -510,4 +513,4 @@ function createSurfaces({snapshot,charges,open,settings,save,testDisplay}) {
 		quick?.destroy();
 	}};
 }
-module.exports = {createSurfaces,createTodayReader,createBudgetReader,place,drop,dropdownBounds,taskbarBounds,summarize,validateLayout,displayState,confinedPoint,tools};
+module.exports = {acceptsFrame,createSurfaces,createTodayReader,createBudgetReader,place,drop,dropdownBounds,taskbarBounds,summarize,validateLayout,displayState,confinedPoint,tools};

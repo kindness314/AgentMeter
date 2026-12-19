@@ -1,0 +1,54 @@
+name: Platform tests
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  filesystem:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: '1.4.4'
+          no-cache: true
+          token: ''
+      - run: bun install --frozen-lockfile --ignore-scripts
+      - name: Test settings edits, symlinks and file locking
+        run: bun test ./src/actions.test.ts
+      - name: Test session path aliases
+        run: bun test ./src/usage-aggregation.test.ts -t 'aliases'
+      - name: Test scan protection against replaced directory links
+        run: bun test ./src/monitor/discovery.test.ts -t 'replaced directory links'
+      - name: Check prices, budgets and report calculations
+        run: bun test desktop/official-prices.test.ts web/pricing.test.ts web/budget.test.ts web/analytics.test.ts desktop/monitor-hud.test.ts desktop/monitor.test.ts
+      - name: Prepare verified SQLCipher library
+        if: runner.os == 'Windows'
+        run: powershell -NoProfile -File scripts/monitor-sqlcipher.ps1
+      - name: Check collection, recovery, snapshots and desktop permissions
+        if: runner.os == 'Windows'
+        run: bun test src/monitor/adapters/lines.test.ts src/monitor/adapters/documents.test.ts src/monitor/adapters/databases.test.ts src/monitor/discovery.test.ts src/monitor/service.test.ts src/monitor/history.test.ts src/monitor/backups.test.ts src/monitor/protected-history.test.ts desktop/monitor-botheart.test.ts desktop/monitor-consent.test.ts desktop/monitor-isolation.test.ts
+      - name: Check compiled worker
+        if: runner.os == 'Windows'
+        run: bun run test:monitor-worker
+      - name: Check installer upgrades and rollback
+        if: runner.os == 'Windows'
+        run: powershell -NoProfile -File scripts/monitor-install.test.ps1
+      - name: Check isolated installer rollback without elevation
+        if: runner.os == 'Windows'
+        run: powershell -NoProfile -File scripts/monitor-isolation-install.test.ps1
+      - name: Check background collection and pipe protocol without service registration
+        if: runner.os == 'Windows'
+        run: powershell -NoProfile -File scripts/monitor-isolation.test.ps1

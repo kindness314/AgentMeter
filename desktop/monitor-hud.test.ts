@@ -191,7 +191,10 @@ test('daily HUD price isolates midnight, late charges, new currencies and incomp
 	expect(next.daily.costs).toMatchObject([{currency:'USD',spent:0.3},{currency:'CNY',spent:0}]);
 	expect(next.daily.subscriptions).toBe(1);
 	expect(next.budget.spent).toBe(50.3);
-	expect((await reader.read(2,now+day)).daily.costs).toEqual([]);
+	expect(next.daily.costs[1].hasEstimate).toBe(false);
+	rows.push(charge(0,now,'CNY'));
+	expect((await reader.read(3,now+2)).daily.costs[1]).toMatchObject({spent:0,hasEstimate:true});
+	expect((await reader.read(3,now+day)).daily.costs).toEqual([]);
 });
 
 test('unavailable waiting sessions remain separate from confirmed counts without leaking IDs', () => {

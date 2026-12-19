@@ -36,7 +36,7 @@
 		<section id="query" aria-label="查询条件">
 			<div class="line">
 				<select id="filter-tool" aria-label="工具"></select>
-				<input type="search" id="search" aria-label="搜索历史" aria-keyshortcuts="Control+f" title="Ctrl+F 搜索项目、模型、会话或请求，Esc 清除搜索" placeholder="搜索项目、模型、会话或请求　Ctrl+F" spellcheck="false" autocomplete="off">
+				<input type="search" id="search" aria-label="搜索历史" aria-keyshortcuts="Control+f" title="Ctrl+F 搜索项目、模型、会话、请求或界面名称（如已完成、限流），Esc 清除搜索" placeholder="搜索项目、模型、会话或状态　Ctrl+F" spellcheck="false" autocomplete="off">
 				<button id="filter-toggle" aria-controls="filters" aria-expanded="false">更多筛选</button>
 				<button id="reset" class="plain">重置</button>
 				<button id="hud-switch" role="switch" aria-checked="true" title="显示或隐藏桌面浮窗">浮窗</button>
@@ -45,6 +45,7 @@
 			<div class="periods" role="group" aria-label="时间范围">
 				<button data-period="today">今天</button>
 				<button data-period="yesterday">昨天</button>
+				<button data-period="5h">近 5 小时</button>
 				<button data-period="24h">近 24 小时</button>
 				<button data-period="7d">近 7 天</button>
 				<button data-period="30d">近 30 天</button>
@@ -56,18 +57,28 @@
 					<option value="" disabled>更多日期</option>
 					<option value="lastWeek">上周</option><option value="lastMonth">上月</option><option value="year">今年</option>
 				</select>
+				<button id="check-history" title="重新读取所有已接入的来源，补齐离线期间的记录">核对历史</button>
 			</div>
 			<div id="dates" class="line" hidden>
-				<label>开始日期<input id="from" type="date" required></label>
-				<label>结束日期<input id="to" type="date" required></label>
-				<span class="muted">含首尾两天，按本地时间统计</span>
+				<label>开始日期<input id="from" type="date" required aria-describedby="date-hint"></label>
+				<label>结束日期<input id="to" type="date" required aria-describedby="date-hint"></label>
+				<span id="date-hint" class="muted" role="status">含首尾两天，按本地时间统计</span>
+				<button id="swap-dates" class="link" hidden>交换日期</button>
 			</div>
 			<div id="filters" hidden></div>
 			<div id="selection" class="line" hidden></div>
 		</section>
 		<div id="detail" class="line" hidden></div>
+		<div id="report-actions" class="heading report" hidden>
+			<h2>用量报告</h2>
+			<label>格式<select id="format"><option value="md">Markdown</option><option value="csv">CSV</option><option value="json">JSON</option></select></label>
+			<button id="copy" disabled>复制报告</button>
+			<button id="save" class="primary" disabled>导出报告</button>
+			<button id="open-digests">自动报告</button>
+		</div>
 		<section id="content" aria-label="查询结果" aria-busy="true">
 			<section id="live" aria-label="实时用量" hidden></section>
+			<section id="usage-windows" aria-label="额度与用量窗口" hidden></section>
 		</section>
 		<section id="settings" hidden>
 			<div class="heading switches">
@@ -97,17 +108,20 @@
 				<button id="add-source" class="primary">添加目录</button>
 				<button id="rebuild">重建索引</button>
 			</div>
-			<p class="muted">只读扫描工具的本地记录。可为同一工具添加多个目录，按实例区分。移除目录后将停止采集该来源。</p>
+			<p id="source-help" class="muted">只读扫描工具的本地记录。可为同一工具添加多个目录，按实例区分。移除目录后将停止采集该来源。</p>
 			<p class="muted" id="source-health"></p>
 			<div id="sources"></div>
 		</section>
-		<footer>关闭窗口后可从系统托盘重新打开。要停止后台采集，请在托盘菜单中选择「退出」。</footer>
+		<footer>关闭窗口后仍会采集。可从托盘重新打开，或选「退出」停止采集。</footer>
 	</main>
 	<dialog id="digest-dialog" aria-labelledby="digest-title">
-		<div class="heading"><h2 id="digest-title">自动报告</h2><button id="close-digests">关闭</button></div>
-		<p class="muted">全部工具 · 按本地时间统计完整周期，不受当前筛选影响。新入库的历史记录和调价会更新相关报告。</p>
+		<div class="heading">
+			<h2 id="digest-title">自动报告</h2>
+			<span id="digest-message" role="status"></span>
+			<button id="refresh-digests">刷新</button><button id="close-digests" autofocus>关闭</button>
+		</div>
+		<p class="muted">按本地时间汇总全部工具的完整周期，不受当前筛选影响。补录或调价后，点「刷新」查看最新数据。</p>
 		<div id="digest-content"></div>
-		<p id="digest-message" role="status"></p>
 	</dialog>
 	<dialog id="dashboard-dialog" aria-labelledby="dashboard-title">
 		<div class="heading"><h2 id="dashboard-title">自定义概览</h2><button id="cancel-dashboard">取消</button></div>
@@ -136,13 +150,20 @@
 	<dialog id="backup-dialog" aria-labelledby="backup-title">
 		<div class="heading"><h2 id="backup-title">本地备份</h2><button id="close-backups">关闭</button></div>
 		<p class="muted path" id="backup-directory"></p>
+		<p class="muted" id="backup-protection">Windows 新备份由当前用户加密。恢复需要原 Windows 用户及其密钥。</p>
+		<div class="line" id="backup-copies">
+			<strong>独立副本</strong>
+			<button id="choose-backup-copy">选择目录</button>
+			<button id="disable-backup-copy" hidden>停止复制</button>
+		</div>
+		<p id="backup-destination" class="muted path"></p>
 		<div id="backup-pending" class="line"></div>
 		<div id="backup-list"></div>
 		<p class="muted">恢复会在下次启动时替换历史和已备份设置。当前库会先备份，源日志保留，仍在来源目录的记录会再次采集。</p>
 		<p id="backup-result" role="status"></p>
 	</dialog>
 	<dialog id="budget-dialog" aria-labelledby="budget-title">
-		<form id="budget-form" autocomplete="off">
+		<form id="budget-form" autocomplete="off" novalidate>
 			<div class="heading"><h2 id="budget-title">月度预算与提醒</h2><button type="button" id="cancel-budget">取消</button></div>
 			<p class="muted">每月 1 日按本地时间重新累计。移除限额不会删除历史费用。</p>
 			<div id="limits"></div>
@@ -155,26 +176,29 @@
 			</div>
 			<p class="muted">实时提醒也用上述倍数比较相邻两个 5 分钟的用量。最近 60 秒单会话请求数达到阈值或请求错误达到 3 次时提醒。</p>
 			<p id="budget-error" class="warning" role="alert"></p>
-			<div class="line"><button class="primary" id="save-budget">保存设置</button></div>
+			<div class="line">
+				<button type="button" class="link warning" id="budget-fix" aria-describedby="budget-error" hidden>定位错误</button>
+				<button class="primary" id="save-budget">保存设置</button>
+			</div>
 		</form>
 	</dialog>
 	<dialog id="rate-dialog" aria-labelledby="rate-title">
-		<form id="rate-form" autocomplete="off">
+		<form id="rate-form" autocomplete="off" novalidate>
 			<div class="heading"><h2 id="rate-title">添加单价</h2><button type="button" id="cancel-rate">取消</button></div>
 			<div class="rate-fields">
 				<label>工具<select id="rate-tool"></select></label>
 				<label>币种<input id="rate-currency" maxlength="3" pattern="[a-zA-Z]{3}" required placeholder="USD / CNY"></label>
 				<label>供应商<input id="rate-provider" maxlength="1024" placeholder="留空只匹配未记录供应商的用量"></label>
-				<label>模型<input id="rate-model" maxlength="1024" required placeholder="与来源中的模型名称完全一致"></label>
+				<label>模型<input id="rate-model" maxlength="1024" required pattern=".*\S.*" placeholder="与来源中的模型名称完全一致"></label>
 			</div>
-			<div class="heading"><h2>每百万 Token 单价</h2><label>生效日期<input id="rate-from" type="date" min="0001-01-01" max="9999-12-31"></label></div>
+			<div class="heading"><h2>每百万 Token 单价</h2><label>生效日期<input id="rate-from" type="date" min="0001-01-01" max="9999-12-31" aria-describedby="rate-period"></label></div>
+			<p id="rate-period" aria-live="polite"></p>
 			<div class="rate-fields">
 				<label>普通输入<input id="rate-input" type="number" min="0" step="any" required></label>
 				<label>输出<input id="rate-output" type="number" min="0" step="any" required></label>
 				<label>缓存读取<input id="rate-cacheRead" type="number" min="0" step="any" required></label>
 				<label>缓存写入<input id="rate-cacheWrite" type="number" min="0" step="any" required></label>
 			</div>
-			<p id="rate-period" aria-live="polite"></p>
 			<p class="muted" id="rate-hint"></p>
 			<p id="rate-error" role="alert" class="warning"></p>
 			<div class="line"><button type="button" id="remove-rate">删除单价</button><button class="primary" id="save-rate">保存并重新估算</button></div>
@@ -185,7 +209,11 @@
 		<div id="day-body"></div>
 	</dialog>
 	<dialog id="session-dialog" aria-labelledby="session-title">
-		<div class="heading"><h2 id="session-title">会话详情</h2><button id="close-session" autofocus>关闭</button></div>
+		<div class="heading">
+			<h2 id="session-title">会话详情</h2>
+			<button id="session-scope" aria-controls="session-body" hidden>查看完整会话</button>
+			<button id="close-session" autofocus>关闭</button>
+		</div>
 		<div id="session-body"></div>
 	</dialog>
 	<dialog id="event-dialog" aria-labelledby="event-title">

@@ -205,13 +205,13 @@ app.on('login', (event, contents, details, auth, callback) => {
 	try { access = readAccess(Number(url.port || 80)); } catch { return; }
 	if (auth.realm !== `omp-${access.realm}`) return;
 	event.preventDefault();
-	callback('admin', access.admin);
+	callback('viewer', access.viewer);
 });
 
 function loadHudPage() {
 	pageFailed = false;
 	// A failed navigation can also emit did-finish-load for Chromium's error page.
-	void win.loadURL(new URL("hud.html", baseUrl).toString()).catch(() => {});
+	void win.loadURL(new URL("hud.html", new URL(baseUrl).origin).toString()).catch(() => {});
 }
 
 function createWindow() {

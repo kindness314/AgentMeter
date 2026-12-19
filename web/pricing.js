@@ -60,14 +60,15 @@ export function localTariff(rule, row) {
 }
 
 const validPrice = value => Number.isFinite(value) && value >= 0;
-function validVersions(versions, updated) {
-	if (!Array.isArray(versions) || !versions.length || versions[0]?.from !== 0 || !versions[0].rule) return false;
+function validVersions(versions, updated, reference = false) {
+	if (!Array.isArray(versions) || !versions[0]?.rule || (!reference && versions[0].from !== 0)) return false;
 	let previous = 0;
 	for (const version of versions) {
 		// Multiple observations in the same millisecond use the last one.
 		if (!Number.isSafeInteger(version?.from) || version.from < previous || version.from > updated) return false;
 		previous = version.from;
 		if (version.official != null && typeof version.official !== 'boolean') return false;
+		if (reference && version.official) return false;
 		if (version.official && (!Number.isSafeInteger(version.checked) || version.checked < version.from || version.checked > updated)) return false;
 		if (version.conflict != null && typeof version.conflict !== 'boolean') return false;
 		const rates = version.rule;
@@ -87,6 +88,13 @@ function validVersions(versions, updated) {
 	return true;
 }
 
+function publicPeriods(versions,provider) {
+	return versions.map(({from,rule,official,checked,conflict}) => ({from,rule:rule?.map(({above,input,output,cacheRead,cacheWrite,cacheWriteLong,peakFactor}) => ({
+		above,input,output,cacheRead,cacheWrite, currency:'USD', source:official ? 'official' : 'models.dev', provider, observedFrom:from,
+		...(official ? {checked,conflict,cacheWriteLong,peakFactor} : {}),
+	})) ?? null}));
+}
+
 // The desktop cache reader and the renderer must accept the same histories.
 export function validCatalog(catalog, hosts) {
 	if (!Number.isSafeInteger(catalog?.updated) || catalog.updated < 0 || catalog.updated > 8640000000000000
@@ -94,6 +102,12 @@ export function validCatalog(catalog, hosts) {
 		|| !catalog.prices || typeof catalog.prices !== 'object' || Array.isArray(catalog.prices)) return false;
 	if (catalog.officialStatus != null && (typeof catalog.officialStatus !== 'object' || Array.isArray(catalog.officialStatus)
 		|| Object.values(catalog.officialStatus).some(n => !Number.isSafeInteger(n) || n < 0))) return false;
+	if (catalog.references != null) {
+		if (typeof catalog.references !== 'object' || Array.isArray(catalog.references)) return false;
+		for (const [key,versions] of Object.entries(catalog.references)) {
+			if (!Object.hasOwn(catalog.prices,key) || !validVersions(versions,catalog.updated,true)) return false;
+		}
+	}
 	let active = 0;
 	for (const [key,versions] of Object.entries(catalog.prices)) {
 		let pair;
@@ -105,10 +119,8 @@ export function validCatalog(catalog, hosts) {
 		const [provider,model] = pair;
 		let models = hosts.get(provider);
 		if (!models) hosts.set(provider,models = new Map());
-		models.set(model,versions.map(({from,rule,official,checked,conflict}) => ({from,rule:rule?.map(({above,input,output,cacheRead,cacheWrite,cacheWriteLong,peakFactor}) => ({
-			above,input,output,cacheRead,cacheWrite, currency:'USD', source:official ? 'official' : 'models.dev', provider, observedFrom:from,
-			...(official ? {checked,conflict,cacheWriteLong,peakFactor} : {}),
-		})) ?? null})));
+		const reference = catalog.references?.[key];
+		models.set(model,{primary:publicPeriods(versions,provider),reference:reference && publicPeriods(reference,provider)});
 	}
 	return active === catalog.count;
 }
@@ -206,21 +218,40 @@ function publicRate(book,row,input,latest=false,equivalent=false) {
 	if (!catalog || !row.model) return;
 	const host = row.provider || defaultProviders[row.tool];
 	const time = latest ? Infinity : row.time;
-	let rates = applicableRate(catalog.get(host)?.get(row.model),time);
+	let model = catalog.get(host)?.get(row.model);
+	let rates = applicableRate(model?.primary,time);
+	const routed = rates;
 	// For equivalence only, a client may name a routing service instead of the
 	// publisher. Require the exact published model ID; never strip model suffixes.
 	if (equivalent && rates?.[0].source !== 'official') {
 		const id = publisherModel(row.model);
 		const publisher = publisherOf(id);
 		if (publisher && (publisher !== host || id !== row.model)) {
-			const published = applicableRate(catalog.get(publisher)?.get(id),time);
-			if (published?.[0].source === 'official' || !rates) rates = published;
+			const candidate = catalog.get(publisher)?.get(id);
+			const published = applicableRate(candidate?.primary,time);
+			if (published?.[0].source === 'official' || !rates) {
+				model = candidate;
+				rates = published;
+			}
 		}
 	}
 	if (!rates) return;
+	const rate = scheduledRate(contextRate(rates,input),row.time,latest);
+	if (rate?.source === 'official' && !localTariff(rate,row)) {
+		const reference = applicableRate(model.reference,time);
+		if (reference) {
+			const fallback = contextRate(reference,input);
+			if (localTariff(fallback,row)) return fallback;
+		}
+		if (routed && rates !== routed) return contextRate(routed,input);
+	}
+	return rate;
+}
+
+function contextRate(rates,input) {
 	let index = rates.length - 1;
 	while (index && input <= rates[index].above) index--;
-	return scheduledRate(rates[index],row.time,latest);
+	return rates[index];
 }
 
 function applicableRate(periods, time) {

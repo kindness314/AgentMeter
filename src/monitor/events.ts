@@ -17,6 +17,7 @@ export type UsageEvent = {
 	time: number;
 	kind: string;
 	// Reconciliation metadata stays out of the events table and renderer payloads.
+	ompStream?: string;
 	replaces?: string[];
 	codexDuplicateOf?: string;
 	codexLegacy?: Partial<Record<'input' | 'output' | 'cacheRead' | 'cacheWrite' | 'total', number>>;
@@ -41,9 +42,23 @@ export function revisedUsage(event: UsageEvent, previous?: UsageEvent) {
 	return event;
 }
 
+export interface QuotaWindow {
+	usedPercent: number;
+	windowMinutes: number;
+	resetAt: number;
+}
+
+export interface QuotaReading {
+	limitId: string;
+	time: number;
+	primary?: QuotaWindow;
+	secondary?: QuotaWindow;
+}
+
 export interface Batch {
 	from: number;
 	to: number;
 	events: UsageEvent[];
 	parentReplay?: UsageEvent[];
+	quotas?: QuotaReading[];
 }

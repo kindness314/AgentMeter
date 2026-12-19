@@ -1,0 +1,143 @@
+name: Windows unsigned ZIP and provenance
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  build:
+    if: github.repository == 'kindness314/AgentMeter' && github.event.repository.visibility == 'public' && github.ref == 'refs/heads/main'
+    runs-on: windows-2025
+    timeout-minutes: 20
+    outputs:
+      transfer-id: ${{ steps.transfer.outputs.artifact-id }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: '1.4.4'
+          no-cache: true
+          token: ''
+      - run: bun install --frozen-lockfile --ignore-scripts
+      - run: node node_modules/electron/install.js
+      - run: powershell -NoProfile -File scripts/monitor-sqlcipher.ps1
+      - name: Exercise authenticated pipes and signing rejection paths
+        shell: powershell
+        run: |
+          & ./scripts/monitor-isolation.test.ps1
+          & ./scripts/monitor-signing.test.ps1
+      - name: Launch, reinstall and test the real Windows service before attestation
+        shell: powershell
+        run: |
+          $archive = & ./scripts/monitor-release.ps1 -LocalUnsigned | Select-Object -Last 1
+          & ./scripts/monitor-package.test.ps1 -LocalUnsigned -HostedWindows
+          & ./scripts/monitor-service.test.ps1 -Archive $archive
+          New-Item -ItemType Directory -Path transfer | Out-Null
+          Move-Item -LiteralPath $archive, "$archive.sha256" -Destination transfer
+      - id: transfer
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: build-input-${{ github.run_attempt }}
+          path: transfer/
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+  attest:
+    needs: build
+    runs-on: ubuntu-24.04
+    outputs:
+      bundle-id: ${{ steps.bundle.outputs.artifact-id }}
+    timeout-minutes: 10
+    permissions:
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build.outputs.transfer-id }}
+          merge-multiple: true
+          path: package
+      - name: Check transfer before attesting
+        working-directory: package
+        run: |
+          files=(AgentMeter-*-win-x64-unsigned.zip)
+          [[ ${#files[@]} == 1 && -f "${files[0]}" ]]
+          sha256sum --check --strict "${files[0]}.sha256"
+      - id: provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          create-storage-record: false
+          subject-path: |
+            package/AgentMeter-*-win-x64-unsigned.zip
+            package/AgentMeter-*-win-x64-unsigned.zip.sha256
+      - name: Include the offline bundle
+        working-directory: package
+        env:
+          BUNDLE: ${{ steps.provenance.outputs.bundle-path }}
+        run: |
+          files=(AgentMeter-*-win-x64-unsigned.zip)
+          cp -- "$BUNDLE" "${files[0]}.jsonl"
+      - name: Verify both subjects against the expected workflow and commit
+        working-directory: package
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh attestation trusted-root > "$RUNNER_TEMP/trusted_root.jsonl"
+          files=(AgentMeter-*-win-x64-unsigned.zip)
+          for subject in "${files[0]}" "${files[0]}.sha256"; do
+            gh attestation verify "$subject" --repo "$GITHUB_REPOSITORY" \
+              --bundle "${files[0]}.jsonl" --custom-trusted-root "$RUNNER_TEMP/trusted_root.jsonl" \
+              --deny-self-hosted-runners --source-ref refs/heads/main --source-digest "$GITHUB_SHA" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/monitor-provenance.yml" \
+              --signer-digest "$GITHUB_SHA" --predicate-type https://slsa.dev/provenance/v1
+          done
+      - id: bundle
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: provenance-input-${{ github.run_attempt }}
+          path: package/AgentMeter-*-win-x64-unsigned.zip.jsonl
+          if-no-files-found: error
+          retention-days: 1
+
+  deliver:
+    needs: [build, attest]
+    runs-on: windows-2025
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build.outputs.transfer-id }},${{ needs.attest.outputs.bundle-id }}
+          merge-multiple: true
+          path: package
+      - name: Obtain a trusted root independently of the download
+        shell: cmd
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh attestation trusted-root > "%RUNNER_TEMP%\trusted_root.jsonl"
+      - name: Verify the downloaded ZIP and checksum offline on Windows
+        shell: powershell
+        run: |
+          $archives = @(Get-ChildItem -LiteralPath package -File -Filter 'AgentMeter-*-win-x64-unsigned.zip')
+          if ($archives.Count -ne 1) { throw 'Expected exactly one unsigned ZIP' }
+          & ./scripts/monitor-verify-provenance.ps1 -Archive $archives[0].FullName -SourceCommit $env:GITHUB_SHA -TrustedRoot "$env:RUNNER_TEMP\trusted_root.jsonl"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: AgentMeter-win-x64-unsigned-${{ github.sha }}
+          path: |
+            package/AgentMeter-*-win-x64-unsigned.zip
+            package/AgentMeter-*-win-x64-unsigned.zip.sha256
+            package/AgentMeter-*-win-x64-unsigned.zip.jsonl
+          if-no-files-found: error
+          compression-level: 0

@@ -425,6 +425,14 @@ async function inspect(win) {
 	for(let i=0;i<80 && !await evaluate(`!!document.querySelector('#interval-cost')`);i++) await delay(50);
 	await click('#interval-cost');
 	assert.ok(await evaluate(`document.body.dataset.page==='stats' && ${selectedPeriod}==='all'`));
+	await click('#unpriced-models summary');
+	const unpricedRows = () => evaluate(`document.querySelector('#unpriced-models[open] tbody')?.innerText`);
+	await until(unpricedRows, 'unpriced models expand');
+	const missingPrices = await unpricedRows();
+	await click('#unpriced');
+	assert.equal(await unpricedRows(), missingPrices);
+	await click('#remove-filter-pricing');
+	assert.equal(await unpricedRows(), missingPrices);
 	await click('[data-tab="overview"]');
 	console.log('HUD daily cost, share, usage and session shortcuts verified');
 	await click('#hud-switch');
@@ -441,6 +449,21 @@ async function inspect(win) {
 		assert.equal(await evaluate(`${selectedPeriod}`),expected);
 		assert.equal(await evaluate(`document.querySelector('#total')?.textContent`),sum);
 	};
+	await checkPeriod('.periods [data-period="5h"]','5h','2.25K');
+	assert.match(await evaluate("document.querySelector('.range-title').innerText"),/近 5 小时/);
+	assert.match(await evaluate("document.querySelector('#live').innerText"),/450 Token\/分/);
+	assert.equal(await evaluate("document.querySelector('#bucket').value"),'hour');
+	await click('#model-trend summary');
+	await until(()=>evaluate(`document.querySelectorAll('#model-trend tbody tr').length === 2`),'hourly model and source split');
+	assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll('#model-trend tbody tr'),r=>[r.cells[1].textContent,r.cells[2].textContent,r.cells[4].querySelector('[title]').title])`),[['sample','omp','1,475'],['sample','Pi','775']]);
+	await evaluate("document.querySelector('#model-trend').scrollIntoView({block:'center'})");
+	await evaluate('new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve(true))))');
+	assert.ok(await evaluate(`(() => { const cell = document.querySelectorAll('#model-trend tbody tr')[1].cells[5];
+		const rect = cell.getBoundingClientRect(); return cell.textContent.includes('USD 0.125') && rect.bottom <= innerHeight && rect.right <= innerWidth; })()`));
+	fs.writeFileSync(path.resolve(__dirname,'../.tmp/monitor-models.png'),(await win.webContents.capturePage()).toPNG());
+	await click('#model-trend summary');
+	await until(()=>evaluate("!document.querySelector('#model-trend').open"),'model report collapses');
+	await evaluate('document.querySelector("#query").scrollIntoView()');
 	await checkPeriod('#live [data-period="24h"]','24h','2.25K');
 	assert.equal(await evaluate(`document.querySelector('#bucket').value`),'hour');
 	assert.match(await evaluate(`document.querySelector('.range-title').innerText`),/近 24 小时/);
@@ -481,6 +504,14 @@ async function inspect(win) {
 	assert.ok(await evaluate(`document.activeElement === Array.from(document.querySelectorAll('.hour-map button')).at(-1)`));
 	await heatKey('Home');
 	assert.ok(await evaluate(`document.activeElement === document.querySelector('.hour-map button')`));
+	assert.ok(await evaluate(`(() => {
+		const readout = document.querySelector('.hour-heatmap .readout');
+		const original = readout.textContent;
+		document.querySelector('.hour-map span.heat-cell').dispatchEvent(new PointerEvent('pointerenter'));
+		const preview = readout.textContent;
+		document.querySelector('.hour-map').dispatchEvent(new PointerEvent('pointerleave'));
+		return preview !== original && readout.textContent === original && readout.title === document.activeElement.title;
+	})()`));
 	await evaluate('document.activeElement.click()');
 	assert.ok(await evaluate(`document.querySelector('#day-dialog[open] [data-event]') !== null`));
 	await evaluate(`new Promise(resolve => {
@@ -529,12 +560,18 @@ async function inspect(win) {
 	await evaluate(`document.querySelector('.equivalent-costs').scrollIntoView({block:'center'})`);
 	await capture('equivalent');
 	await click('#toggle-scenarios');
-	const input = (id,value) => evaluate(`(() => { const field=document.getElementById(${JSON.stringify(id)});field.value=${JSON.stringify(value)};field.dispatchEvent(new Event(field.tagName==='SELECT'?'change':'input')); })()`);
+	const input = (id,value) => evaluate(`(() => { const field=document.getElementById(${JSON.stringify(id)});field.value=${JSON.stringify(value)};field.dispatchEvent(new Event(field.tagName==='SELECT'?'change':'input',{bubbles:true})); })()`);
 	for (const key of ['input','cacheRead','cacheWrite','output']) await input(`scenario-${key}`,'1000');
 	assert.match(await read(), /模拟总额 USD 6\.125/);
 	await input('subscription-price','3.0625');
 	assert.match(await read(), /没有符合条件的用量/);
 	await input('subscription-mode','simulated');
+	assert.match(await read(), /回本倍数 2 倍/);
+	await input('subscription-currency','CNY');
+	assert.equal(await evaluate('document.querySelector("#subscription-price").value'),'');
+	await input('subscription-price','12');
+	await input('subscription-currency','usd');
+	assert.equal(await evaluate('document.querySelector("#subscription-price").value'),'3.0625');
 	assert.match(await read(), /回本倍数 2 倍/);
 	await capture('scenarios');
 	await evaluate('document.querySelector("#subscription-result").scrollIntoView({block:"center"})');
@@ -562,6 +599,18 @@ async function inspect(win) {
 		const exact = await evaluate('document.querySelector("#digest-total [title]")?.title');
 		assert.equal(exact ?? await digestTotal(), expected.total?.toLocaleString('zh-CN') ?? '—');
 	}
+	await input('digest-kind','week');
+	await input('digest-format','csv');
+	const reportChoice = () => evaluate(`Array.from(document.querySelectorAll('#digest-content select'),s=>s.selectedOptions[0].text)`);
+	const weekly = await reportChoice();
+	await click('#close-digests');
+	await click('#open-digests');
+	for (let i=0;i<60 && !await evaluate('!!document.querySelector("#digest-kind")');i++) await delay(50);
+	assert.deepEqual(await reportChoice(),weekly);
+	await click('#refresh-digests');
+	for (let i=0;i<60 && !await evaluate('document.querySelector("#digest-message").innerText === "已刷新"');i++) await delay(50);
+	assert.equal(await evaluate('document.querySelector("#digest-message").innerText'),'已刷新');
+	assert.deepEqual(await reportChoice(),weekly);
 	await click('#close-digests');
 	await click('[data-tab="settings"]');
 	await capture('settings');
@@ -577,6 +626,16 @@ async function inspect(win) {
 	await click('#cancel-layout');
 	await click('#edit-budget');
 	await checkDialog('budget-dialog');
+	await input('spike','1');
+	await input('perMinute','1');
+	await click('#save-budget');
+	assert.equal(await evaluate('document.activeElement.id'), 'spike');
+	await input('spike','2');
+	assert.ok(await evaluate(`document.activeElement.id==='spike' && document.querySelector('#perMinute[aria-invalid="true"]')?.getAttribute('aria-describedby')==='budget-error'`));
+	await click('#budget-fix');
+	assert.equal(await evaluate('document.activeElement.id'), 'perMinute');
+	await input('perMinute','20');
+	assert.ok(await evaluate(`document.querySelector('#budget-fix').hidden && !document.querySelector('#budget-error').textContent`));
 	await click('#cancel-budget');
 	await click('#add-rate');
 	await checkDialog('rate-dialog');
@@ -637,7 +696,15 @@ async function inspect(win) {
 	await search('ADDED-INCREMENTALLY','10');
 	await search('added-','20');
 	await search('added-after','10');
-	await search('session-6','2.27K');
+	const restoredSearch = await evaluate(`(() => {
+		const field = document.getElementById('search');
+		field.value = 'session-6';
+		field.dispatchEvent(new Event('input'));
+		document.querySelector('[data-group="pi"]').click();
+		document.getElementById('return-group').click();
+		return [field.value, document.getElementById('total').innerText];
+	})()`);
+	assert.deepEqual(restoredSearch,['session-6','2.27K']);
 	await evaluate(`document.dispatchEvent(new KeyboardEvent('keydown',{key:'f',ctrlKey:true}))`);
 	assert.ok(await evaluate(`document.activeElement.id==='search' && document.activeElement.selectionEnd===9`));
 	await evaluate(`document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape'}))`);
@@ -676,9 +743,22 @@ async function inspect(win) {
 	await choose('from','2000-01-02');
 	await choose('to','2000-01-01');
 	assert.match(await read(), /结束日期不能早于开始日期/);
-	await choose('from','2000-01-01');
+	const dates = () => evaluate(`['from','to'].map(id=>document.getElementById(id).value)`);
+	await click('.periods [data-period="custom"]');
+	assert.deepEqual(await dates(),['2000-01-02','2000-01-01']);
+	assert.equal(await evaluate('document.activeElement.id'),'to');
+	await click('#swap-dates');
+	assert.deepEqual(await dates(),['2000-01-01','2000-01-02']);
+	await choose('to','2000-01-01');
 	for (let i=0;i<40 && !(await read()).includes('没有符合条件的事件');i++) await delay(50);
 	assert.match(await read(),/没有符合条件的事件/);
+	await choose('from','');
+	await click('.periods [data-period="custom"]');
+	assert.deepEqual(await dates(),['','2000-01-01']);
+	assert.equal(await evaluate('document.activeElement.id'),'from');
+	await click('.periods [data-period="today"]');
+	await click('.periods [data-period="custom"]');
+	assert.deepEqual(await dates(),['2000-01-01','2000-01-01']);
 	// Both older uses belong to today's session. Its full view must recover the deferred one.
 	for (const id of ['prior-a','prior-b']) fs.appendFileSync(path.join(sessions,'6.jsonl'),
 		JSON.stringify({type:'message',id,timestamp:new Date(now - 2*86400000 + 1000).toISOString(),
@@ -697,6 +777,9 @@ async function inspect(win) {
 	assert.equal(await evaluate(`document.querySelector('#change-unit').closest('section').querySelector('dd').innerText`), '+330');
 	await click('table[aria-label="消耗变化归因"] tbody button');
 	assert.ok(await evaluate('document.querySelector("#day-dialog").open && !!document.querySelector("#day-body [data-event]")'));
+	assert.ok(await evaluate(`document.querySelector('#day-body h2').innerText.includes('已知 Token') && document.querySelector('#day-body th:nth-child(2)').innerText.includes('Token')`));
+	await click('#day-body .period-links button:last-child');
+	assert.ok(await evaluate(`document.activeElement.matches('#day-body h2') && document.activeElement.innerText.includes('对比期')`));
 	await click('#close-day');
 	await click('.periods [data-period="yesterday"]');
 	await click('.periods [data-period="30d"]');
@@ -749,7 +832,7 @@ async function inspect(win) {
 	const ids = () => evaluate('Array.from(document.querySelectorAll("#session-body [data-event]"),node=>node.dataset.event)');
 	const todayIds = await ids();
 	assert.ok(todayIds.includes('inside-today') && !todayIds.includes('session'));
-	await evaluate(`Array.from(document.querySelectorAll('#session-body button')).find(b=>b.textContent==='查看完整会话').click()`);
+	await click('#session-scope');
 	for (let i=0;i<60 && !(await ids()).includes('prior-b');i++) await delay(50);
 	assert.deepEqual(await ids(),['session','prior-a','prior-b',...todayIds]);
 	await evaluate('document.querySelector(".session-flow").scrollIntoView({block:"center"})');
@@ -759,6 +842,14 @@ async function inspect(win) {
 	assert.ok(await evaluate('document.querySelector("#event-dialog").open'));
 	await click('#close-event');
 	await capture('session-flow');
+	const interval = () => evaluate('document.querySelector(".flow-details").innerText');
+	const selectedInterval = await interval();
+	await click('#session-scope');
+	assert.deepEqual(await ids(),todayIds);
+	await click('#session-scope');
+	for (let i=0;i<60 && !(await ids()).includes('prior-b');i++) await delay(50);
+	assert.deepEqual(await ids(),['session','prior-a','prior-b',...todayIds]);
+	assert.equal(await interval(),selectedInterval);
 	await click('#close-session');
 	await click('[data-tab="overview"]');
 	await click('#reset');
@@ -785,7 +876,9 @@ async function inspect(win) {
 	await ensurePanelVisible();
 	// Drain creation notifications, then anchor both rounds to a fresh three-second sweep interval.
 	await delay(350);
-	assert.equal(await evaluate('window.monitor.rebuild()'), true);
+	await evaluate(`document.querySelector('#check-history').click()`);
+	await until(()=>evaluate(`document.querySelector('#notice').textContent.includes('已核对所有可读取的历史记录')`),'manual history check finished');
+	assert.deepEqual(await state(),seeded);
 	const deadline = performance.now() + 2500;
 	await delay(350);
 	assert.deepEqual(await state(), seeded);
@@ -819,16 +912,49 @@ async function inspect(win) {
 	await click('#session-count button');
 	assert.equal(await evaluate(`document.querySelectorAll('#content [data-session]').length`),0);
 	await click('#toggle-records');
+	const sessionPager = '.session-list .pager';
+	assert.ok(await evaluate(`(() => {
+		const list = document.querySelector('.session-list .list');
+		const grid = list.querySelector('.scroll');
+		window.scrollBy(0, list.getBoundingClientRect().top - innerHeight + 80);
+		grid.dispatchEvent(new WheelEvent('wheel', {deltaY:120, bubbles:true, cancelable:true}));
+		if (grid.scrollTop || list.getBoundingClientRect().bottom > innerHeight + 1) return false;
+		grid.scrollTop = grid.scrollHeight / 2;
+		const header = grid.querySelector('thead').getBoundingClientRect();
+		return grid.scrollTop > 0 && Math.abs(header.top - grid.getBoundingClientRect().top) < 1
+			&& list.querySelector('.pager').getBoundingClientRect().bottom <= innerHeight;
+	})()`),'long session table keeps its column names and page controls in view');
+	await click(`${sessionPager} [data-page="last"]`);
+	await click('.periods [data-period="all"]');
+	assert.equal(await evaluate(`document.querySelector('.session-list .scroll').scrollTop`),0);
+	assert.ok(await evaluate(`document.querySelector('${sessionPager} [data-page="next"]').disabled`));
+	assert.match(await evaluate(`document.querySelector('${sessionPager}').textContent`), /–([\d,]+) 条，共 \1 条/);
+	await click(`${sessionPager} [data-page="first"]`);
+	assert.ok(await evaluate(`document.querySelector('${sessionPager} [data-page="previous"]').disabled && document.activeElement.matches('.session-list .scroll')`));
 	// Only the most recently updated page is visible. Appends can share a timestamp.
-	const visibleBurst = await evaluate(`document.querySelector('#content [data-session^="burst-"]')?.dataset.session`);
+	// Use a two-digit suffix so searching for this ID matches only one session.
+	const visibleBurst = await evaluate(`Array.from(document.querySelectorAll('#content [data-session^="burst-"]'),node=>node.dataset.session).find(id=>id.length===8)`);
 	assert.ok(logs.includes(visibleBurst));
 	const matchingSessions = () => evaluate(`document.querySelectorAll('#content [data-session="${visibleBurst}"]').length`);
 	assert.equal(await matchingSessions(),1);
 	const sessionFile = path.join(sessions,`${visibleBurst}.jsonl`);
 	const marker = (id,type) => fs.appendFileSync(sessionFile,JSON.stringify({type,id,timestamp:new Date().toISOString(),message:{role:'user'}})+'\n');
+	const filterSessions = text => evaluate(`(() => {
+		const field = document.getElementById('search');
+		field.value = ${JSON.stringify(text)};
+		field.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter'}));
+	})()`);
+	await filterSessions('no-such-burst-session');
+	assert.ok(await evaluate(`!!document.querySelector('#empty-search') && !document.querySelector('#content .list')`));
+	await filterSessions(visibleBurst);
+	await evaluate(`document.querySelector('#content [data-session="${visibleBurst}"]').focus()`);
+	await click(`#content [data-session="${visibleBurst}"]`);
 	marker('closed-session','session_shutdown');
 	for (let i=0;i<80 && await matchingSessions();i++) await delay(100);
 	assert.equal(await matchingSessions(),0);
+	await click('#close-session');
+	await until(()=>evaluate(`document.activeElement.id==='toggle-exited'`),'return to hidden session control');
+	assert.match(await evaluate(`document.querySelector('.session-list').innerText`),/均已退出/);
 	await click('#toggle-exited');
 	assert.equal(await matchingSessions(),1);
 	await click('#toggle-exited');
@@ -836,6 +962,8 @@ async function inspect(win) {
 	marker('reopened-session','message');
 	for (let i=0;i<80 && !await matchingSessions();i++) await delay(100);
 	assert.equal(await matchingSessions(),1);
+	assert.equal(await evaluate('document.activeElement.dataset.session'),visibleBurst);
+	await filterSessions('');
 	await click('[data-tab="overview"]');
 	await total('11.44K');
 	console.log('Exit, historical visibility and resume verified');
@@ -1011,9 +1139,18 @@ async function inspect(win) {
 	await waitHudClass('expanded');
 	assert.ok(await queueFits(),'hover opens four pending shortcuts');
 	fs.writeFileSync(path.resolve(__dirname,'../.tmp/monitor-hover-pending.png'),(await checkCorners()).toPNG());
-	await surface(`document.getElementById('queue-omp').click()`);
-	await checkPending('omp','review-a,review-b');
+	// Move off the strip and onto the shortcut before clicking. Leaving the test
+	// pointer over the strip can trigger a fresh hover when the window resizes.
+	const shortcut = await surface(`(() => {
+		const r = document.getElementById('queue-omp').getBoundingClientRect();
+		return {x:Math.floor(r.x+r.width/2),y:Math.floor(r.y+r.height/2)};
+	})()`);
+	hoverAt(shortcut.x,shortcut.y);
+	await until(()=>surface(`document.getElementById('queue-omp').matches(':hover')`),'pointer over pending omp shortcut');
+	for (const type of ['mouseDown','mouseUp']) hud.webContents.sendInputEvent({type,...shortcut,button:'left',clickCount:1});
 	await waitHudClass('strip');
+	await checkPending('omp','review-a,review-b');
+	assert.equal(await surface('document.body.className'),'strip');
 	await chooseMode(0,'tiny');
 	assert.ok(await queueFits(),'four direct links in compact mode');
 	assert.ok(await surface(`document.getElementById('alerts').getBoundingClientRect().bottom<=document.getElementById('metrics').getBoundingClientRect().bottom`),'full compact alert under four shortcuts');
@@ -1156,6 +1293,15 @@ async function inspect(win) {
 			await checkDialog('session-dialog',`long-details-${scale}`);
 			assert.ok(await evaluate(`document.getElementById('session-dialog').textContent.includes('${longName}')`),'complete session name in dialog');
 			await click('#close-session');
+			await click('#filter-toggle');
+			await choose('filter-project', 'D:/' + longName);
+			await click('#filter-toggle');
+			assert.ok(await evaluate(`(() => {
+				const clear = document.getElementById('remove-filter-project');
+				return clear.title.includes('D:/${longName}') && clear.scrollWidth <= clear.clientWidth + 1
+					&& clear.innerText.includes('移除') && document.querySelector('.session-name > span').title === 'D:/${longName}';
+			})()`), `long project leaves its remove action visible at ${scale}`);
+			await click('#remove-filter-project');
 		}
 	} finally {
 		win.webContents.setZoomFactor(1);
@@ -1240,6 +1386,36 @@ async function inspect(win) {
 	await waitRunning(1);
 	await until(()=>evaluate(`!document.querySelector('#content [data-session]')`),'released cross-day session leaves the list');
 	console.log('Cross-day running drilldown and release verified');
+	const quotaTime = Date.now(), seconds = Math.floor(quotaTime/1000);
+	fs.appendFileSync(failureFile,JSON.stringify({type:'event_msg',timestamp:quotaTime,payload:{type:'token_count',rate_limits:{limit_id:'codex',
+		primary:{used_percent:12.5,window_minutes:300,resets_at:seconds+7200},secondary:{used_percent:104.5,window_minutes:10080,resets_at:seconds+86400}}}})+'\n');
+	const projects = path.join(root,'.claude','projects','sample');
+	fs.mkdirSync(projects,{recursive:true});
+	fs.writeFileSync(path.join(projects,'meter.jsonl'),JSON.stringify({type:'assistant',timestamp:new Date(quotaTime-600000).toISOString(),
+		sessionId:'measured',costUSD:0.25,message:{id:'meter',model:'sample',usage:{input_tokens:1200,output_tokens:300,cache_creation_input_tokens:0,cache_read_input_tokens:0}}})+'\n');
+	await click('[data-tab="overview"]');
+	await click('#reset');
+	const windowsVisible = () => evaluate(`document.querySelectorAll('.quota-row').length===2 && !!document.querySelector('.block-source')`);
+	for (let i=0;i<100 && !await windowsVisible();i++) await delay(100);
+	assert.ok(await windowsVisible(),'local quotas and estimated block appear');
+	assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll('.quota-row progress'),bar=>bar.value)`),[12.5,100]);
+	assert.match(await evaluate(`document.querySelector('.quota-source').innerText`),/日志快照[\s\S]*重置[\s\S]*7 天已用 104\.5%/);
+	assert.match(await evaluate(`document.querySelector('.block-source').innerText`),/1\.5K Token[\s\S]*预计本段共[\s\S]*预计费用/);
+	await evaluate(`document.querySelector('#usage-windows').scrollIntoView({block:'center'})`);
+	await capture('usage-windows');
+	console.log('Five-hour usage, model breakdown, quota snapshots and Claude block projection verified');
+	await click('[data-tab="settings"]');
+	await click('#create-backup');
+	await until(()=>evaluate(`!document.querySelector('#show-backups').disabled && document.querySelector('#backup-status').textContent.includes('最近备份')`),'manual backup written');
+	await click('#show-backups');
+	await until(()=>evaluate(`document.querySelector('#backup-dialog').open && document.querySelector('#backup-list').innerText.includes('手动')`),'backup modal');
+	assert.match(await evaluate(`document.querySelector('#backup-list').innerText`),/已加密/);
+	assert.equal(await evaluate(`document.querySelector('#choose-backup-copy').innerText`),'选择目录');
+	await click('#backup-list button');
+	await until(()=>evaluate(`document.querySelector('#backup-result').textContent.includes('校验通过')`),'backup decrypted and checked');
+	await capture('protected-backup');
+	await click('#close-backups');
+	console.log('Encrypted snapshot, verification and independent copy controls verified');
 	if (process.env.OMP_SEE_TEST_PRICES === '1') {
 		await click('[data-tab="settings"]');
 		await click('#update-prices');
@@ -1248,18 +1424,106 @@ async function inspect(win) {
 		assert.match(status,/公开报价 .*项.*上次更新/);
 		console.log(status);
 		const prices = (await import('./monitor-prices.mjs')).readCatalog(path.dirname(settingsPath));
-		const model = 'gpt-5.4-nano', provider = 'openai';
+		if (!prices.officialStatus.google) assert.match(status,/Google.*官方报价未能全部核对/);
+		const google = Object.entries(prices.prices).find(([key,versions])=>JSON.parse(key)[0] === 'google' && versions.at(-1).official
+			&& versions.at(-1).checked === prices.updated && versions.at(-1).rule.length === 1);
+		assert.ok(google, 'missing freshly verified single-tier Google text price');
 		const charge = () => evaluate(`window.monitor.snapshot().then(s=>s.live?.costs.find(c=>c.currency==='USD')?.amount)`);
-		const expected = (await charge() ?? 0) + prices.prices[JSON.stringify([provider,model])][0].rule[0].input;
-		const timestamp = new Date().toISOString();
-		fs.writeFileSync(path.join(sessions,'public-rate.jsonl'),[{type:'session',id:'public-rate',timestamp},
-			{type:'message',id:'public',timestamp,message:{role:'assistant',provider,model,usage:{input:1000000,output:0,cacheRead:0,cacheWrite:0}}}]
-			.map(row=>JSON.stringify(row)+'\n').join(''));
 		await click('[data-tab="overview"]');
-		for (let i=0;i<80 && await charge() !== expected;i++) await delay(100);
-		assert.equal(await charge(),expected);
-		console.log('Live catalog estimate verified',model,expected);
+		for (const [provider,model] of [['openai','gpt-5.4-nano'],JSON.parse(google[0])]) {
+			const expected = (await charge() ?? 0) + prices.prices[JSON.stringify([provider,model])].at(-1).rule[0].input;
+			const timestamp = new Date().toISOString(), id = `public-rate-${provider}`;
+			fs.writeFileSync(path.join(sessions,`${id}.jsonl`),[{type:'session',id,timestamp},
+				{type:'message',id:'public',timestamp,message:{role:'assistant',provider,model,usage:{input:1000000,output:0,cacheRead:0,cacheWrite:0}}}]
+				.map(row=>JSON.stringify(row)+'\n').join(''));
+			for (let i=0;i<80 && await charge() !== expected;i++) await delay(100);
+			assert.equal(await charge(),expected);
+			console.log('Live catalog estimate verified',model,expected);
+		}
 	}
+	await click('[data-tab="errors"]');
+	await click('#reset');
+	await filterSessions('isolated-tool-failure');
+	await until(()=>evaluate(`!!document.querySelector('#empty-search') && !document.querySelector('#content .metrics')`),'empty error search');
+	const toolLog = path.join(sessions,'isolated-tool-failure.jsonl');
+	const startTime = Date.now();
+	fs.writeFileSync(toolLog, JSON.stringify({type:'session',id:'isolated-tool-failure',timestamp:startTime})+'\n');
+	await until(()=>evaluate(`document.getElementById('content').innerText.includes('没有请求错误或工具错误') && !!document.querySelector('#empty-search')`),'matching session without errors');
+	fs.appendFileSync(toolLog, JSON.stringify({type:'message',id:'tool-failure',timestamp:startTime+1,message:{role:'toolResult',isError:true}})+'\n');
+	await until(()=>evaluate(`!!document.querySelector('#content [data-event="tool-failure"]')`),'tool failure visible');
+	const errorMetrics = await evaluate(`Object.fromEntries(Array.from(document.querySelectorAll('#content .metrics dt'),dt=>[dt.innerText,dt.nextElementSibling.innerText]))`);
+	assert.equal(errorMetrics['工具错误'],'1');
+	assert.equal(errorMetrics['请求错误 / 尝试'],'0 / 0');
+	assert.equal(errorMetrics['结果未知'],'0');
+	assert.doesNotMatch(await evaluate(`document.querySelector('#content tbody').innerText`), /结果未知/);
+	await click('.error-list [data-session="isolated-tool-failure"]');
+	assert.ok(await evaluate(`document.activeElement.matches('#session-body [data-event="tool-failure"][aria-current="true"]')`));
+	await click('#close-session');
+	await click('[data-tab="evaluation"]');
+	await filterSessions('no-such-efficiency-session');
+	assert.ok(await evaluate(`!!document.querySelector('#empty-search') && !document.querySelector('#content .evaluation')`));
+	await click('#empty-search');
+	await input('model-order','cost');
+	const costCurrency = await evaluate('document.getElementById("model-currency").value');
+	await filterSessions(visibleBurst);
+	assert.equal(await evaluate('document.getElementById("model-order").value'),'total');
+	await filterSessions('');
+	assert.deepEqual(await evaluate(`[document.getElementById('model-order').value,document.getElementById('model-currency').value]`),['cost',costCurrency]);
+	await click('[data-tab="stats"]');
+	await click('#project-costs');
+	await filterSessions(visibleBurst);
+	assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll('.projects th'), th => th.textContent)`), ['项目','已知 Token','未计价 / 用量']);
+	await click('.projects tbody button');
+	assert.match(await evaluate(`document.querySelector('.session-list [data-session="${visibleBurst}"]').closest('tr').innerText`), /未计价/);
+	await click('#return-group');
+	assert.ok(await evaluate(`document.activeElement.matches('.projects tbody button')`));
+	await filterSessions('no-such-project-session');
+	assert.ok(await evaluate(`!!document.querySelector('#empty-search') && !!document.querySelector('#compare') && !document.querySelector('#content .list')`));
+	await click('#empty-search');
+	assert.ok(await evaluate(`!!document.querySelector('#project-currency') && !!document.querySelector('.projects progress')`));
+	await click('[data-tab="errors"]');
+	await filterSessions('isolated-tool-failure');
+	fs.appendFileSync(toolLog, JSON.stringify({type:'message',id:'charged-error',timestamp:Date.now(),requestId:'charged-request',
+		message:{role:'assistant',stopReason:'error',errorMessage:'429 rate limit',usage:{input:0,output:0,cost:{total:0.000005}}}})+'\n');
+	const paidFailure = '.error-list [data-event="charged-error"]';
+	await until(()=>evaluate(`!!document.querySelector('${paidFailure}')`),'measured request failure visible');
+	await choose('error-scope','tool_error');
+	assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll('.error-list [data-event]'),link=>link.dataset.event)`),['tool-failure']);
+	await choose('error-scope','unknown');
+	assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll('.error-list [data-event]'),link=>link.dataset.event)`),['charged-error']);
+	await click(paidFailure);
+	const chargeEvidence = await evaluate(`Object.fromEntries(Array.from(document.querySelectorAll('#event-body .pairs dt'),dt=>[dt.innerText,dt.nextElementSibling.innerText]))`);
+	assert.equal(chargeEvidence['错误分类'], '限流');
+	assert.equal(chargeEvidence['金额'], 'USD 0.000005');
+	assert.equal(chargeEvidence['Token 总量'], '0');
+	await click('#close-event');
+	const failedLink = '.error-list tr:has([data-event="charged-error"]) [data-session]';
+	await evaluate(`(() => {
+		const link = document.querySelector('${failedLink}');
+		link.closest('.scroll').scrollLeft = 160;
+		link.focus({preventScroll:true});
+	})()`);
+	await until(()=>evaluate(`(() => {
+		const link = document.activeElement;
+		return link.matches('${failedLink}') && link.getBoundingClientRect().left >= link.closest('tr').cells[0].getBoundingClientRect().right;
+	})()`),'session link clear of the frozen timestamp');
+	await click(failedLink);
+	const failureRows = await evaluate(`Array.from(document.querySelectorAll('#session-body [data-event="charged-error"]'),
+		link=>[link.closest('tr').cells[1].innerText,link.hasAttribute('aria-current')])`);
+	assert.deepEqual(failureRows, [['请求错误 · 限流',true],['失败请求用量',false]]);
+	assert.equal(await evaluate(`document.querySelector('#session-body .session-cost').innerText`),'USD 0.000005（来源估算）');
+	fs.appendFileSync(toolLog, JSON.stringify({type:'message',id:'charged-retry',timestamp:Date.now(),requestId:'charged-request',
+		message:{role:'assistant',stopReason:'stop',usage:{input:1,output:1}}})+'\n');
+	await until(()=>evaluate(`!document.querySelector('${paidFailure}') && !!document.querySelector('#error-scope option[value="recovered"]')`),'retry moves the last pending request');
+	await click('#close-session');
+	await until(()=>evaluate(`document.activeElement.id==='error-scope'`),'return to filter when the error list empties');
+	assert.equal(await evaluate(`document.querySelector('#error-scope').value`),'unknown');
+	await choose('error-scope','all');
+	assert.ok(await evaluate(`!!document.querySelector('.error-list [data-event="tool-failure"]')`));
+	await click('[data-tab="sessions"]');
+	await filterSessions('isolated-tool-failure');
+	const retryCost = await evaluate(`document.querySelector('.session-list [data-session="isolated-tool-failure"]').closest('tr').querySelector('.session-cost').innerText`);
+	assert.deepEqual(retryCost.trim().split(/\n+/), ['USD 0.000005', '来源估算', '1 条未计价']);
 	app.quit();
 }
 app.once("browser-window-created", (_, win) => inspect(win).catch(error => { console.error(error); app.exit(1); }));

@@ -20,6 +20,38 @@ async function parse(tool: string, text: string | Buffer, offset = 0, relative =
 	} finally { await rm(dir, { recursive: true }); }
 }
 
+test('equal byte offsets cannot reuse parser state after a header replacement', async () => {
+	const dir = await mkdtemp('.tmp/desktop-lines-'), file = `${dir}/log`;
+	const prefix = lines(header), data = lines({...header,id:'other'},message);
+	const input = {tool:'pi',file,relative:'log.jsonl',modified:0,offset:0,size:Buffer.byteLength(prefix)};
+	try {
+		await writeFile(file,prefix);
+		const first = await read(input);
+		await writeFile(file,data);
+		const second = await read({...input,offset:first.next,size:Buffer.byteLength(data)});
+		expect(second.events[0].session).toBe('other');
+	} finally { await rm(dir,{recursive:true}); }
+});
+
+test('Codex quota snapshots preserve legacy defaults and overages, require valid times but no usage', async () => {
+	const now = Math.floor(Date.now()/1000), time = (now-60)*1000;
+	const meta = {type:'session_meta',timestamp:time-1,payload:{id:'session'}};
+	const valid = {used_percent:0,window_minutes:300,resets_at:now+60};
+	const row = (limit_id:unknown,primary:unknown,stamp:unknown=time,secondary?:unknown) => ({
+		type:'event_msg',timestamp:stamp,payload:{type:'token_count',info:null,rate_limits:{limit_id,primary,secondary,credits:'private'}}
+	});
+	const invalid = [{used_percent:-1},{used_percent:null},{used_percent:'3'},{window_minutes:0},{window_minutes:1.5},
+		{resets_at:now},{resets_at:(now+1)*1000},{resets_at:null}];
+	const batch = await parse('codex',lines(meta,row(undefined,{...valid,used_percent:105.5}),row(' ',valid),row('missing',valid,null),
+		row('future',valid,(now+60)*1000),...invalid.map((bad,i)=>row(String(i),{...valid,...bad})),
+		row('a',valid,new Date(time).toISOString()),row('a',{...valid,used_percent:70},time-1),
+		row('b',null,time,{...valid,used_percent:100}),{...row('ignored',valid),type:'response_item'}));
+	expect(batch.events.map(e=>e.kind)).toEqual(['session']);
+	const window = {usedPercent:0,windowMinutes:300,resetAt:(now+60)*1000};
+	expect(batch.quotas).toEqual([{limitId:'codex',time,primary:{...window,usedPercent:105.5}},
+		{limitId:'a',time,primary:window},{limitId:'b',time,secondary:{...window,usedPercent:100}}]);
+});
+
 test('source filter excludes unrelated credentials and history', () => {
 	for (const tool of ['omp','claude','codex','pi']) {
 		for (const path of ['auth.jsonl','config/foo.jsonl','credentials.jsonl','history.jsonl','../log.jsonl','session.json']) expect(matches(tool, path)).toBe(false);

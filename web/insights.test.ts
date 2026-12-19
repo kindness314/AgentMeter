@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test';
 import { analyze, prepareHistory, report, summarizeHistory } from './analytics.js';
-import { changes, changeEvidence, diagnostics, diagnosticRows } from './insights.js';
+import { changes, changeEvidence, changeValue, diagnostics, diagnosticRows } from './insights.js';
 
 const row = (time: number, fields = {}) => ({ time, tool: 'omp', instance: 'a', session: 's', id: `item-${time}`, kind: 'usage',
 	model: 'm', provider: 'p', ...fields });
@@ -32,7 +32,11 @@ test('currency attribution separates hosts, counts zero charges and excludes sub
 	expect(result.items.map(x => [x.tool, x.provider, x.delta])).toEqual([['pi', 'p', 0.5], ['omp', 'p', 0], ['omp', 'q', -1]]);
 	expect(result.items[1].current).toMatchObject({ value: 0.3, samples: 2, count: 4 });
 	expect(result.items[2].current).toMatchObject({ value: 0, samples: 1, count: 2 });
-	expect(changeEvidence(history, summary.metadata, 'model', result.items[1].key).current.map(r => r.time)).toEqual([10, 11, 12, 13]);
+	const evidence = changeEvidence(history, summary.metadata, 'model', result.items[1].key);
+	expect(evidence.current.map(r => r.time)).toEqual([10, 11, 12, 13]);
+	expect(evidence.current.map(r => changeValue(r, 'USD'))).toEqual([0.1, 0.2, null, null]);
+	const zero = changeEvidence(history, summary.metadata, 'model', result.items[2].key);
+	expect(zero.current.map(r => changeValue(r, 'USD'))).toEqual([0, null]);
 	const filtered = summarizeHistory(history, { ...period, search: 'item-', filters: { tool: 'omp', provider: 'q' } });
 	expect(changes(history, filtered.metadata, 'tool', 'USD').net).toBe(-1);
 	expect(changes(history, filtered.metadata, 'tool', 'CNY').net).toBeNull();
@@ -101,5 +105,12 @@ test('repeated attempts deduplicate known numbers and isolate unrelated sessions
 	const items = diagnostics(events);
 	expect(items).toHaveLength(1);
 	expect(items[0]).toMatchObject({ attempts: 3, errors: 3, requests: 4, toolErrors: 3, signals: 3 });
+	expect(items[0].retryRequests).toEqual(new Set(['one']));
 	expect(diagnosticRows(events, items[0]).map(r => r.time)).toEqual([1, 2, 3, 7, 8, 9, 10]);
+});
+
+test('retry evidence includes every qualifying request and skips paired usage and duplicate attempts', () => {
+	const rows = ['a', 'b', 'c', 'd'].flatMap((request, i) => [1, 2, 3].map(attempt =>
+		row(i * 3 + attempt, { request, attempt: request === 'c' ? 1 : attempt, failedUsage: request === 'd' && attempt === 2 })));
+	expect(diagnostics(rows)[0].retryRequests).toEqual(new Set(['a', 'b']));
 });

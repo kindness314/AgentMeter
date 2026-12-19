@@ -2,15 +2,20 @@
  * Standalone preview server: same collector + UI as the extension, without a
  * live omp session. Useful for development and for a read-only wall display.
  *
- *   bun run src/standalone.ts [--port 7317]
+ *   bun run src/standalone.ts [--port 7317] [--strict-port] [--admin]
  */
 
-import path from "node:path";
 import { resolvePaths, settingsSnapshot } from "./collector";
 import { type ModelLite } from "./hub";
 import { startServer, type DashboardAdapter } from "./server";
 import { startStatsSync } from "./stats-sync";
 import { superviseTranscript } from "./transcript-supervisor";
+
+const admin = process.argv.includes('--admin', 2);
+if (admin && (!process.stdin.isTTY || !process.stdout.isTTY || !process.stderr.isTTY)) {
+	console.error('管理模式仅可在本地交互式终端启动，不支持管道或重定向。');
+	process.exit(1);
+}
 
 const paths = resolvePaths();
 let collection: ReturnType<typeof superviseTranscript> | undefined;
@@ -44,11 +49,16 @@ const adapter: DashboardAdapter = {
 };
 
 const strictPort = process.argv.includes("--strict-port");
-const server = await startServer(adapter, preferredPort, { strictPort });
+const server = await startServer(adapter, preferredPort, {
+	strictPort,
+	onAdminPassword: admin ? (password, port) => {
+		process.stdout.write(`请在浏览器隐私窗口打开 http://127.0.0.1:${port}/admin，以 admin 登录。\n仅本次服务有效，请勿保存或分享。密码只显示一次：${password}\n`);
+	} : undefined,
+});
 collection = superviseTranscript(paths);
 startStatsSync();
 console.log(`AgentMeter: ${server.url}`);
-console.log(`  login     : viewer / admin · ${path.join(paths.home, '.omp', 'dashboard', `${server.port}.json`)}`);
+console.log(`  read only : bun run src/dashboard-password.ts <viewer|summary> ${server.port}`);
 console.log(`  agent dir : ${paths.agentDir}`);
 console.log(`  stats.db  : ${paths.statsDb}`);
 console.log(`  models.yml: ${paths.modelsFile}`);

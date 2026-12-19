@@ -367,15 +367,18 @@ function dsh(db: Database) {
 // can1357/oh-my-pi packages/stats/src/db.ts. Read only derived metrics, never user_messages or prose.
 function omp(db: Database, sessions?: ReadonlyMap<string,string>, cutoff?: (session: string) => number) {
 	const events = new Map<string, UsageEvent>();
-	const resolved = new Map<string,string>();
-	function sessionId(file: string) {
-		let session = resolved.get(file);
-		if (session) return session;
+	const resolved = new Map<string,{session:string,ompStream?:string}>();
+	function source(file: string) {
+		const cached = resolved.get(file);
+		if (cached) return cached;
 		// Only match paths already observed by the scanner. Never open a path supplied by SQLite.
 		const name = win32.basename(file).replace(/\.jsonl$/i, '');
-		session = sessions?.get(win32.normalize(file).toLowerCase()) ?? (uuid.exec(name)?.[0] ?? name).toLowerCase();
-		resolved.set(file, session);
-		return session;
+		const stream = win32.normalize(file).toLowerCase();
+		const known = sessions?.get(stream);
+		const result = { session: known ?? (uuid.exec(name)?.[0] ?? name).toLowerCase(),
+			ompStream: !known && win32.isAbsolute(stream) ? stream : undefined };
+		resolved.set(file,result);
+		return result;
 	}
 	function rows(table: string, id: string, projection: string) {
 		const sql = `SELECT ${projection} FROM ${table}`;
@@ -389,7 +392,7 @@ function omp(db: Database, sessions?: ReadonlyMap<string,string>, cutoff?: (sess
 		const files = new Map<string,string|null>();
 		for (const {session_file} of db.query<Row, []>(`SELECT DISTINCT session_file FROM ${table}`).iterate()) {
 			if (typeof session_file !== 'string') continue;
-			const session = sessionId(session_file);
+			const {session} = source(session_file);
 			files.set(session, files.has(session) ? null : session_file);
 		}
 		const limits: Record<string,number> = Object.create(null);
@@ -420,10 +423,10 @@ function omp(db: Database, sessions?: ReadonlyMap<string,string>, cutoff?: (sess
 		const projection = `session_file, timestamp, ${detail}, ${projected.join(",")}`;
 		for (const row of rows(table, tool ? 'tool_call_id' : 'entry_id', projection)) {
 			if (!row.timestamp || !row.id) continue;
-			const session = sessionId(key(row.session_file));
+			const {session,ompStream} = source(key(row.session_file));
 			const id = tool ? `tool:${key(row.id)}` : key(row.id);
 			const agent = row.agent_type;
-			const base = { session, id, time: timestamp(row.timestamp), model: label(row.model), provider: label(row.provider),
+			const base = { session, id, ompStream, time: timestamp(row.timestamp), model: label(row.model), provider: label(row.provider),
 				project: label(row.folder), origin: agent === "main" ? "main" : agent === "sub" || agent === "task" || agent === "advisor" ? "child" : null };
 			const identity = `${session}\0${id}`;
 			if (events.has(identity) && !(tool && row.is_error)) continue;

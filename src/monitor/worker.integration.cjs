@@ -18,6 +18,20 @@ const source = spawnSync('bun', [resolve('src/monitor/worker.ts'), resolve(dir,'
 assert.ifError(source.error);
 assert.equal(source.status,0,source.stderr);
 assert.deepEqual(source.stdout.trim().split(/\r?\n/).map(line=>JSON.parse(line).type),['ready','stopped']);
+{
+	const home = resolve(dir,'restricted'), root = resolve(home,'.pi/agent/sessions');
+	mkdirSync(root,{recursive:true});
+	const env = { HOME:dir,USERPROFILE:dir,TEMP:dir,TMP:dir,SystemRoot:process.env.SystemRoot,AGENTMETER_SOURCE_HOME:home,AGENTMETER_ROOTS:JSON.stringify([root]) };
+	const args = [resolve(home,'data/history.db'),'--isolated'];
+	const input = [{type:'snapshot'},{type:'add',tool:'pi',root:dir},{type:'remove',tool:'pi',instance:'default'},{type:'backupCopy',root:dir},{type:'shutdown'}].map(r=>JSON.stringify(r)+'\n').join('');
+	const run = spawnSync(resolve('.tmp/monitor-worker.exe'),args,{env,input,encoding:'utf8',timeout:15000});
+	assert.equal(run.status,0,run.stderr);
+	const messages = run.stdout.trim().split(/\r?\n/).map(line=>JSON.parse(line));
+	assert.deepEqual(messages.find(r=>r.type==='summary').sources.map(r=>r.root),[root]);
+	assert.deepEqual(messages.filter(r=>r.type==='result'||r.type==='invalid').map(r=>r.ok??false),[false,false,false]);
+	delete env.AGENTMETER_ROOTS;
+	assert.equal(spawnSync(resolve('.tmp/monitor-worker.exe'),args,{env,input,timeout:10000}).status,1);
+}
 execFileSync("bun", ["src/monitor/testing/seed.ts", file]);
 const routes = ["model", "setting", "settings", "role", "agent-model", "agent-disabled", "agent-settings", "refresh-models",
 	"models/override", "models/add", "providers/upsert", "session-refresh/events", "session-refresh/result", "config"];
@@ -30,9 +44,11 @@ const invalid = [...routes.map(route => JSON.stringify({ type: `/api/${route}` }
 	'{"type":"wake","id":1,"files":["live.jsonl"]}', '{"type":"watchError","id":1}',
 	'{"type":"watch","id":1,"root":"forbidden"}', '{"type":"unwatch","id":1}',
 	'{"type":"events","cursor":-1}', '{"type":"events","cursor":"1"}',
+	'{"type":"more"}', '{"type":"more","cursor":1}', '{"type":"events","paged":1}',
 	'{"type":"dashboard","path":"PRIVATE"}', '{"type":"rescan","tool":"pi"}',
 	'{"type":"digests","path":"PRIVATE"}', '{"type":"digests","from":0}',
 	'{"type":"backup","path":"PRIVATE"}', '{"type":"restore","id":"../PRIVATE","root":"PRIVATE"}',
+	'{"type":"backupCopy","root":null}', '{"type":"backupCopy","root":"PRIVATE"}',
 	'{"type":"charges","from":0,"to":1,"cursor":0}', '{"type":"charges","from":1,"to":1}',
 	'{"type":"charges","from":0,"to":1,"extra":true}',
 	...badRanges.map(ranges => JSON.stringify({ type: 'events', ranges })),
@@ -65,6 +81,42 @@ const timestamp = 1700000000000;
 const rows = [{type:'session',timestamp,id:'paged'}, ...Array.from({length:1024}, (_,i) => ({type:'message',timestamp:timestamp+i,id:`p${i}`,
 	message:{role:'assistant',model:i%17<8?'模型 A':'模型 B',usage:{input:i,output:1,cacheRead:i<512?0:32}}}))];
 writeFileSync(resolve(sessions,'paged.jsonl'),rows.map(row=>JSON.stringify(row)+'\n').join(''));
+// A desktop history stream must allow a live snapshot before the final page.
+{
+	const home = resolve(dir,'paged-client');
+	const input = resolve(home,'.pi/agent/sessions');
+	mkdirSync(input,{recursive:true});
+	const data = [rows[0],...Array.from({length:5200},(_,i)=>({...rows[1],id:`q${i}`}))];
+	writeFileSync(resolve(input,'load.jsonl'),data.map(r=>JSON.stringify(r)+'\n').join(''));
+	const result = spawnSync(resolve('.tmp/monitor-worker.exe'),[resolve(home,'data/history.db'),'--desktop-watch'],{
+		cwd:home,encoding:'utf8',timeout:10000,env:{HOME:home,USERPROFILE:home,TEMP:home,TMP:home,SystemRoot:process.env.SystemRoot},
+		input:[{type:'rescan',tool:'pi',instance:'default'},{type:'events',paged:true},{type:'dashboard'},
+			{type:'more'},{type:'more'},{type:'charges',from:timestamp,to:timestamp+1,paged:true},{type:'today'},
+			{type:'more'},{type:'more'},{type:'events',paged:true},{type:'more'},{type:'more'},
+			{type:'events',cursor:2,paged:true},{type:'events',paged:true},{type:'shutdown'}].map(r=>JSON.stringify(r)+'\n').join('')});
+	assert.equal(result.status,0,result.stderr);
+	const output = result.stdout.trim().split(/\r?\n/).map(JSON.parse).filter(r=>!['watch','unwatch'].includes(r.type));
+	assert.equal(output[0].paged,true);
+	assert.equal(output.find(r=>r.type==='result').ok,true);
+	let original;
+	for (const expected of [5201,5200]) {
+		const part = output.splice(0,output.findIndex(r=>r.type==='end')+1);
+		const live = part.findIndex(r=>r.type==='summary');
+		assert.ok(part.slice(0,live).some(Array.isArray) && part.slice(live).some(Array.isArray));
+		assert.equal(part[live].known,5200);
+		assert.equal(part.filter(Array.isArray).reduce((n,page)=>n+page[0],0),expected);
+		assert.equal(part.filter(r=>r.type==='more').length,2);
+		if (expected===5201) original = part.filter(Array.isArray);
+		assert.ok(!part.some(r=>r.type==='invalid'));
+	}
+	const replay = output.splice(0,output.findIndex(r=>r.type==='end')+1);
+	assert.deepEqual(replay.filter(Array.isArray),original);
+	assert.equal(replay.at(-1).cursor,2);
+	assert.deepEqual(output.shift(),{type:'end',append:true,cursor:3});
+	assert.equal(output.at(-2).type,'more');
+	assert.equal(output.at(-1).type,'stopped');
+	assert.ok(!output.some(r=>r.type==='invalid'));
+}
 const current = { from: timestamp, to: timestamp + 1 };
 const requests = [
 	{ type: 'overview', from:timestamp, to:timestamp+1024 }, { type: 'events' }, { type: 'events', cursor: 1 },
@@ -137,6 +189,7 @@ const today = pages[index++];
 assert.ok(today.generatedAt >= today.overview.from && today.generatedAt < today.overview.to);
 assert.equal(today.overview.totals.requests,0);
 assert.equal(today.live.hour,null);
+assert.ok(!('quotas' in today) && !('blocks' in today.live));
 assert.deepEqual(pages[index++],{type:'result',ok:true});
 assert.deepEqual(pages.slice(index), [{ type: 'stopped' }]);
 assert.equal(events.find(row=>row.tool==='fixture').total,0);
@@ -234,6 +287,7 @@ async function checkWorkerWakeup() {
 		assert.equal(summary.status, 'active');
 		assert.equal(summary.known, known);
 		assert.equal(summary.total, total);
+		return summary.count;
 	}
 	try {
 		await receive('ready');
@@ -263,6 +317,26 @@ async function checkWorkerWakeup() {
 			appendFileSync(path, row + row);
 		}
 		await changed(9, 54);
+		async function request(type, extra = {}) {
+			child.stdin.write(JSON.stringify({type,...extra})+'\n');
+			return (await receive('result')).ok;
+		}
+		const count = await snapshot(9,54);
+		const prefs = resolve(home,'history/renderer.json');
+		for (const [monitorPrices,monitorBudget] of [['{',null],['[]','{}'],['[]',null]]) {
+			writeFileSync(prefs,JSON.stringify({monitorPeriod:'week',monitorPrices,monitorBudget}));
+			assert.equal(await request('preferences'),true);
+			const status = await request('backups');
+			assert.equal(status.settingsInvalid,monitorPrices === '{' || monitorBudget !== null);
+			assert.ok(status.items.some(item=>item.kind==='auto' && item.count===count));
+			if (status.settingsInvalid) {
+				const {id} = await request('backup');
+				assert.equal((await request('verify',{id})).count,count);
+				assert.equal(await request('restore',{id}),true);
+				assert.equal((await request('backups')).scheduled,id);
+				assert.equal(await request('cancelRestore'),true);
+			}
+		}
 		child.stdin.end('{"type":"shutdown"}\n');
 		await receive('stopped');
 		const status = await closed;

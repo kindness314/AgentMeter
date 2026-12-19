@@ -93,7 +93,7 @@ $replaceOldLink = $upgrade -and (Test-Path -LiteralPath $oldLink -PathType Leaf)
     !([IO.File]::GetAttributes($oldLink) -band [IO.FileAttributes]::ReparsePoint) -and
     $shell.CreateShortcut($oldLink).TargetPath -eq $legacyExe
 $files = Get-Content -LiteralPath "$PSScriptRoot\files.json" -Raw -Encoding UTF8 | ConvertFrom-Json
-if (!$files.'AgentMeter.exe' -or !$files.'resources\app\.tmp\monitor-worker.exe') {
+if (!$files.'AgentMeter.exe' -or !$files.'resources\app\.tmp\monitor-worker.exe' -or !$files.'resources\app\.tmp\e_sqlcipher.dll') {
     throw '安装清单不完整，请重新解压安装包。'
 }
 [void][IO.Directory]::CreateDirectory($stage)

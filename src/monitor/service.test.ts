@@ -11,6 +11,109 @@ import { attentionHealth } from './signals';
 import { FileOwners } from './occupancy';
 
 mkdirSync(".tmp", { recursive: true });
+test('a log replaced after decoding is collected from its own header on ordinary refresh', async () => {
+	const home = mkdtempSync(resolve('.tmp/desktop-rotate-'));
+	const root = resolve(home,'.pi/agent/sessions'), file = resolve(root,'live.jsonl');
+	mkdirSync(root,{recursive:true});
+	const timestamp = 1700000000000;
+	const header = (id:string) => JSON.stringify({type:'session',id,timestamp})+'\n';
+	const usage = (id:string) => JSON.stringify({type:'message',id,timestamp,message:{role:'assistant',usage:{input:3,output:1}}})+'\n';
+	writeFileSync(file,header('old')+usage('one'));
+	const catalog = discover(home), reader = catalog.readers[0], read = reader.read;
+	reader.read = async input => {
+		const batch = await read(input);
+		reader.read = read;
+		writeFileSync(file,header('new')+usage('one')+usage('two'));
+		return batch;
+	};
+	const service = startMonitor(resolve(home,'db/history.db'),catalog);
+	try {
+		await service.refresh();
+		await service.refresh();
+		expect([...service.sync().rows].filter(e=>e.kind==='usage' && e.session==='new').map(e=>e.id).sort()).toEqual(['one','two']);
+	} finally { await service.stop(); rmSync(home,{recursive:true}); }
+});
+
+test('a live append during collection preserves the original log boundary', async () => {
+	const home = mkdtempSync(resolve('.tmp/desktop-append-'));
+	const root = resolve(home,'.pi/agent/sessions'), file = resolve(root,'live.jsonl');
+	mkdirSync(root,{recursive:true});
+	const timestamp = 1700000000000;
+	const row = (id:string) => JSON.stringify({type:'message',id,timestamp,message:{role:'assistant',usage:{input:1,output:1}}})+'\n';
+	writeFileSync(file,JSON.stringify({type:'session',id:'s',timestamp})+'\n'+row('one'));
+	const catalog = discover(home), reader = catalog.readers[0], read = reader.read;
+	reader.read = input => {
+		reader.read = read;
+		appendFileSync(file,row('two'));
+		return read(input);
+	};
+	const service = startMonitor(resolve(home,'db/history.db'),catalog);
+	try {
+		await service.refresh();
+		expect(service.snapshot().known).toBe(1);
+		await service.refresh();
+		expect(service.snapshot().known).toBe(2);
+	} finally { await service.stop(); rmSync(home,{recursive:true}); }
+});
+
+test('dsh resumes unchanged lower logs after the higher generation disappears, including compressed peers', async () => {
+	const home = mkdtempSync(resolve('.tmp/desktop-dsh-'));
+	const root = resolve(home,'.dsh/sessions/demo'), high = resolve(root,'session.v4.jsonl.zstd');
+	mkdirSync(root,{recursive:true});
+	const time = 1700000000000;
+	const log = (version:number,seq:number) => JSON.stringify({type:'session',id:'s',version,createdAt:time})+'\n'+
+		JSON.stringify({type:'assistant/message',seq,time:time+seq,data:{turn:seq,step:1,usage:{inputTokens:seq,outputTokens:1}}})+'\n';
+	writeFileSync(high,Bun.zstdCompressSync(log(4,3)));
+	writeFileSync(resolve(root,'session.v3.jsonl'),log(3,1));
+	writeFileSync(resolve(root,'session.v3.jsonl.zstd'),Bun.zstdCompressSync(log(3,2)));
+	const service = startMonitor(resolve(home,'db/history.db'),discover(home));
+	try {
+		await service.refresh();
+		expect(service.snapshot()).toMatchObject({known:1,total:4});
+		rmSync(high);
+		await service.refresh();
+		expect(service.snapshot()).toMatchObject({known:3,total:9});
+	} finally { await service.stop(); rmSync(home,{recursive:true}); }
+});
+
+test('Codex quotas survive restart and one-time checkpoint replay without changing usage', async () => {
+	const root = mkdtempSync(resolve('.tmp/service-')), path = `${root}/db/history.db`;
+	const entries = ['one','two'].map(instance=>({tool:'codex',instance,root:resolve(root,instance)}));
+	const catalog = {readers:discover(root).readers,defaults:async()=>entries};
+	const now = Math.floor(Date.now()/1000), time = (now-60)*1000;
+	const row = (used_percent:number,timestamp=time) => JSON.stringify({timestamp,type:'event_msg',payload:{type:'token_count',
+		rate_limits:{limit_id:'codex',primary:{used_percent,window_minutes:300,resets_at:now+120}}}})+'\n';
+	for (const [i,entry] of entries.entries()) {
+		mkdirSync(entry.root);
+		writeFileSync(`${entry.root}/log.jsonl`,JSON.stringify({timestamp:time-10,type:'session_meta',payload:{id:'same'}})+'\n'+row(i));
+	}
+	let monitor = startMonitor(path,catalog);
+	try {
+		await monitor.refresh();
+		const {count,total} = monitor.snapshot();
+		expect(total).toBeNull();
+		expect(monitor.events().map(e=>e.kind)).toEqual(['session','session']);
+		await monitor.stop();
+		const db = new Database(path);
+		try { db.exec("DROP TABLE quota_snapshots; UPDATE checkpoints SET stamp=replace(stamp,'v10q/','v10/')"); }
+		finally { db.close(); }
+		monitor = startMonitor(path,catalog);
+		await monitor.refresh();
+		expect(monitor.snapshot().sources.map(s=>s.filesRead)).toEqual([1,1]);
+		await monitor.refresh();
+		expect(monitor.snapshot().sources.map(s=>s.filesSkipped)).toEqual([1,1]);
+		appendFileSync(`${entries[0].root}/log.jsonl`,row(42,time+1));
+		await monitor.refresh();
+		appendFileSync(`${entries[0].root}/log.jsonl`,row(99,time-1));
+		await monitor.refresh();
+		expect(monitor.snapshot()).toMatchObject({count,total});
+		await monitor.stop();
+		monitor = startMonitor(path,catalog);
+		expect(monitor.quotas()).toEqual(entries.map(({instance},i)=>({tool:'codex',instance,limitId:'codex',time:i?time:time+1,
+			primary:{usedPercent:i?1:42,windowMinutes:300,resetAt:(now+120)*1000}})));
+	} finally { await monitor.stop(); rmSync(root,{recursive:true}); }
+});
+
 test("read-only rows, partial tail, stop in flight and restart without source", async () => {
 	const root = mkdtempSync(resolve(".tmp/service-"));
 	const dir = `${root}/input`;
@@ -283,6 +386,38 @@ test("Antigravity rereads a changed database once, preserving history on persist
 		expect(service.snapshot()).toMatchObject({status:"failed",known:1,total:2});
 		expect(reads).toBe(4);
 	} finally { await service.stop(); rmSync(root,{recursive:true}); }
+});
+
+test('offline rows survive interrupted catch-up and older independent sources are published first',async()=>{
+	const root=mkdtempSync(resolve('.tmp/service-')), path=resolve(root,'history/data.db');
+	const entries=['omp','codex'].map(tool=>({tool,instance:'default',root:resolve(root,tool)}));
+	for(const entry of entries){mkdirSync(entry.root);writeFileSync(resolve(entry.root,'rows'),'1\n');}
+	const catalog=fixtureSource(root);
+	catalog.defaults=async()=>entries;
+	const start=()=>startMonitor(path,catalog,()=>{},()=>{},desktopWatches(()=>{}).listen);
+	const seed=start();
+	try {await seed.refresh();} finally {await seed.stop();}
+	const db=openHistory(path);
+	try {db.markSuccess(entries[0],200);db.markSuccess(entries[1],100);} finally {db.close();}
+	for(const entry of entries) appendFileSync(resolve(entry.root,'rows'),'7\n');
+	const reader=catalog.readers[0], original=reader.read;
+	const pause=Promise.withResolvers<void>(),resume=Promise.withResolvers<void>(),order:string[]=[];
+	reader.read=async input=>{order.push(input.tool);if(order.length===2){pause.resolve();await resume.promise;}return original(input);};
+	const service=start();
+	try {
+		const scan=service.refresh();await pause.promise;
+		expect(order).toEqual(['codex','omp']);
+		expect(service.snapshot()).toMatchObject({status:'scanning',total:9,catchup:{tool:'omp',done:0,total:1}});
+		const stop=service.stop();resume.resolve();await Promise.all([scan,stop]);
+		const saved=openHistory(path);
+		try {expect(saved.lastSuccess(entries[0])).toBe(200);} finally {saved.close();}
+		const next=start();
+		try {
+			await next.refresh();await next.refresh();
+			expect(next.snapshot()).toMatchObject({status:'active',known:4,total:16});
+			expect(next.snapshot().sources.map(r=>r.tool)).toEqual(['omp','codex']);
+		} finally {await next.stop();}
+	} finally {resume.resolve();await service.stop();rmSync(root,{recursive:true});}
 });
 
 test('desktop restart exposes saved history while the first source is still being checked', async () => {

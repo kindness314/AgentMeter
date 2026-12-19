@@ -44,11 +44,11 @@ const capabilities: Record<string, string[]> = {
 	opencode: ["会话", "用量", "模型", "费用"], dsh: ["会话", "用量", "模型"],
 };
 
-export function startMonitor(path: string, catalog: Catalog, onImport?: () => void, onChange?: () => void, listen?: WatchDirectory) {
+export function startMonitor(path: string, catalog: Catalog, onImport?: () => void, onChange?: () => void, listen?: WatchDirectory, connection?: ReturnType<typeof openHistory>) {
 	mkdirSync(dirname(path), { recursive: true });
 	const directory = realpathSync.native(dirname(resolve(path)));
 	if (existsSync(path) && !contains(directory, realpathSync.native(path))) throw new Error("Storage overlap");
-	const history = openHistory(path);
+	const history = connection ?? openHistory(path);
 	let pending: Promise<void> | undefined;
 	let closing: Promise<void> | undefined;
 	history.reconcileOmp();
@@ -57,6 +57,7 @@ export function startMonitor(path: string, catalog: Catalog, onImport?: () => vo
 	let reopening = !!listen && !!onImport && summary.count > 0;
 	let reports: Report[] = [];
 	let progress: {tool:string; done:number; total:number} | undefined;
+	let catchup: {tool:string; done:number; total:number} | undefined;
 	let revision = 0;
 	let waiting = history.waitingFiles();
 	let uncertain: [string,string,string][] = [];
@@ -82,7 +83,7 @@ export function startMonitor(path: string, catalog: Catalog, onImport?: () => vo
 	async function discoverGroups() {
 		const byId = new Map<string, SourceGroup>();
 		const defaults = await catalog.defaults();
-		const custom = history.registrations();
+		const custom = catalog.restricted ? [] : history.registrations();
 		for (const source of [...defaults, ...custom]) {
 			const id = `${source.tool}/${source.instance}`;
 			const group = byId.get(id);
@@ -255,7 +256,7 @@ export function startMonitor(path: string, catalog: Catalog, onImport?: () => vo
 		}
 		const prior = groups;
 		if (!changedRoots) groups = await discoverGroups();
-		const paths = periodic ? await resolveRoots(groups) : undefined;
+		const paths = periodic || reopening ? await resolveRoots(groups) : undefined;
 		const selected = changedRoots && groups.filter(group => affected(group.directories, changedRoots));
 		const active = changedRoots ? undefined : new Set<string>();
 		const seen = new Set<string>();
@@ -263,7 +264,17 @@ export function startMonitor(path: string, catalog: Catalog, onImport?: () => vo
 		let changed = false;
 		const initial = !reports.length;
 		const cold = initial && summary.count === 0;
-		for (const group of groups) {
+		// Keep registration order for aliases and nested roots: the first owner wins.
+		let order = groups;
+		if (reopening && paths) {
+			const roots = layout.filter((root):root is string => root !== undefined);
+			const independent = roots.every((root,i)=>!roots.some((other,j)=>j<i && (contains(root,other) || contains(other,root))));
+			if (independent) {
+				const last = new Map(groups.map(g=>[g,history.lastSuccess(g.entries[0]) ?? 0]));
+				order = groups.slice().sort((a,b)=>last.get(a)!-last.get(b)!);
+			}
+		}
+		for (const group of order) {
 			if (stopped()) break;
 			const {entries,custom,directories} = group;
 			const previous = reports[next.length];
@@ -301,7 +312,9 @@ export function startMonitor(path: string, catalog: Catalog, onImport?: () => vo
 				report.filesRead = report.filesSkipped = report.filesFailed = report.duplicateFiles = 0;
 				continue;
 			}
-			const publish = cold ? (done:number,total:number) => {
+			const publish = reopening ? (done:number,total:number) => {
+				catchup = {tool:item.tool,done,total};
+			} : cold ? (done:number,total:number) => {
 				if (!total) return;
 				progress = {tool:item.tool,done,total};
 				reports = next;
@@ -322,10 +335,18 @@ export function startMonitor(path: string, catalog: Catalog, onImport?: () => vo
 			const hints = selected?.length === 1 && previous.status === 'active' ? changedRoots : undefined;
 			if (await scan(history, catalog, directory, report, entries, seen, force, stopped, publish, observe, hints, paths, occupancy?.inspect)) {
 				if (item.tool === 'omp') history.reconcileOmp();
+				if (reopening) {
+					summary = history.summary();
+					revision++;
+				}
 				changed = true;
 			} else if (quiet && report.status === 'active') {
 				group.quiet = Math.min(idleAfter,old.quiet + 1);
 			}
+		}
+		if (order !== groups && !stopped()) {
+			const byGroup = new Map(order.map((group,i)=>[group,next[i]]));
+			for (let i=0;i<groups.length;i++) next[i]=byGroup.get(groups[i])!;
 		}
 		if (!active) for (let i = groups.length; i < reports.length; i++) next.push(reports[i]);
 		await publishReports(next,changed,initial,active);
@@ -348,6 +369,7 @@ export function startMonitor(path: string, catalog: Catalog, onImport?: () => vo
 			pending = undefined;
 			if (reopening) {
 				reopening = false;
+				catchup = undefined;
 				if (!closing) onChange?.();
 			}
 			if (!early) fullDue = performance.now() + 3000;
@@ -361,7 +383,7 @@ export function startMonitor(path: string, catalog: Catalog, onImport?: () => vo
 		return run(force,false);
 	}
 	async function add(tool: string, path: string) {
-		if (closing || !Object.hasOwn(capabilities, tool) || !isAbsolute(path)) return false;
+		if (closing || catalog.restricted || !Object.hasOwn(capabilities, tool) || !isAbsolute(path)) return false;
 		const root = await realpath(path);
 		if (!(await stat(root)).isDirectory() || contains(root, directory) || contains(directory, root)) return false;
 		const defaults = await catalog.defaults();
@@ -377,7 +399,7 @@ export function startMonitor(path: string, catalog: Catalog, onImport?: () => vo
 		return true;
 	}
 	async function remove(tool: string, instance: string) {
-		if (closing) return false;
+		if (closing || catalog.restricted) return false;
 		const entry = history.registrations().find(item => item.tool === tool && item.instance === instance);
 		if (!entry) return false;
 		history.unregister(entry);
@@ -386,9 +408,10 @@ export function startMonitor(path: string, catalog: Catalog, onImport?: () => vo
 	}
 	return {
 		refresh, rescan, add, remove, events: history.events, live: history.live, overview: history.overview, today: history.today,
-		sync(cursor?:number,ranges?:Parameters<typeof history.sync>[1]) {
+		quotas: history.quotas, blocks: history.blocks,
+		sync(cursor?:number,ranges?:Parameters<typeof history.sync>[1],reader?:Parameters<typeof history.sync>[3]) {
 			const span = ranges?.[0], now = Date.now();
-			return history.sync(cursor,ranges,span && span.from <= now && now < span.to ? occupied : undefined);
+			return history.sync(cursor,ranges,span && span.from <= now && now < span.to ? occupied : undefined,reader);
 		},
 		sessionEvents: history.sessionEvents, charges: history.charges,
 		async rebuild() { await refresh(true); return !reports.some(r => r.status === "failed"); },
@@ -398,7 +421,7 @@ export function startMonitor(path: string, catalog: Catalog, onImport?: () => vo
 				const current = history.summary();
 				return { status:'scanning', ...current, progress, sources:reports, revision:`scan-${current.count}-${current.total}` };
 			}
-			return { status: reopening ? 'scanning' : status, ...summary, progress:undefined, sources: reports, uncertain, occupied, revision: String(revision) };
+			return { status: reopening ? 'scanning' : status, ...summary, progress:undefined, catchup, sources: reports, uncertain, occupied, revision: String(revision) };
 		},
 		stop() {
 			clearTimeout(timer);

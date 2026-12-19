@@ -8,6 +8,25 @@ const textFields = ['tool', 'instance', 'session', 'id', 'kind', 'project', 'par
 const searchFields = [...textFields, 'attempt', 'time', 'input', 'output', 'cacheRead', 'cacheWrite', 'total', 'durationMs', 'amount'];
 const dimensions = new Set([...searchFields, 'pricing']);
 const states = new Set(['active', 'waiting', 'completed', 'exited', 'failed', 'unknown']);
+
+const statuses = { active: '运行中', waiting: '待处理', unverified: '待核实', completed: '已完成', failed: '异常', exited: '已退出', unknown: '未知' };
+const sessionType = { main: '主会话', child: '子任务' };
+export const fieldLabels = {
+	tool: {
+		omp: 'omp', codex: 'Codex', claude: 'Claude Code', opencode: 'OpenCode', gemini: 'Gemini CLI',
+		cursor: 'Cursor', antigravity: 'Antigravity', pi: 'Pi', dsh: 'dsh',
+	},
+	status: statuses, origin: sessionType, sessionType,
+	kind: { ...statuses, usage: '用量', session: '会话记录', error: '请求错误', tool: '工具调用', tool_error: '工具错误' },
+	errorClass: { rate_limit: '限流', quota: '配额', auth: '认证', network: '网络', context: '上下文', model: '模型', service: '服务', tool: '工具', interrupted: '中断', unknown: '未知' },
+	amountType: { actual: '实际金额', estimated: '来源估算', subscription: '订阅等价', local: '本地估算' },
+	entry: { terminal: '终端', ide: 'IDE', desktop: '桌面应用', cli: '命令行' },
+};
+// The raw value remains searchable. Resolve display names once per query, not once per event.
+const searchLabels = Object.entries(fieldLabels).flatMap(([field, names]) =>
+	Object.entries(names).map(([value, name]) => ({ index: textFields.indexOf(field), value, label: name.toLowerCase() }))
+		.filter(item => item.value !== item.label));
+
 // A turn can be left active indefinitely when the owning application is closed.
 export function requiresOwner({tool,instance,session}) {
 	return tool === 'antigravity' || (instance === 'default' && (tool === 'claude' ||
@@ -28,6 +47,7 @@ export function range(preset, now = Date.now()) {
 	const monday = d - (date.getDay() + 6) % 7;
 	const day = n => new Date(y, m, n).getTime();
 	switch (preset) {
+		case '5h': return { from: now + 1 - 18000000, to: now + 1 };
 		case '24h': return { from: now + 1 - 86400000, to: now + 1 };
 		case 'today': return { from: day(d), to: day(d + 1) };
 		case 'yesterday': return { from: day(d - 1), to: day(d) };
@@ -46,12 +66,13 @@ export function range(preset, now = Date.now()) {
 export function comparisonPeriod(from, to, compare, preset) {
 	if (!compare || to === endOfTime || to <= from) return null;
 	const a = new Date(from), b = new Date(to);
-	if (preset === '24h') {
-		if (compare !== 'year') return { from: from - 86400000, to: from };
+	if (preset === '5h' || preset === '24h') {
+		const width = to - from;
+		if (compare !== 'year') return { from: from - width, to: from };
 		const month = b.getMonth();
 		b.setFullYear(b.getFullYear() - 1);
 		if (b.getMonth() !== month) b.setDate(0);
-		return { from: b.getTime() - 86400000, to: b.getTime() };
+		return { from: b.getTime() - width, to: b.getTime() };
 	}
 	const calendarDay = date => Date.UTC(date.getFullYear(), date.getMonth(), date.getDate());
 	const days = (calendarDay(b) - calendarDay(a)) / 86400000;
@@ -118,6 +139,23 @@ function countState(stats, session, status, delta) {
 	if (session.sessionType === 'child') stats.exitedChildren += delta;
 }
 
+function addUsage(stats, row, pricing) {
+	stats.count++;
+	if (row.total != null) stats.known++;
+	// Source totals already encode each adapter's cache and reasoning conventions.
+	for (const field of measures) {
+		const value = row[field];
+		if (value != null) stats[field] = (stats[field] ?? 0) + value;
+	}
+	if (pricing === 'unpriced') stats.unpriced++;
+	else {
+		const { amount, amountType, currency } = row;
+		let cost = stats.costs.find(c => c.currency === currency && c.amountType === amountType);
+		if (!cost) stats.costs.push(cost = { currency, amountType, amount: new Amount() });
+		cost.amount.add(amount);
+	}
+}
+
 function add(target, row, session, outcome, promptTokens, pricing, status = session.status) {
 	const s = target.stats;
 	if (!target.seen.has(session)) {
@@ -139,10 +177,7 @@ function add(target, row, session, outcome, promptTokens, pricing, status = sess
 	}
 	s.errorRate = s.requests ? s.errorCount / s.requests : null;
 	if (row.kind !== 'usage') return;
-	s.count++;
-	if (row.total != null) s.known++;
-	// Source totals already encode each adapter's cache and reasoning conventions.
-	for (const field of measures) if (row[field] != null) s[field] = (s[field] ?? 0) + row[field];
+	addUsage(s, row, pricing);
 	if (promptTokens > 0) {
 		s.cacheSamples++;
 		s.cacheSampleRead = (s.cacheSampleRead ?? 0) + row.cacheRead;
@@ -165,17 +200,9 @@ function add(target, row, session, outcome, promptTokens, pricing, status = sess
 		sum.readSavings.add(estimate.readSavings);
 		sum.writePremium.add(estimate.writePremium);
 	}
-	if (pricing === 'unpriced') {
-		s.unpriced++;
-		if (row.total != null) {
-			s.unpricedKnown++;
-			s.unpricedTokens = (s.unpricedTokens ?? 0) + row.total;
-		}
-	} else {
-		const { amount, amountType, currency } = row;
-		let cost = s.costs.find(c => c.currency === currency && c.amountType === amountType);
-		if (!cost) s.costs.push(cost = { currency, amountType, amount: new Amount() });
-		cost.amount.add(amount);
+	if (pricing === 'unpriced' && row.total != null) {
+		s.unpricedKnown++;
+		s.unpricedTokens = (s.unpricedTokens ?? 0) + row.total;
 	}
 }
 
@@ -478,6 +505,10 @@ function searchMatcher(query) {
 	// Finite numbers can only match decimal/exponent fragments or the missing-value label.
 	const missing = unknown.includes(query);
 	const fields = missing || /^[-0-9e+.]+$/.test(query) ? searchFields : textFields;
+	const matches = [];
+	for (const { index, value, label } of searchLabels) {
+		if (label.includes(query)) (matches[index] ??= new Set()).add(value);
+	}
 	const misses = [];
 	return (row, session) => {
 		for (let i = 0; i < fields.length; i++) {
@@ -485,7 +516,7 @@ function searchMatcher(query) {
 			if (value == null || value === '') {
 				if (missing) return true;
 			} else if (value !== misses[i]) {
-				if (String(value).toLowerCase().includes(query)) return true;
+				if (matches[i]?.has(value) || String(value).toLowerCase().includes(query)) return true;
 				// Adjacent rows often share a project, model and provider.
 				misses[i] = value;
 			}
@@ -548,6 +579,51 @@ function rankedModels(tools, live) {
 	}
 	return rows.sort((a, b) => (b.total ?? -1) - (a.total ?? -1) || b.count - a.count
 		|| a.tool.localeCompare(b.tool) || a.provider.localeCompare(b.provider) || a.model.localeCompare(b.model));
+}
+
+// The caller supplies the filtered stream. Keep only usage counters and charges per model.
+export function modelTrend(rows, bucket) {
+	const periods = new Map(), clock = new Date(0);
+	let period, from, to, offset;
+	function addRow(row) {
+		if (row.kind !== 'usage') return;
+		const time = row.time;
+		if (bucket === 'hour') clock.setTime(time);
+		if (!period || time < from || time >= to || (bucket === 'hour' && clock.getTimezoneOffset() !== offset)) {
+			if (bucket === 'hour') {
+				offset = clock.getTimezoneOffset();
+				from = time - (clock.getMinutes() * 60000 + clock.getSeconds() * 1000 + clock.getMilliseconds());
+				to = from + 3600000;
+			} else {
+				clock.setTime(time);
+				({ from, to } = range(bucket === 'day' ? 'today' : bucket, time));
+			}
+			const key = dateLabel(clock, bucket);
+			period = periods.get(key);
+			if (!period) periods.set(key, period = { key, time, tools: new Map() });
+		}
+		const tool = row.tool, provider = row.provider || unknown, model = row.model || unknown;
+		const models = modelsFor(period.tools, tool, provider);
+		let item = models.get(model);
+		if (!item) {
+			item = { key: period.key, tool, provider, model, count: 0, known: 0, total: null,
+				input: null, output: null, cacheRead: null, cacheWrite: null, costs: [], unpriced: 0 };
+			models.set(model, item);
+		}
+		addUsage(item, row, pricingStatus(row));
+	}
+	// A filtered history can stream matches directly without copying the full selection.
+	if (typeof rows === 'function') rows(addRow);
+	else for (const row of rows) addRow(row);
+	// Actual timestamps distinguish the two occurrences of a local hour on fall-back days.
+	const result = [];
+	for (const { tools } of [...periods.values()].sort((a, b) => b.time - a.time)) {
+		for (const item of rankedModels(tools, false)) {
+			for (const cost of item.costs) cost.amount = cost.amount.number();
+			result.push(item);
+		}
+	}
+	return result;
 }
 
 const activityBin = () => ({ count: 0, known: 0, total: null });
@@ -913,7 +989,7 @@ function queryHistory(rows, options, mode) {
 	let currentWindow = options.currentWindow;
 	if (currentWindow === undefined) {
 		const now = Date.now();
-		currentWindow = options.preset === '24h' || (from <= now && now < to);
+		currentWindow = options.preset === '5h' || options.preset === '24h' || (from <= now && now < to);
 	}
 	const metadata = { from, to, currentWindow, timeZone: zone, filters: Object.fromEntries(Object.entries(filters).filter(([k, v]) => dimensions.has(k) && v)),
 		groupBy: dimensions.has(groupBy) ? groupBy : 'tool', bucket, compare, comparisonRange, search: search.trim() };
@@ -951,11 +1027,20 @@ const cacheColumns = {
 	writePremium: '写入差额', netSavings: '缓存净节省', savingsRate: '缓存净节省率（比例）',
 };
 
-export function report(result, format) {
-	const { metadata, totals, groups, trend, comparison, unpricedModels } = result;
+const identifiers = new Set(['session', 'parent', 'request', 'id']);
+
+export function report(result, format, modelRows = []) {
+	const { metadata, totals, trend, comparison, unpricedModels } = result;
 	const scope = { ...metadata, search: metadata.search ? '已应用（隐藏关键词）' : '无', missing: '未知（JSON 为 null），数值仅合计已知项，区间不含结束时间' };
 	// Export aggregate tables only. No event payloads, session details or free-text queries.
-	if (format === 'json') return JSON.stringify({ metadata: scope, totals, comparison, groups, trend, unpricedModels }, null, 2);
+	for (const field of identifiers) {
+		if (!(field in metadata.filters)) continue;
+		if (scope.filters === metadata.filters) scope.filters = { ...metadata.filters };
+		scope.filters[field] = '已隐藏';
+	}
+	const groups = identifiers.has(scope.groupBy) ? result.groups.map((group, i) => ({ ...group, key: `已隐藏 ${i + 1}` })) : result.groups;
+	if (format === 'json') return JSON.stringify({ metadata: scope, totals, comparison, groups, trend, unpricedModels,
+		modelTrend: modelRows.length ? modelRows : undefined }, null, 2);
 	const span = ({ from, to }) => to === endOfTime && !from ? '全部历史' : `${new Date(from).toLocaleString('zh-CN')} 至 ${new Date(to).toLocaleString('zh-CN')}`;
 	const info = [['区间', span(scope)], ['时区', zone], ['筛选', JSON.stringify(scope.filters)], ['搜索', scope.search],
 		['分组', scope.groupBy], ['粒度', scope.bucket], ['说明', scope.missing]];
@@ -969,9 +1054,12 @@ export function report(result, format) {
 	}
 	const data = [];
 	const types = { actual: '实际', estimated: '估算', subscription: '订阅等价', local: '本地估算' };
+	function value(stats, key) {
+		if (key === 'costs') return stats.costs.map(c => `${types[c.amountType]} ${c.currency} ${c.amount}`).join(' / ') || unknown;
+		return stats[key] ?? unknown;
+	}
 	function append(label, stats) {
-		const prices = stats.costs.map(c => `${types[c.amountType]} ${c.currency} ${c.amount}`).join(' / ');
-		const line = [label, stats.key ?? '全部', ...keys.map(k => k === 'costs' ? prices || unknown : stats[k] ?? unknown)];
+		const line = [label, stats.key ?? '全部', ...keys.map(k => value(stats, k))];
 		for (const key of cacheKeys) line.push(stats.cacheCosts.map(c => `${c.currency} ${c[key] ?? unknown}`).join(' / ') || unknown);
 		data.push(line);
 	}
@@ -987,6 +1075,13 @@ export function report(result, format) {
 			const stats = { count, known, total, unpriced: count, unpricedKnown: known, unpricedTokens: total, pricingRate: 0 };
 			data.push(['未计价明细', model, ...keys.map(key => stats[key] ?? unknown), ...cacheKeys.map(() => ''), tool, provider]);
 		}
+		if (modelRows.length) {
+			header.push('时段');
+			for (const line of data) line.push('');
+			for (const row of modelRows) {
+				data.push(['时段模型明细', row.model, ...keys.map(k => value(row, k)), ...cacheKeys.map(() => ''), row.tool, row.provider, row.key]);
+			}
+		}
 		const cell = value => {
 			const text = String(value).replaceAll('"', '""');
 			return `"${/^\s*[=+@-]/.test(text) ? "'" : ''}${text}"`;
@@ -998,6 +1093,12 @@ export function report(result, format) {
 	const tableRow = line => `| ${line.map(escape).join(' | ')} |`;
 	const lines = ['# 用量报告', '', ...info.map(([label, value]) => `- ${label}　${escape(value)}`), '',
 		...[header, header.map(() => '---'), ...data].map(tableRow)];
+	if (modelRows.length) {
+		const fields = ['count', 'known', 'total', 'input', 'output', 'cacheRead', 'cacheWrite', 'unpriced', 'costs'];
+		const titles = ['时段', '工具', '供应商', '模型', ...fields.map(k => columns[k])];
+		lines.push('', '## 当前区间时段模型明细', '', tableRow(titles), tableRow(titles.map(() => '---')));
+		for (const row of modelRows) lines.push(tableRow([row.key, row.tool, row.provider, row.model, ...fields.map(k => value(row, k))]));
+	}
 	if (unpricedModels.length) {
 		lines.push('', '## 当前区间未计价明细', '', '| 工具 | 供应商 | 模型 | 已知 Token | 总量已知记录 | 未计价记录 |', '| --- | --- | --- | ---: | ---: | ---: |');
 		for (const row of unpricedModels) lines.push(tableRow([row.tool, row.provider, row.model, row.total ?? unknown, row.known, row.count]));

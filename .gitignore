@@ -3,12 +3,14 @@ node_modules/
 .tmp/
 /*.bun-build
 /Microsoft/Windows/PowerShell/ModuleAnalysisCache
+/NuGet/Migrations/
 .mesh/
 .env
 .env.*
 *.log
 *.db
 *.db-*
+*.db.key
 *.sqlite
 *.sqlite-*
 .omp/

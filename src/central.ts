@@ -18,7 +18,15 @@ export async function dashboardHealthy(port = dashboardPort(), home = os.homedir
 	return await dashboardHealth(port, home) === "healthy";
 }
 
-async function dashboardHealth(port: number, home: string): Promise<"healthy" | "collecting" | "occupied" | "unreachable"> {
+export async function browserPassword(role: string, port: number, home = os.homedir()): Promise<string | undefined> {
+	if (role !== 'viewer' && role !== 'summary') return;
+	let keys;
+	try { keys = readAccess(port, home); } catch { return; }
+	const status = await dashboardHealth(port, home, keys.refresh);
+	if (status === 'healthy' || status === 'collecting') return keys[role];
+}
+
+async function dashboardHealth(port: number, home: string, refresh?: string): Promise<"healthy" | "collecting" | "occupied" | "unreachable"> {
 	try {
 		const nonce = randomUUID();
 		const response = await fetch(`http://127.0.0.1:${port}/api/health`, {
@@ -31,7 +39,7 @@ async function dashboardHealth(port: number, home: string): Promise<"healthy" | 
 		if (health?.ok !== true || health.port !== port || !Number.isSafeInteger(health.pid) || health.pid <= 0) return "occupied";
 		if (health.service !== 'omp-dashboard') return 'occupied';
 		try {
-			if (health.proof !== proof(readAccess(port, home).refresh, nonce)) return 'occupied';
+			if (health.proof !== proof(refresh ?? readAccess(port, home).refresh, nonce)) return 'occupied';
 		} catch { return 'occupied'; }
 		return health.ready === false ? 'collecting' : 'healthy';
 	} catch {

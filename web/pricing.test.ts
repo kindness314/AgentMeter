@@ -39,6 +39,65 @@ test('an official quote missing the required cache price permits a complete manu
 	}
 });
 
+test('whole reference tiers cover missing official cache fields at the correct observation',()=>{
+	const row={...usage,provider:'openai',model:'gpt-test'};
+	const official={openai:new Map([[row.model,[{above:0,input:7,output:15,cacheRead:0.3,cacheWrite:null}]]])};
+	const data=(input:number)=>({openai:{models:{[row.model]:catalogData(input).p.models.m}}});
+	const first=mergeCatalog(data(2),null,1,official);
+	const next=mergeCatalog(data(3),first,10,official);
+	const book=priceBook([],JSON.parse(JSON.stringify(mergeCatalog(null,next,11,official))));
+	const rows=[row,{...row,time:10},{...row,input:101},{...row,cacheWrite:0}];
+	applyPrices(rows,book);
+	expect(rows.map((r:any)=>r.amount)).toEqual([0.00037,0.00047,0.000744,0.001012]);
+	expect(rows[0]).toMatchObject({localRate:{source:'models.dev',observedFrom:0},cacheEstimate:{withCache:370}});
+	expect(equivalentSummary([row],book)).toMatchObject({supplementAmount:0.00037,officialCount:0});
+	expect(equivalentSummary([{...row,provider:'router'}],book,true).supplementAmount).toBe(0.00047);
+	const manual=priceBook([{...rate,model:row.model,provider:row.provider,currency:'USD'}],next);
+	expect(equivalentSummary([row],manual).amount).toBe(0.00041);
+	const removed=mergeCatalog(catalogData(2),next,12,official);
+	expect(equivalentSummary([row],priceBook([],removed),true).priced).toBe(0);
+});
+
+test('equivalence keeps the exact router price when publisher rates cannot price cache writes',()=>{
+	const row={...usage,provider:'router',model:'openai/gpt-test'};
+	const official={openai:new Map([['gpt-test',[{above:0,input:7,output:15,cacheRead:0.3,cacheWrite:null}]]])};
+	const data={router:{models:{[row.model]:catalogData(2).p.models.m}}};
+	const initial=mergeCatalog(data,null,1,official);
+	const partial=mergeCatalog({...data,openai:{models:{'gpt-test':{cost:{input:3,output:5,cache_read:1}}}}},initial,10,official);
+	const book=priceBook([],partial);
+	for (const latest of [false,true]) {
+		expect(equivalentSummary([row],book,latest)).toMatchObject({priced:1,supplementAmount:0.00037,officialCount:0});
+		expect(equivalentSummary([{...row,cacheWrite:0}],book,latest).officialAmount).toBe(0.001012);
+	}
+	const manual=priceBook([{...rate,provider:row.provider,model:row.model,currency:'USD'}],partial);
+	expect(equivalentSummary([row],manual).amount).toBe(0.00041);
+	const complete=mergeCatalog({...data,openai:{models:{'gpt-test':catalogData(3).p.models.m}}},partial,11,official);
+	expect(equivalentSummary([row],priceBook([],complete),true).supplementAmount).toBe(0.00047);
+});
+
+test('whole reference survives official takeover during outage and cannot borrow missing fields',()=>{
+	const row={...usage,provider:'openai',model:'gpt-test'};
+	const official={openai:new Map([[row.model,[{above:0,input:7,output:15,cacheRead:null,cacheWrite:2}]]])};
+	const data=(cost:object)=>({openai:{models:{[row.model]:{cost}}}});
+	const prior=mergeCatalog(data({input:2,output:5,cache_read:1,cache_write:3}),null,1,{});
+	const takeover=mergeCatalog(null,prior,2,official);
+	const partial=mergeCatalog(data({input:3,output:8,cache_read:2}),takeover,10,official);
+	const book=priceBook([],partial);
+	expect(equivalentSummary([row],book).supplementAmount).toBe(0.00037);
+	expect(equivalentSummary([row],book,true).priced).toBe(0);
+	expect(equivalentSummary([{...row,cacheWrite:0}],book,true).supplementAmount).toBe(0.00054);
+	expect(equivalentSummary([{...row,cacheRead:0}],book,true).officialCount).toBe(1);
+});
+
+test('malformed reference rows survive a sibling refresh until actually removed',()=>{
+	const prior=mergeCatalog(catalogData(2),null,1,{});
+	const other={cost:{input:2,output:4}};
+	const next=mergeCatalog({p:{models:{m:{cost:{input:-1,output:2}},other}}},prior,2,{});
+	expect(next.referenceUpdated).toBe(1);
+	expect(equivalentSummary([usage],priceBook([],next)).amount).toBe(0.00037);
+	expect(equivalentSummary([usage],priceBook([],mergeCatalog({p:{models:{other}}},next,3,{}))).priced).toBe(0);
+});
+
 test('latest revaluation uses the last observed standard price and the original request size',()=>{
 	const first={...standard,cacheWriteLong:undefined};
 	const catalog=published('google','gemini-test',[first]);

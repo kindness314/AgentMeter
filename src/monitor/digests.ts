@@ -215,10 +215,10 @@ function collect(db: Database, now: number, book: Book, prices: string, source: 
 	return { archive, write: true };
 }
 
-export function createDigests(dbPath: string) {
+export function createDigests(dbPath: string, live?:Database) {
 	let db: Database | undefined, cached: Archive | undefined, stamp: string | undefined;
 	function close() {
-		db?.close(true);
+		if (!live) db?.close(true);
 		db = undefined;
 		cached = undefined;
 	}
@@ -228,7 +228,7 @@ export function createDigests(dbPath: string) {
 			if (db && cached?.source !== target.source) close();
 			if (!db) {
 				for (const suffix of ['-wal', '-shm', '-journal']) safeFile(dbPath + suffix);
-				db = new Database(dbPath, { readonly: true });
+				db = live ?? new Database(dbPath, { readonly: true });
 			}
 			const prior = cached && stamp === target.stamp ? cached : load(target);
 			const prices = createHash('sha256').update(JSON.stringify(book, (_, v) => v instanceof Map ? [...v] : v)).digest('hex');

@@ -1,4 +1,5 @@
 import { pricingStatus } from './analytics.js';
+import { Amount } from './amount.js';
 import { el, options, time } from './monitor-panel.js';
 import { formatTokens, tokenValue } from './token-format.js';
 
@@ -22,8 +23,8 @@ function addUsage(bin, row) {
 	bin.priced++;
 	const amounts = row.amountType === 'subscription' ? bin.subscriptions : bin.costs;
 	let item = amounts.get(row.currency);
-	if (!item) amounts.set(row.currency, item = { value: 0, samples: 0, largest: row });
-	item.value += row.amount;
+	if (!item) amounts.set(row.currency, item = { value: new Amount(), samples: 0, largest: row });
+	item.value.add(row.amount);
 	item.samples++;
 	if (row.amount > item.largest.amount) item.largest = row;
 }
@@ -83,6 +84,10 @@ export function flowBins(rows) {
 		}
 		if (row.kind === 'usage') addUsage(bin, row);
 	}
+	for (const bin of bins) {
+		for (const item of bin.costs.values()) item.value = item.value.number();
+		for (const item of bin.subscriptions.values()) item.value = item.value.number();
+	}
 	return { bins, skipped };
 }
 
@@ -140,7 +145,7 @@ function showInterval(bin, metric, openEvent) {
 }
 
 let sequence = 0;
-export function sessionFlow(rows, openEvent) {
+export function sessionFlow(rows, openEvent, reading = {}) {
 	const { bins, skipped } = flowBins(rows);
 	const title = el('div', 'heading', el('h2', '', '会话消耗时间线'));
 	const root = el('section', 'session-flow', title);
@@ -157,7 +162,8 @@ export function sessionFlow(rows, openEvent) {
 	}
 	const select = el('select', 'flow-metric');
 	if (metrics.length > 1) {
-		options(select, metrics.map(item => item.label), bins.some(bin => bin.known) ? '0' : '1');
+		const prior = metrics.findIndex(item => item.label === reading.metric);
+		options(select, metrics.map(item => item.label), prior >= 0 ? String(prior) : bins.some(bin => bin.known) ? '0' : '1');
 		title.append(el('label', '', '指标', select));
 	}
 	const group = `flow-${++sequence}`;
@@ -174,21 +180,34 @@ export function sessionFlow(rows, openEvent) {
 	detail.setAttribute('aria-live', 'polite');
 	const totals = { count: 0, errors: 0, toolErrors: 0, failures: 0, retries: 0 };
 	for (const key of Object.keys(totals)) for (const bin of bins) totals[key] += bin[key];
-	const legend = ['选择时段查看明细', '— 无匹配样本'];
+	const legend = ['选择时段查看明细'];
 	if (totals.errors || totals.toolErrors || totals.failures) legend.push('错 表示异常');
 	if (totals.retries) legend.push('重 表示重试');
-	root.append(el('div', 'timeline', summary, el('div', 'flow-axis', plot, scale), el('p', 'muted', legend.join(' · ')), detail));
+	const axis = el('div', 'flow-axis', plot, scale);
+	const hint = el('p', 'muted');
+	root.append(el('div', 'timeline', summary, axis, hint, detail));
+	function revealSelection() {
+		if (axis.scrollWidth <= axis.clientWidth) return;
+		const slot = plot.querySelector(':checked').parentElement;
+		const left = slot.offsetLeft - 3, right = slot.offsetLeft + slot.offsetWidth + 3;
+		if (left < axis.scrollLeft) axis.scrollLeft = left;
+		else if (right > axis.scrollLeft + axis.clientWidth) axis.scrollLeft = right - axis.clientWidth;
+	}
+	const prior = bins.findIndex(bin => bin.first && bin.from <= reading.time && reading.time <= bin.to);
+	let picked = prior >= 0 ? prior : undefined;
 	function draw() {
 		const metric = metrics[metrics.length > 1 ? Number(select.value) : 0];
 		const values = bins.map(bin => metric.field ? bin[metric.field].get(metric.currency)?.value ?? null : bin.total);
 		const max = Math.max(...values.map(value => value ?? -1));
 		const peak = max > 0 ? values.indexOf(max) : -1;
-		let selected = peak >= 0 ? peak : bins.findIndex(bin => bin.firstError || bin.firstRetry);
+		const tied = peak >= 0 && values.lastIndexOf(max) !== peak;
+		hint.textContent = legend.join(' · ') + (values.some((v,i) => v == null && bins[i].count) ? ' · — 无匹配样本' : '');
+		let selected = picked ?? (peak >= 0 ? peak : bins.findIndex(bin => bin.firstError || bin.firstRetry));
 		if (selected < 0) selected = Math.max(0, values.indexOf(0));
 		const samples = bins.reduce((sum, bin) => sum + (metric.field ? bin[metric.field].get(metric.currency)?.samples ?? 0 : bin.known), 0);
 		const maximum = el('strong', '', metric.label);
 		if (max < 0) maximum.append(' 无已知样本');
-		else maximum.append(' 峰值 ', metric.field ? format(max) : tokenValue(max));
+		else maximum.append(tied ? ' 并列峰值 ' : ' 峰值 ', metric.field ? format(max) : tokenValue(max));
 		const coverage = totals.count ? `匹配样本 ${format(samples)} / ${format(totals.count)} 条用量` : '无用量记录';
 		summary.replaceChildren(maximum, el('span', 'muted', coverage), el('span', 'warning', signals(totals)));
 		plot.replaceChildren();
@@ -205,7 +224,10 @@ export function sessionFlow(rows, openEvent) {
 			radio.type = 'radio';
 			radio.name = group;
 			radio.checked = i === selected;
-			radio.onchange = () => show(bin);
+			// A click on the current peak also pins that interval across metric changes.
+			const pin = () => { picked = i; reading.time = bin.first.time; };
+			radio.onclick = pin;
+			radio.onchange = () => { pin(); show(bin); revealSelection(); };
 			const isPeak = max > 0 && value === max;
 			const text = !bin.count ? '无用量' : value == null ? '无匹配样本' : `${metric.label} ${format(value)}`;
 			slot.title = [rangeText(bin), isPeak ? '峰值' : '', text, signals(bin)].filter(Boolean).join(' · ');
@@ -217,8 +239,13 @@ export function sessionFlow(rows, openEvent) {
 			slot.append(radio, marks, el('span', 'flow-track', bar));
 		});
 		show(bins[selected]);
+		if (axis.isConnected) revealSelection();
 	}
-	select.onchange = draw;
+	select.onchange = () => {
+		reading.metric = metrics[Number(select.value)].label;
+		draw();
+	};
 	draw();
+	new ResizeObserver(revealSelection).observe(axis);
 	return root;
 }

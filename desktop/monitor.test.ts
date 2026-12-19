@@ -1,7 +1,20 @@
 import { expect, test } from "bun:test";
 import { EventEmitter } from "node:events";
 import { bindLifetime } from "./monitor-lifetime.cjs";
-import { startupGuard, serialPreferences } from "./monitor-app.cjs";
+import { startupGuard, serialPreferences, acceptsFrame } from "./monitor-app.cjs";
+
+test('privileged actions require the active main frame, expected page and owning web contents', () => {
+	const url = 'file:///sample/monitor.html';
+	const frame = {url,detached:false};
+	const owner = {mainFrame:frame};
+	const event = {sender:owner,senderFrame:frame};
+	expect(acceptsFrame(event,owner,url)).toBe(true);
+	for (const senderFrame of [null,undefined,{...frame}]) expect(acceptsFrame({...event,senderFrame},owner,url)).toBe(false);
+	expect(acceptsFrame({...event,sender:{mainFrame:frame}},owner,url)).toBe(false);
+	expect(acceptsFrame(event,owner,url+'?other')).toBe(false);
+	frame.detached = true;
+	expect(acceptsFrame(event,owner,url)).toBe(false);
+});
 
 test("maintenance extends startup once and a stopped guard cannot restart", () => {
 	const timers = new Map<() => void, number>();
@@ -45,6 +58,22 @@ test("preferences wait for acknowledgement before comparing against the last sav
 	pending.resolve(true);
 	expect(await Promise.all([middle, last])).toEqual([true, true]);
 	expect(writes).toEqual(['A', 'B', 'A']);
+});
+
+test('rapid date changes keep the latest backup preference and preserve intervening pricing changes', async () => {
+	const writes:string[] = [];
+	const gate = Promise.withResolvers<void>();
+	const save = serialPreferences(async (text:string) => {
+		writes.push(text);
+		await gate.promise;
+		return true;
+	});
+	const first = save('today', 'rates-a');
+	await Promise.resolve();
+	const queued = [save('week','rates-a'),save('month','rates-a'),save('day','rates-b'),save('all','rates-b')];
+	gate.resolve();
+	expect(await Promise.all([first,...queued])).toEqual([true,true,true,true,true]);
+	expect(writes).toEqual(['today','month','all']);
 });
 
 test("a rejected preference update invalidates the old cache and leaves the queue usable", async () => {

@@ -1,7 +1,7 @@
 {
 	"name": "agentmeter",
 	"productName": "AgentMeter",
-	"version": "0.2.0",
+	"version": "0.2.3",
 	"private": true,
 	"type": "module",
 	"description": "AgentMeter tracks local AI agent usage, costs and session status.",
