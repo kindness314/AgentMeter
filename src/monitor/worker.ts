@@ -250,9 +250,15 @@ export async function serve(path: string, catalog: Catalog, useDesktopWatch = fa
 		const readable = Promise.race([initial, importing.promise]);
 		console.log(useDesktopWatch ? '{"type":"ready","paged":true}' : '{"type":"ready"}');
 		let line = "";
+		let first = true;
 		process.stdin.setEncoding("utf8");
 		for await (const chunk of process.stdin) {
 			for (const char of chunk) {
+				// .NET Framework may write a UTF-8 preamble when redirecting StandardInput.
+				if (first) {
+					first = false;
+					if (char === '\uFEFF') continue;
+				}
 				if (char !== "\n") {
 					if (line.length <= lineLimit) line += char;
 					continue;
