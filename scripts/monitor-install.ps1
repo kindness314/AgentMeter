@@ -91,7 +91,7 @@ if ((Test-Path -LiteralPath $link) -and (!$upgrade -or
 }
 $replaceOldLink = $upgrade -and (Test-Path -LiteralPath $oldLink -PathType Leaf) -and
     !([IO.File]::GetAttributes($oldLink) -band [IO.FileAttributes]::ReparsePoint) -and
-    $shell.CreateShortcut($oldLink).TargetPath -eq $legacyExe
+    (New-Object -ComObject Shell.Application).NameSpace($ShortcutDirectory).ParseName('本地用量监控.lnk').GetLink.Path -eq $legacyExe
 $files = Get-Content -LiteralPath "$PSScriptRoot\files.json" -Raw -Encoding UTF8 | ConvertFrom-Json
 if (!$files.'AgentMeter.exe' -or !$files.'resources\app\.tmp\monitor-worker.exe' -or !$files.'resources\app\.tmp\e_sqlcipher.dll') {
     throw '安装清单不完整，请重新解压安装包。'

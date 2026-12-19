@@ -17,7 +17,12 @@ static class PipeCheck {
         while (true) {
             var line = input.ReadLineAsync();
             Require(line.Wait(10000) && line.Result != null, "Collector pipe closed or timed out");
-            if (line.Result != "{\"type\":\"changed\"}") return line.Result;
+            if (line.Result == "{\"type\":\"changed\"}") continue;
+            if (line.Result.StartsWith("{")) {
+                var reply = Json.Deserialize<Dictionary<string,object>>(line.Result);
+                Console.WriteLine("Pipe reply: " + reply["type"] + " (" + String.Join(",",reply.Keys) + ")");
+            }
+            return line.Result;
         }
     }
     static int Main() {

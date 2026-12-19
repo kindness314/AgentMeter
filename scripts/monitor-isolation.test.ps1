@@ -15,7 +15,7 @@ try {
     Copy-Item -LiteralPath "$project\.tmp\e_sqlcipher.dll" $root
     & bun build "$project\src\monitor\worker.ts" --compile --no-compile-autoload-dotenv --no-compile-autoload-bunfig --outfile "$root\monitor-worker.exe"
     if ($LASTEXITCODE) { throw 'Worker compilation failed' }
-    & $csc /nologo /noconfig /target:exe /platform:x64 /main:PipeCheck /out:"$root\PipeCheck.exe" /reference:System.dll,System.Core.dll,System.ServiceProcess.dll,System.Windows.Forms.dll,System.Web.Extensions.dll "$PSScriptRoot\monitor-isolation.cs" "$PSScriptRoot\monitor-isolation.test.cs"
+    & $csc /nologo /noconfig /debug:pdbonly /target:exe /platform:x64 /main:PipeCheck /out:"$root\PipeCheck.exe" /reference:System.dll,System.Core.dll,System.ServiceProcess.dll,System.Windows.Forms.dll,System.Web.Extensions.dll "$PSScriptRoot\monitor-isolation.cs" "$PSScriptRoot\monitor-isolation.test.cs"
     if ($LASTEXITCODE) { throw 'Pipe test compilation failed' }
     & "$root\PipeCheck.exe"
     if ($LASTEXITCODE) { throw 'Pipe integration failed' }

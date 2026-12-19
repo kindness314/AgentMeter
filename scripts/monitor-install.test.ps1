@@ -106,9 +106,12 @@ try {
     [IO.File]::Move("$legacy\current\AgentMeter.exe", "$legacy\current\OmpSeeMonitor.exe")
     $shell = New-Object -ComObject WScript.Shell
     $oldLink = "$desktop\本地用量监控.lnk"
-    $link = $shell.CreateShortcut($oldLink)
+    # WScript.Shell uses the system code page for shortcut filenames.
+    $temporaryLink = "$desktop\legacy.lnk"
+    $link = $shell.CreateShortcut($temporaryLink)
     $link.TargetPath = "$legacy\current\OmpSeeMonitor.exe"
     $link.Save()
+    [IO.File]::Move($temporaryLink,$oldLink)
     $savedLocal = $env:LOCALAPPDATA
     try {
         $env:LOCALAPPDATA = Join-Path $root 'Local'
@@ -122,11 +125,13 @@ try {
         $link = $shell.CreateShortcut("$desktop\AgentMeter.lnk")
         if ($link.TargetPath -ne "$legacy\current\AgentMeter.exe" -or !(Test-Path $link.TargetPath) -or
             (Test-Path $oldLink) -or (Test-Path $target)) { throw 'Legacy upgrade did not switch the shortcut in place' }
-        $unrelated = $shell.CreateShortcut($oldLink)
+        $unrelated = $shell.CreateShortcut($temporaryLink)
         $unrelated.TargetPath = "$root\another.exe"
         $unrelated.Save()
+        [IO.File]::Move($temporaryLink,$oldLink)
         & $installer -ShortcutDirectory $desktop
-        if ($shell.CreateShortcut($oldLink).TargetPath -ne "$root\another.exe") { throw 'Unrelated link changed' }
+        [IO.File]::Move($oldLink,$temporaryLink)
+        if ($shell.CreateShortcut($temporaryLink).TargetPath -ne "$root\another.exe") { throw 'Unrelated link changed' }
     } finally { $env:LOCALAPPDATA = $savedLocal }
     Write-Output 'Sandbox installation, shortcut conflict, rollback, legacy upgrade and history retention passed.'
 } finally {
