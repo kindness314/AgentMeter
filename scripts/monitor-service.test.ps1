@@ -25,6 +25,7 @@ function Read-Reply($Process) {
         $next = $Process.StandardOutput.ReadLineAsync()
         if (!$next.Wait(15000) -or !$next.Result) { throw 'Missing service reply' }
         $reply = $next.Result | ConvertFrom-Json
+        Write-Host "Service reply type $($reply.type)"
     } while ($reply.type -in @('changed','maintenance'))
     return $reply
 }
@@ -34,6 +35,7 @@ function Test-Client([int]$Expected, [switch]$Append) {
     $start.RedirectStandardInput = $start.RedirectStandardOutput = $true
     $client = [Diagnostics.Process]::Start($start)
     try {
+        Write-Host "Checking service with expected total $Expected"
         if ((Read-Reply $client).type -ne 'ready') { throw 'Service not ready' }
         $client.StandardInput.WriteLine('{"type":"dashboard"}')
         $reply = Read-Reply $client

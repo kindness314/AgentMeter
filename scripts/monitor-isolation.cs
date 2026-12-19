@@ -156,8 +156,13 @@ sealed class Collector : ServiceBase {
         var buffer = new char[16384];
         var line = new StringBuilder();
         int n;
+        bool first = true;
         while ((n = reader.Read(buffer, 0, buffer.Length)) > 0) {
             for (int i = 0; i < n; i++) {
+                if (first) {
+                    first = false;
+                    if (buffer[i] == '\uFEFF') continue;
+                }
                 if (buffer[i] == '\n') { yield return line.ToString(); line = new StringBuilder(); }
                 else {
                     if (line.Length >= (line.Length > 0 && line[0] == '!' ? 45 << 20 : 4096)) throw new InvalidDataException();
@@ -284,6 +289,9 @@ sealed class Collector : ServiceBase {
             if (args.Length != 0 || Environment.UserInteractive) return 1;
             ServiceBase.Run(new Collector { ServiceName = Name, AutoLog = false });
             return 0;
-        } catch (Exception) { return 1; }
+        } catch (Exception error) {
+            if (args.Length == 1 && args[0] == "client") Console.Error.WriteLine(error.GetType().Name);
+            return 1;
+        }
     }
 }

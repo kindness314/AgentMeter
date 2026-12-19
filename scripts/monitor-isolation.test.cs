@@ -82,7 +82,7 @@ static class PipeCheck {
                     var readyMessage = Json.Deserialize<Dictionary<string,object>>(Read(reader));
                     Require((string)readyMessage["type"]=="ready" && (bool)readyMessage["paged"],"No paged reader");
                     Require((string)readyMessage["restored"]==Convert.ToBase64String(Utf8.GetBytes(damaged)),"Restore lost before acknowledgment");
-                    writer.WriteLine("!renderer " + Convert.ToBase64String(Utf8.GetBytes(stale)));
+                    writer.WriteLine("\uFEFF!renderer " + Convert.ToBase64String(Utf8.GetBytes(stale)));
                     writer.WriteLine("!restored");
                     writer.WriteLine("{\"type\":\"backups\"}");
                     var status = (Dictionary<string,object>)Json.Deserialize<Dictionary<string,object>>(Read(reader))["ok"];
