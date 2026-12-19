@@ -1,0 +1,42 @@
+name: Attach verified AgentMeter ZIP to draft
+on:
+  workflow_dispatch:
+    inputs:
+      run:
+        description: Successful monitor-provenance run ID
+        required: true
+      tag:
+        description: Existing draft tag (vX.Y.Z)
+        required: true
+permissions: {}
+jobs:
+  attach:
+    if: github.repository == 'kindness314/AgentMeter' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: write
+      attestations: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RUN_ID: ${{ inputs.run }}
+      TAG: ${{ inputs.tag }}
+    steps:
+      - name: Verify against the draft commit and upload the missing ZIP
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ $RUN_ID =~ ^[0-9]+$ && $TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          sha=$(gh release view "$TAG" --json isDraft,targetCommitish --jq 'select(.isDraft) | .targetCommitish')
+          [[ $sha =~ ^[0-9a-f]{40}$ ]]
+          workflow=.github/workflows/monitor-provenance.yml
+          gh api "repos/$GH_REPO/actions/runs/$RUN_ID" | jq -e --arg sha "$sha" --arg file "$workflow" '.path==$file and .conclusion=="success" and .head_sha==$sha and .event=="workflow_dispatch" and .head_branch=="main"'
+          gh run download "$RUN_ID" --name "AgentMeter-win-x64-unsigned-$sha" --dir package
+          cd package
+          zip="AgentMeter-${TAG#v}-win-x64-unsigned.zip"
+          for file in "$zip" "$zip.sha256"; do
+            gh attestation verify "$file" --bundle "$zip.jsonl" --repo "$GH_REPO" --deny-self-hosted-runners --source-ref refs/heads/main --source-digest "$sha" --signer-workflow "$GH_REPO/$workflow" --signer-digest "$sha"
+          done
+          gh release upload "$TAG" "$zip"
