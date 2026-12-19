@@ -37,9 +37,18 @@ function Test-Client([int]$Expected, [switch]$Append) {
     try {
         Write-Host "Checking service with expected total $Expected"
         if ((Read-Reply $client).type -ne 'ready') { throw 'Service not ready' }
-        $client.StandardInput.WriteLine('{"type":"dashboard"}')
-        $reply = Read-Reply $client
-        if ($reply.type -ne 'summary' -or $reply.total -ne $Expected -or @($reply.sources).Count -ne 1) { throw 'Background data mismatch' }
+        # A reopened database can serve its last committed totals before the initial scan ends.
+        $deadline = [DateTime]::UtcNow.AddSeconds(15)
+        do {
+            $client.StandardInput.WriteLine('{"type":"dashboard"}')
+            $reply = Read-Reply $client
+            if ($reply.type -ne 'summary') { throw 'Expected a dashboard summary' }
+            if ($reply.status -ne 'scanning') { break }
+            Start-Sleep -Milliseconds 100
+        } while ([DateTime]::UtcNow -lt $deadline)
+        if ($reply.status -eq 'scanning' -or $reply.total -ne $Expected -or @($reply.sources).Count -ne 1) {
+            throw "Background data mismatch ($($reply.status), total $($reply.total), sources $(@($reply.sources).Count), read $($reply.sources.filesRead), failed $($reply.sources.filesFailed))"
+        }
         if ($Append) {
             [IO.File]::AppendAllText($log,'{"type":"message","id":"b","timestamp":"2026-01-01T00:02:00Z","message":{"role":"assistant","usage":{"input":2,"output":4}}}' + "`n")
             $change = $client.StandardOutput.ReadLineAsync()
