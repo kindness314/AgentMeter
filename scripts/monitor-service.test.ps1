@@ -68,6 +68,11 @@ try {
         -WorkerSha256 $hashes.'resources\app\.tmp\monitor-worker.exe' -DllSha256 $hashes.'resources\app\.tmp\e_sqlcipher.dll' `
         -HostSha256 $hashes.'resources\app\scripts\monitor-isolation.cs'
     $account = [Security.Principal.NTAccount]::new('NT SERVICE',$name).Translate([Security.Principal.SecurityIdentifier])
+    # The restricted worker resolves each path component. No inheritance or directory listing on parents.
+    for ($parent = Split-Path $source; $parent.StartsWith($env:USERPROFILE + '\') -or $parent -eq $env:USERPROFILE; $parent = Split-Path $parent) {
+        & icacls.exe $parent /grant "*$($account.Value):(X,RA)"
+        if ($LASTEXITCODE) { throw 'Parent traversal grant failed' }
+    }
     & icacls.exe $source /grant "*$($account.Value):(OI)(CI)(R)"
     if ($LASTEXITCODE) { throw 'Read grant failed' }
     Stop-Service $name

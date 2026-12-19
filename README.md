@@ -247,6 +247,7 @@ Codex 子会话中嵌入的父会话头不会切换当前会话。能从原始�
 1. 管理员先独立核实安装包来源，将可信包解压到仅管理员可写的目录。切勿从普通用户可写的安装目录提权运行脚本。核对 `payload\resources\app` 下 `.tmp\monitor-worker.exe`、`.tmp\e_sqlcipher.dll` 和 `scripts\monitor-isolation.cs` 的 SHA-256，并确认安装脚本本身可信。
 2. 在该 `app` 目录下，用管理员的 64 位 Windows PowerShell 5.1 执行 `powershell.exe -NoProfile`，运行 ` .\scripts\monitor-isolation.ps1 -OwnerSid $sid -SourceHome $homePath -Roots $roots -WorkerSha256 $workerHash -DllSha256 $dllHash -HostSha256 $hostHash`。`$sid` 是获准使用面板的用户 SID，`$homePath` 是该用户的个人目录，`$roots` 是明确选择的默认日志目录或统计文件的绝对路径数组，例如 `@('C:\Users\Alice\.codex\sessions')`。服务不会从面板接受新增根目录。
 3. 由来源所有者只给所选目录授予读取权限，例如 `icacls 'C:\Users\Alice\.codex\sessions' /grant 'NT SERVICE\AgentMeterCollector:(OI)(CI)(R)'`。单个文件只授予 `(R)`。含活动 WAL 的数据库还需读取对应 WAL 文件。不要授权整个用户目录。
+   若上级目录禁止服务核对路径，请从个人目录到来源的直接父目录逐级授予仅此目录的遍历和读取属性权限，例如 `icacls 'C:\Users\Alice\.codex' /grant 'NT SERVICE\AgentMeterCollector:(X,RA)'`。不要对上级目录启用继承或授予列目录权限。
 4. 用 `AgentMeter.exe --monitor-isolated` 连接服务。服务不可用时启动会失败。保存或复制报告、备份、安排恢复等操作需逐次通过 Windows 本人验证，手动备份和安排恢复还需管理员确认。增强模式不支持外部备份目录。本人验证需要支持 Windows Hello 的 Windows 11 环境。已获准的用户进程仍可通过管道读取面板数据，请妥善保护本机账户。
 
 ### 本地打包和来源证明
