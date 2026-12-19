@@ -60,6 +60,18 @@ function Copy-Collector {
     }
 }
 function Invoke-ServiceControl {
+    if ($args[0] -eq 'create') {
+        # Preserve literal quotes in the SCM image path across PowerShell versions.
+        $arguments = 'create {0} binPath= "\"{1}\"" start= disabled obj= "NT SERVICE\{0}"' -f $name,$binary
+        $start = [Diagnostics.ProcessStartInfo]::new($sc,$arguments)
+        $start.UseShellExecute = $false
+        $process = [Diagnostics.Process]::Start($start)
+        try {
+            $process.WaitForExit()
+            if ($process.ExitCode) { throw "Service create failed ($($process.ExitCode))." }
+        } finally { $process.Dispose() }
+        return
+    }
     & $sc @args
     if ($args[0] -eq 'stop' -and $LASTEXITCODE -eq 1062) { return }
     if ($LASTEXITCODE) { throw "Service $($args[0]) failed ($LASTEXITCODE)." }
@@ -73,7 +85,7 @@ function Invoke-ServiceControl {
         throw 'Service removal could not be confirmed.'
     }
 }
-$binary = '\"' + $dest + '\Collector.exe\"'
+$binary = Join-Path $dest 'Collector.exe'
 function Set-CollectorDirectory([string]$Directory,[bool]$Private) {
     $security = [Security.AccessControl.DirectorySecurity]::new()
     $security.SetAccessRuleProtection($true,$false)
@@ -107,7 +119,7 @@ function Install-Collector {
     $starting = $false
     try {
         Copy-Collector
-        Invoke-ServiceControl create $name binPath= $binary start= disabled obj= "NT SERVICE\$name"
+        Invoke-ServiceControl create
         $created = $true
         Invoke-ServiceControl privs $name SeChangeNotifyPrivilege
         Invoke-ServiceControl sidtype $name restricted
