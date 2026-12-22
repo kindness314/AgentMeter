@@ -2,8 +2,7 @@ const { existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } = requ
 const { randomUUID } = require('node:crypto');
 const { writeFile } = require("node:fs/promises");
 const { createSurfaces, acceptsFrame } = require("./monitor-hud.cjs");
-const { spawn } = require("node:child_process");
-const { createInterface } = require("node:readline");
+const { Worker } = require('node:worker_threads');
 const path = require("node:path");
 const { pathToFileURL } = require("node:url");
 const { bindLifetime } = require("./monitor-lifetime.cjs");
@@ -11,7 +10,7 @@ const { createWatchHost } = require("./monitor-watch.cjs");
 const { authorize, collectorCommand, settingsFrame } = require('./monitor-isolation.cjs');
 
 const page = path.resolve(__dirname, "../web/monitor.html");
-const worker = path.resolve(__dirname, "../.tmp/monitor-worker.exe");
+const worker = path.resolve(__dirname, "../.tmp/monitor-runtime.exe");
 
 function startupGuard(fail, clock) {
 	let timer = clock.setTimeout(fail, 10000);
@@ -55,26 +54,26 @@ function serialPreferences(save) {
 }
 
 function connect(command, notify) {
-	const [executable, ...args] = command;
-	const { USERPROFILE, HOME, PATH, SystemRoot, TEMP, TMP } = process.env;
-	const child = spawn(executable, args, { windowsHide: true, stdio: ["pipe", "pipe", "ignore"],
-		env: { USERPROFILE, HOME, PATH, SystemRoot, TEMP, TMP } });
+	// Windows can block spawn itself for seconds on the first launch of a new executable.
+	const pipe = new Worker(path.join(__dirname, 'monitor-pipe.cjs'), {workerData: command});
+	const child = { pid: undefined, exitCode: null, kill: () => pipe.postMessage({kill:true}) };
+	const write = line => pipe.postMessage(line);
 	const queue = [];
 	let ready, failed = false, active, paged = false;
 	function dispatch() {
 		if (failed || active || !queue.length) return;
 		active = queue[0];
-		child.stdin.write(active.more ? '{"type":"more"}\n' : active.line);
+		write(active.more ? '{"type":"more"}\n' : active.line);
 	}
 	const watches = createWatchHost(message => {
-		if (failed || !child.stdin.writable) return;
+		if (failed) return;
 		let line = JSON.stringify(message);
 		// Oversized bursts request a source scan within the worker's existing line limit.
 		if (line.length > 4096) line = JSON.stringify({type:'wake',id:message.id,files:null});
-		child.stdin.write(line + '\n');
+		write(line + '\n');
 	});
 	const startup = new Promise((resolve, reject) => { ready = { resolve, reject }; });
-	const closed = new Promise(resolve => child.once("close", resolve));
+	const closed = new Promise(resolve => pipe.once('exit', resolve));
 	function fail(stopping = false) {
 		if (failed) return;
 		failed = true;
@@ -84,12 +83,18 @@ function connect(command, notify) {
 		// A dead worker cannot send its own change notification. Wake visible readers immediately.
 		if (!stopping) notify();
 	}
-	child.on('error', () => fail());
-	child.stdin.on('error', () => fail());
-	child.on('close', () => fail());
-	const guard = startupGuard(fail, globalThis);
-	const lines = createInterface({ input: child.stdout });
-	lines.on("line", line => {
+	pipe.on('error', () => fail());
+	pipe.on('exit', () => fail());
+	let guard;
+	pipe.on('message', line => {
+		if (typeof line !== 'string') {
+			if (line.pid) {
+				child.pid = line.pid;
+				if (!failed) guard = startupGuard(fail, globalThis);
+			} else if ('exitCode' in line) child.exitCode = line.exitCode;
+			else fail();
+			return;
+		}
 		if (failed) return;
 		// Forward full history pages unchanged. Consume the smaller billing projection as it arrives.
 		const pending = active;
@@ -144,14 +149,14 @@ function connect(command, notify) {
 		return item.promise;
 	}
 	async function stop() {
-		guard.stop();
+		guard?.stop();
 		fail(true);
-		if (child.stdin.writable) child.stdin.end('{"type":"shutdown"}\n');
+		pipe.postMessage({shutdown:true});
 		const limit = setTimeout(() => child.kill(), 3000);
 		await closed;
 		clearTimeout(limit);
 	}
-	return { child, request, stop, startup: startup.finally(guard.stop) };
+	return { child, write, request, stop, startup: startup.finally(() => guard?.stop()) };
 }
 
 function trayImage(nativeImage) {
@@ -191,7 +196,7 @@ async function startDesktop(directory, command = file => [worker, file, '--deskt
 	const settings = { hud: true, quick: false };
 	let requireConsent;
 	function sync(kind, text) {
-		if (enhanced) connection.child.stdin.write(settingsFrame(kind,text));
+		if (enhanced) connection.write(settingsFrame(kind,text));
 	}
 	function save() {
 		writeFileSync(settingsPath + ".new", JSON.stringify(settings));
@@ -216,7 +221,10 @@ async function startDesktop(directory, command = file => [worker, file, '--deskt
 			return action(...args);
 		});
 	}
+	const initialized = Promise.withResolvers();
+	let stopping = false;
 	async function cleanup() {
+		stopping = true;
 		botHeart?.close();
 		botHeart?.closeAllConnections();
 		surfaces?.destroy();
@@ -229,12 +237,6 @@ async function startDesktop(directory, command = file => [worker, file, '--deskt
 		for (const channel of channels) ipcMain.removeHandler(channel);
 	}
 	try {
-		const ready = await connection.startup;
-		if (enhanced) {
-			if (ready.desktop) Object.assign(settings, JSON.parse(Buffer.from(ready.desktop,'base64').toString()));
-			if (ready.restored) writeFileSync(restored, Buffer.from(ready.restored,'base64'));
-			else if (existsSync(restored)) unlinkSync(restored);
-		} else if (existsSync(settingsPath)) Object.assign(settings, JSON.parse(readFileSync(settingsPath, "utf8")));
 		win = new BrowserWindow({ ...bounds, minWidth: 800, minHeight: 600, show: false,
 			backgroundColor: "#0a0d11", webPreferences: { preload: path.join(__dirname, "monitor-preload.cjs"),
 				contextIsolation: true, nodeIntegration: false, sandbox: true } });
@@ -249,6 +251,17 @@ async function startDesktop(directory, command = file => [worker, file, '--deskt
 		win.removeMenu();
 		win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
 		win.webContents.on("will-navigate", event => event.preventDefault());
+		// The renderer's first IPC waits until restored settings and all handlers are ready.
+		handle('enhanced', () => initialized.promise);
+		const [ready, { readCatalog, updateCatalog }] = await Promise.all([
+			connection.startup, import('./monitor-prices.mjs'), win.loadFile(page).then(lifetime.show),
+		]);
+		if (stopping) return;
+		if (enhanced) {
+			if (ready.desktop) Object.assign(settings, JSON.parse(Buffer.from(ready.desktop,'base64').toString()));
+			if (ready.restored) writeFileSync(restored, Buffer.from(ready.restored,'base64'));
+			else if (existsSync(restored)) unlinkSync(restored);
+		} else if (existsSync(settingsPath)) Object.assign(settings, JSON.parse(readFileSync(settingsPath, "utf8")));
 		async function events(id, cursor, ranges) {
 			if (arguments.length !== 3 || !Number.isSafeInteger(id) || id < 1 ||
 				(cursor !== undefined && (!Number.isSafeInteger(cursor) || cursor < 1))) return false;
@@ -283,8 +296,6 @@ async function startDesktop(directory, command = file => [worker, file, '--deskt
 			} else console.warn('BotHeart 接口端口无效');
 		}
 		handle("snapshot", snapshot);
-		handle('enhanced', () => enhanced);
-		const { readCatalog, updateCatalog } = await import('./monitor-prices.mjs');
 		let catalog, downloading;
 		try { catalog = readCatalog(directory); } catch { catalog = false; }
 		if (enhanced && catalog) sync('prices', JSON.stringify(catalog));
@@ -313,7 +324,7 @@ async function startDesktop(directory, command = file => [worker, file, '--deskt
 			sync('renderer', text);
 			if (!await connection.request('preferences')) return false;
 			if (existsSync(restored)) {
-				if (enhanced) connection.child.stdin.write('!restored\n');
+				if (enhanced) connection.write('!restored\n');
 				unlinkSync(restored);
 			}
 			surfaces?.changed();
@@ -377,10 +388,10 @@ async function startDesktop(directory, command = file => [worker, file, '--deskt
 			{ type: 'separator' }, { label: '退出', click: () => app.quit() }]);
 		tray.setContextMenu(menu);
 		tray.on("click", () => { if (!surfaces.trayClick()) lifetime.show(); });
-		await win.loadFile(page);
-		lifetime.show();
+		initialized.resolve(enhanced);
 		return { win, tray, menu, child: connection.child, stop: lifetime.stop, snapshot };
 	} catch (error) {
+		if (stopping) return;
 		await (lifetime ? lifetime.stop() : cleanup());
 		throw error;
 	}

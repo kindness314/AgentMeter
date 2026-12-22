@@ -313,19 +313,20 @@ test("Antigravity dates only verified generations from non-completed steps", asy
 	const source = fixture("antigravity", conversation, `${agSchema} CREATE TABLE gen_metadata(idx INTEGER, data BLOB);`);
 	const writer = new Database(source.file);
 	try {
-		for (const i of [1,2,3,4,5,6,7]) {
+		for (const i of [1,2,3,4,5,6,7,8,9,10,11]) {
 			const usage = [16,12,24,7,90,1,64+i];
-			const link = i === 2 ? [] : [162,1,2,24,i === 3 ? 99 : i];
+			const link = i === 2 || i === 9 ? [] : [162,1,2,24,i === 3 ? 99 : i];
 			const metadata = Buffer.from([10,stamp.length,...stamp,74,usage.length,...usage,...link]);
-			writer.run("INSERT INTO steps VALUES (?,15,?,?,NULL)",[i,i === 2 ? 6 : 5,metadata]);
+			writer.run("INSERT INTO steps VALUES (?,15,?,?,NULL)",[i,i >= 8 ? 7 : i === 2 ? 6 : 5,metadata]);
 			if (i === 7) continue;
 			if (i === 4) usage[6] = 90;
-			if (i === 5) usage[1] = 13;
+			if (i === 5 || i === 10) usage[1] = 13;
+			if (i === 11) usage[6] = 90;
 			const chat = [34,usage.length,...usage];
 			writer.run("INSERT INTO gen_metadata VALUES (?,?)",[i,Buffer.from([10,chat.length,...chat,18,1,i === 6 ? 7 : i])]);
 		}
 	} finally { writer.close(); }
-	expect((await source.collect()).events.map(e=>[e.id,e.time,e.total])).toEqual([["A",time,19],["B",time,19]]);
+	expect((await source.collect()).events.map(e=>[e.id,e.time,e.total])).toEqual([["A",time,19],["B",time,19],["H",time,19],["I",time,19]]);
 });
 
 test("Antigravity generation metadata joins step time by response ID without replaying steps, estimates or duplicated responses", async () => {

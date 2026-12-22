@@ -8,6 +8,35 @@ const assert = require("node:assert/strict");
 const dir = mkdtempSync(resolve(".tmp/protocol-"));
 process.on("exit", () => rmSync(dir, { recursive: true }));
 mkdirSync(resolve(dir, "history"));
+{
+	const {copyFileSync,existsSync} = require('node:fs');
+	const runtime = resolve(dir,'monitor-runtime.exe'), code = resolve(dir,'monitor-worker.js');
+	copyFileSync(resolve('.tmp/monitor-runtime.exe'),runtime);
+	const marker = resolve(dir,'unexpected');
+	const env = {HOME:dir,USERPROFILE:dir,TEMP:dir,TMP:dir,SystemRoot:process.env.SystemRoot};
+	function rejected() {
+		const run = spawnSync(runtime,[resolve(dir,'history/rejected.db')],{cwd:dir,env,encoding:'utf8',input:'',timeout:15000});
+		assert.ifError(run.error);
+		assert.equal(run.status,1);
+		assert.equal(run.stdout,'');
+		assert.equal(run.stderr.trim(),'Monitor unavailable');
+		assert.equal(existsSync(marker),false);
+	}
+	writeFileSync(code,`import {writeFileSync} from 'node:fs';writeFileSync('unexpected','executed')`);
+	rejected();
+	copyFileSync(resolve('.tmp/monitor-worker.js.sha256'),code+'.sha256');
+	rejected();
+	rmSync(code);
+	rejected();
+	if (process.platform === 'win32') {
+		copyFileSync(resolve('.tmp/monitor-worker.js'),code);
+		copyFileSync(resolve('.tmp/e_sqlcipher.dll'),resolve(dir,'e_sqlcipher.dll'));
+		rejected();
+		writeFileSync(resolve(dir,'monitor-native.dll'),'invalid native library');
+		rejected();
+		assert.equal(existsSync(resolve(dir,'history/rejected.db')),false);
+	}
+}
 const file = resolve(dir, "history/history.db");
 // Exercise the source-mode module graph with a separate, valid history directory.
 mkdirSync(resolve(dir, 'source'));
@@ -24,13 +53,13 @@ assert.deepEqual(source.stdout.trim().split(/\r?\n/).map(line=>JSON.parse(line).
 	const env = { HOME:dir,USERPROFILE:dir,TEMP:dir,TMP:dir,SystemRoot:process.env.SystemRoot,AGENTMETER_SOURCE_HOME:home,AGENTMETER_ROOTS:JSON.stringify([root]) };
 	const args = [resolve(home,'data/history.db'),'--isolated'];
 	const input = [{type:'snapshot'},{type:'add',tool:'pi',root:dir},{type:'remove',tool:'pi',instance:'default'},{type:'backupCopy',root:dir},{type:'shutdown'}].map(r=>JSON.stringify(r)+'\n').join('');
-	const run = spawnSync(resolve('.tmp/monitor-worker.exe'),args,{env,input,encoding:'utf8',timeout:15000});
+	const run = spawnSync(resolve('.tmp/monitor-runtime.exe'),args,{env,input,encoding:'utf8',timeout:15000});
 	assert.equal(run.status,0,run.stderr);
 	const messages = run.stdout.trim().split(/\r?\n/).map(line=>JSON.parse(line));
 	assert.deepEqual(messages.find(r=>r.type==='summary').sources.map(r=>r.root),[root]);
 	assert.deepEqual(messages.filter(r=>r.type==='result'||r.type==='invalid').map(r=>r.ok??false),[false,false,false]);
 	delete env.AGENTMETER_ROOTS;
-	assert.equal(spawnSync(resolve('.tmp/monitor-worker.exe'),args,{env,input,timeout:10000}).status,1);
+	assert.equal(spawnSync(resolve('.tmp/monitor-runtime.exe'),args,{env,input,timeout:10000}).status,1);
 }
 execFileSync("bun", ["src/monitor/testing/seed.ts", file]);
 const routes = ["model", "setting", "settings", "role", "agent-model", "agent-disabled", "agent-settings", "refresh-models",
@@ -62,7 +91,7 @@ const invalid = [...routes.map(route => JSON.stringify({ type: `/api/${route}` }
 for (const shutdown of [false, true]) {
 	const lines = [...invalid, '{"type":"snapshot"}'];
 	if (shutdown) lines.push('{"type":"shutdown"}');
-	const result = spawnSync(resolve(".tmp/monitor-worker.exe"), [file], { cwd: dir, input: lines.join("\n") + "\n", encoding: "utf8", timeout: 10000,
+	const result = spawnSync(resolve(".tmp/monitor-runtime.exe"), [file], { cwd: dir, input: lines.join("\n") + "\n", encoding: "utf8", timeout: 10000,
 		env: { PATH: dir, HOME: dir, USERPROFILE: dir, TEMP: dir, TMP: dir, SystemRoot: process.env.SystemRoot } });
 	assert.ifError(result.error);
 	assert.equal(result.stderr, "");
@@ -87,8 +116,11 @@ writeFileSync(resolve(sessions,'paged.jsonl'),rows.map(row=>JSON.stringify(row)+
 	const input = resolve(home,'.pi/agent/sessions');
 	mkdirSync(input,{recursive:true});
 	const data = [rows[0],...Array.from({length:5200},(_,i)=>({...rows[1],id:`q${i}`}))];
+	// Bun's test runner uses UTC. Compare a local timestamp in the real desktop processes.
+	const local = '2026-01-02T03:04:05.123';
+	data[0] = {...data[0],timestamp:local};
 	writeFileSync(resolve(input,'load.jsonl'),data.map(r=>JSON.stringify(r)+'\n').join(''));
-	const result = spawnSync(resolve('.tmp/monitor-worker.exe'),[resolve(home,'data/history.db'),'--desktop-watch'],{
+	const result = spawnSync(resolve('.tmp/monitor-runtime.exe'),[resolve(home,'data/history.db'),'--desktop-watch'],{
 		cwd:home,encoding:'utf8',timeout:10000,env:{HOME:home,USERPROFILE:home,TEMP:home,TMP:home,SystemRoot:process.env.SystemRoot},
 		input:[{type:'rescan',tool:'pi',instance:'default'},{type:'events',paged:true},{type:'dashboard'},
 			{type:'more'},{type:'more'},{type:'charges',from:timestamp,to:timestamp+1,paged:true},{type:'today'},
@@ -109,6 +141,7 @@ writeFileSync(resolve(sessions,'paged.jsonl'),rows.map(row=>JSON.stringify(row)+
 		if (expected===5201) original = part.filter(Array.isArray);
 		assert.ok(!part.some(r=>r.type==='invalid'));
 	}
+	assert.equal(original.flatMap(decodePage).find(row=>row.kind==='session').time,Date.parse(local));
 	const replay = output.splice(0,output.findIndex(r=>r.type==='end')+1);
 	assert.deepEqual(replay.filter(Array.isArray),original);
 	assert.equal(replay.at(-1).cursor,2);
@@ -133,7 +166,7 @@ const requests = [
 	{ type: 'events', cursor: 7, ranges: [{ from: 2, to: timestamp }] },
 	{ type: 'events', cursor: 8 }, {type:'dashboard'}, {type:'today'}, {type:'rescan',tool:'pi',instance:'default'}, { type: 'shutdown' },
 ];
-const result = spawnSync(resolve('.tmp/monitor-worker.exe'),[file],{cwd:dir,encoding:'utf8',timeout:10000,maxBuffer:2*1024*1024,
+const result = spawnSync(resolve('.tmp/monitor-runtime.exe'),[file],{cwd:dir,encoding:'utf8',timeout:10000,maxBuffer:2*1024*1024,
 	input:requests.map(request => JSON.stringify(request)).join('\n') + '\n',
 	env:{PATH:dir,HOME:dir,USERPROFILE:dir,TEMP:dir,TMP:dir,SystemRoot:process.env.SystemRoot}});
 assert.ifError(result.error);
@@ -225,7 +258,7 @@ assert.equal(usage.reduce((sum,row)=>sum+row.total,0),541184);
 			cache_creation_input_tokens:5,cache_creation:long === undefined ? undefined : {ephemeral_5m_input_tokens:5-long,ephemeral_1h_input_tokens:long}}},
 	})+'\n').join(''));
 	const ranges = [{from:7,to:8},{from:4,to:5}];
-	const run = spawnSync(resolve('.tmp/monitor-worker.exe'),[database],{cwd:home,encoding:'utf8',timeout:10000,
+	const run = spawnSync(resolve('.tmp/monitor-runtime.exe'),[database],{cwd:home,encoding:'utf8',timeout:10000,
 		input:[{type:'events'},{type:'events',ranges},{type:'charges',from:10,to:13},{type:'shutdown'}].map(r=>JSON.stringify(r)).join('\n')+'\n',
 		env:{PATH:home,HOME:home,USERPROFILE:home,TEMP:home,TMP:home,SystemRoot:process.env.SystemRoot}});
 	assert.ifError(run.error);
@@ -258,7 +291,7 @@ async function checkWorkerWakeup() {
 	writeFileSync(log, header('live') + entry(1));
 	// Stage before startup so only the rename can wake the final scan.
 	writeFileSync(temporary, header('incoming') + entry(5));
-	const child = spawn(resolve('.tmp/monitor-worker.exe'), [resolve(home, 'history/history.db')], {
+	const child = spawn(resolve('.tmp/monitor-runtime.exe'), [resolve(home, 'history/history.db')], {
 		cwd: home, env: { PATH: home, HOME: home, USERPROFILE: home, TEMP: home, TMP: home, SystemRoot: process.env.SystemRoot },
 	});
 	let stderr = '';

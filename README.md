@@ -8,12 +8,12 @@ AgentMeter 在本机统计多种 AI 工具的用量、费用和会话状态，�
 
 独立版无需安装 omp、Bun 或 Node.js。请下载上方的 Windows 安装包，GitHub 自动生成的 Source code 压缩包仅包含源码。
 
-1. v0.2.3 的 GitHub 构建请下载 `-unsigned.zip`、`.zip.sha256` 和 `.zip.jsonl`。解压前用 GitHub CLI 执行 `gh attestation verify AgentMeter-0.2.3-win-x64-unsigned.zip --repo kindness314/AgentMeter --signer-workflow kindness314/AgentMeter/.github/workflows/monitor-provenance.yml --deny-self-hosted-runners`。离线核验见下方来源证明说明。此包没有 Windows 发布者签名，系统可能提示未知发布者。仅核对 SHA-256 只能检查文件完整性。
+1. 对于 GitHub 构建，请下载同一版本的 `-unsigned.zip`、`.zip.sha256` 和 `.zip.jsonl`。解压前用 GitHub CLI 执行 `gh attestation verify AgentMeter-0.3.0-win-x64-unsigned.zip --repo kindness314/AgentMeter --signer-workflow kindness314/AgentMeter/.github/workflows/monitor-provenance.yml --deny-self-hosted-runners`，将示例文件名换成实际下载的文件名。离线核验见下方来源证明说明。此包没有 Windows 发布者签名，系统可能提示未知发布者。仅核对 SHA-256 只能检查文件完整性。
 2. 如果已安装旧版，先从托盘退出 AgentMeter 或 OmpSeeMonitor。升级前请复制整个 `%APPDATA%\omp-see-monitor\history` 目录到安全位置，供回退使用。
 3. 将 ZIP 完整解压到新目录，双击 `Install.cmd`，再从桌面启动 `AgentMeter`。首次安装到 `%LOCALAPPDATA%\Programs\AgentMeter`，升级沿用原安装目录和历史数据。
 
 ```powershell
-$zip = 'AgentMeter-0.2.3-win-x64-unsigned.zip' # 使用实际下载的文件名
+$zip = 'AgentMeter-0.3.0-win-x64-unsigned.zip' # 使用实际下载的文件名
 $expected = ((Get-Content -LiteralPath "$zip.sha256" -Raw) -split '\s+')[0]
 (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -eq $expected
 ```
@@ -217,6 +217,8 @@ OMP 的 `stats.db` 和写入日志 `stats.db-wal` 仍按约 3 秒的周期检查
 
 能识别模型但无法解析新费率时，保留该模型上次可用的报价和核对时间。如果官方价缺少本次请求所需的缓存单价，可按计价优先级使用同一模型的完整补充报价。每次请求只使用一套费率。
 
+Antigravity 的 Hydrogen `tiered-high`、`tiered-xhigh` 和 Opus 5.5 `medium`、`high` 在缺少精确报价时，可用对应基础模型的单价估算 API 等价成本。该金额归入补充估算，不写入实际账单。缓存读取单独计价，缺少必要缓存单价时不推算。
+
 **费用分析 → 官方 API 等价成本**按当前时间范围和筛选条件估算标准文本 API 的美元成本。优先采用官方单价，缺价时依次使用匹配的手填美元单价、Models.dev。渠道前缀后的模型 ID 需完整匹配。DeepSeek Flash 的旧 API 名和 1017、1214 版本使用[官方确认的同一单价](https://api-docs.deepseek.com/updates)。dsh 的 DeepSeek 请求只按缓存命中、未命中和输出计价，缺命中量时不猜价。来源自带的美元估算单列，不重复加入合计。覆盖率按记录条数计算，未计价 Token 仅合计已知总量。缺失用量拆分、缓存时长或必要单价时显示原因。
 
 “历史时价”使用本机记录的报价版本，首次报价可补估更早用量，后续变价以更新时刻为界。“最新重算”把最新报价应用于历史请求，仍按每次请求的完整输入量和原始时段选择阶梯。两种视图都不改动原始金额、预算或订阅权益。常规费用与预算仍优先保留来源金额（含零值），再用手填价和公开价补缺。
@@ -244,17 +246,29 @@ Codex 子会话中嵌入的父会话头不会切换当前会话。能从原始�
 
 默认安装无需管理员权限。增强模式使用独立的 `NT SERVICE\AgentMeterCollector` 身份，数据库和备份保存在 `%ProgramFiles%\AgentMeterCollector\data`。与普通模式分开存储，从获准的源日志重新采集。关闭桌面端后服务继续采集。旧库中已无源日志的记录仍保留在原账户下。增强模式不读取额外的进程信号和审批钩子目录，部分会话状态无法核实。
 
-1. 管理员先独立核实安装包来源，将可信包解压到仅管理员可写的目录。切勿从普通用户可写的安装目录提权运行脚本。核对 `payload\resources\app` 下 `.tmp\monitor-worker.exe`、`.tmp\e_sqlcipher.dll` 和 `scripts\monitor-isolation.cs` 的 SHA-256，并确认安装脚本本身可信。
-2. 在该 `app` 目录下，用管理员的 64 位 Windows PowerShell 5.1 执行 `powershell.exe -NoProfile`，运行 ` .\scripts\monitor-isolation.ps1 -OwnerSid $sid -SourceHome $homePath -Roots $roots -WorkerSha256 $workerHash -DllSha256 $dllHash -HostSha256 $hostHash`。`$sid` 是获准使用面板的用户 SID，`$homePath` 是该用户的个人目录，`$roots` 是明确选择的默认日志目录或统计文件的绝对路径数组，例如 `@('C:\Users\Alice\.codex\sessions')`。服务不会从面板接受新增根目录。
+1. 管理员先独立核实安装包来源，将可信包解压到仅管理员可写的目录。切勿从普通用户可写的安装目录提权运行脚本。核对 `payload\resources\app` 下 `.tmp\monitor-runtime.exe`、`.tmp\monitor-worker.js`、`.tmp\monitor-native.dll`、`.tmp\e_sqlcipher.dll` 和 `scripts\monitor-isolation.cs` 的 SHA-256，并确认安装脚本本身可信。
+2. 在该 `app` 目录下，用管理员的 64 位 Windows PowerShell 5.1 执行 `powershell.exe -NoProfile`，运行 ` .\scripts\monitor-isolation.ps1 -OwnerSid $sid -SourceHome $homePath -Roots $roots -RuntimeSha256 $runtimeHash -WorkerSha256 $workerHash -NativeSha256 $nativeHash -DllSha256 $dllHash -HostSha256 $hostHash`。`$sid` 是获准使用面板的用户 SID，`$homePath` 是该用户的个人目录，`$roots` 是明确选择的默认日志目录或统计文件的绝对路径数组，例如 `@('C:\Users\Alice\.codex\sessions')`。服务不会从面板接受新增根目录。
 3. 由来源所有者只给所选目录授予读取权限，例如 `icacls 'C:\Users\Alice\.codex\sessions' /grant 'NT SERVICE\AgentMeterCollector:(OI)(CI)(R)'`。单个文件只授予 `(R)`。含活动 WAL 的数据库还需读取对应 WAL 文件。不要授权整个用户目录。
    若上级目录禁止服务核对路径，请从个人目录到来源的直接父目录逐级授予仅此目录的遍历和读取属性权限，例如 `icacls 'C:\Users\Alice\.codex' /grant 'NT SERVICE\AgentMeterCollector:(X,RA)'`。不要对上级目录启用继承或授予列目录权限。
 4. 用 `AgentMeter.exe --monitor-isolated` 连接服务。服务不可用时启动会失败。保存或复制报告、备份、安排恢复等操作需逐次通过 Windows 本人验证，手动备份和安排恢复还需管理员确认。增强模式不支持外部备份目录。本人验证需要支持 Windows Hello 的 Windows 11 环境。已获准的用户进程仍可通过管道读取面板数据，请妥善保护本机账户。
 
+**升级已注册的服务**。先退出桌面端并备份历史。桌面安装器不会替换独立服务。管理员按第 1 步核验新包，在第 2 步命令末尾加 `-Upgrade`，使用新版的五项摘要，保持用户 SID、个人目录和来源列表及其顺序不变。无需重新授权。升级保留服务注册、数据目录、密钥和配置。运行中的服务会短暂停止，等新版采集器打开历史库后再报告启动成功。原来已停止的服务仍保持停止，首次启动时再检查运行状态。
+
+文件替换失败或运行中的服务未能就绪时，脚本会尝试恢复原程序。程序回滚不会还原数据库。若升级中断或回滚失败，请保留 `%ProgramFiles%\AgentMeterCollector\upgrade`，由管理员检查其中的 `previous` 和当前程序文件后恢复，勿删除 `data`。
+
 ### 本地打包和来源证明
 
-从源码开发时，在项目目录运行 `bun install`，用 PowerShell 执行 `scripts/monitor-sqlcipher.ps1`，再运行 `bun run build:monitor-worker` 和 `bun run monitor`。脚本从 NuGet 获取 [SQLitePCLRaw 的非官方 SQLCipher 构建](https://www.nuget.org/packages/SQLitePCLRaw.lib.e_sqlcipher/2.1.11)，固定并核对包和 DLL 的 SHA-256。离线可用 `-Package` 指定同一份 `.nupkg`。采集代码更新后需重新构建。仅供本地测试时执行 `scripts/monitor-release.ps1 -LocalUnsigned`，再用 `scripts/monitor-package.test.ps1 -LocalUnsigned` 验包。输出位于 `.tmp/release/`，文件名以 `-unsigned.zip` 结尾。两个命令可带相同的 `-BuildLabel` 指定子目录，已有同名文件不会被覆盖。
+Windows x64 从源码构建需要稳定版 Rust、Cargo 和对应的链接器。可用 `CARGO` 指定 Cargo 可执行文件，`CARGO_TARGET_DIR` 指定构建目录。在项目目录运行 `bun install`，用 PowerShell 执行 `scripts/monitor-sqlcipher.ps1`，再运行 `bun run build:monitor-worker` 和 `bun run monitor`。脚本从 NuGet 获取 [SQLitePCLRaw 的非官方 SQLCipher 构建](https://www.nuget.org/packages/SQLitePCLRaw.lib.e_sqlcipher/2.1.11)，固定并核对包和 DLL 的 SHA-256。离线可用 `-Package` 指定同一份 `.nupkg`。
 
-普通账户可在准备好 SQLCipher 后运行 `scripts/monitor-isolation.test.ps1`。测试在项目临时目录内编译服务宿主和采集器，使用随机名称的 Windows 管道及合成日志，无需注册系统服务。
+更新源码后仍运行 `bun run build:monitor-worker`。Windows 桌面采集器使用 `monitor-native.dll` 解析用量、汇总多周期数据并编码历史页。构建会把 DLL 的 SHA-256 写入 Worker，启用签名时先签名再计算摘要。启动时缺失或校验失败会停止采集。替换 DLL 或 EXE 前请先从托盘退出。只改面板或浮窗时，构建命令会校验并复用现有产物。
+
+运行程序从自身所在目录读取采集模块，核对 SHA-256 后加载同一份内容。模块或摘要缺失、内容不符时拒绝启动。本地摘要用于发现损坏或版本不匹配，能同时改写模块和摘要的账户仍可替换代码。请验证安装包来源。增强模式使用管理员独立核对的摘要，采集服务只加载受保护目录内的副本。
+
+发布包始终从源码独立编译。仅供本地测试时执行 `scripts/monitor-release.ps1 -LocalUnsigned`，再用 `scripts/monitor-package.test.ps1 -LocalUnsigned` 验包。输出位于 `.tmp/release/`，文件名以 `-unsigned.zip` 结尾。两个命令可带相同的 `-BuildLabel` 指定子目录，已有同名文件不会被覆盖。
+
+发布构建会重映射 Rust 源码路径，按本次 Cargo 编译记录收集第三方许可。解压后可在 `payload\Rust-THIRD-PARTY.txt` 查看，安装后该文件位于 `current` 目录。
+
+普通账户可在准备好 SQLCipher 后运行 `scripts/monitor-isolation.test.ps1`。测试会检查并按需构建采集器，将它复制到临时目录，与临时编译的服务宿主一起使用随机名称的 Windows 管道及合成日志，无需注册系统服务。
 
 公开仓库的 `main` 分支可手动运行 `monitor-provenance.yml`。工作流在一次性 Windows 托管机上注册并测试真实服务，检查数据目录权限、跨账户密钥隔离、后台采集与重启，再在独立任务中生成并验证 ZIP 和校验文件的来源证明。不会自动发布。可信联网环境可用 `cmd /c "gh attestation trusted-root > trusted_root.jsonl"` 准备信任根。将 ZIP、`.zip.sha256`、`.zip.jsonl` 放在同目录，用 `scripts/monitor-verify-provenance.ps1 -Archive $zip -SourceCommit $commit -TrustedRoot .\trusted_root.jsonl` 离线核对仓库、工作流、分支和独立确认的 40 位提交哈希。来源证明不提供 Windows 发布者签名。
 
@@ -344,3 +358,26 @@ bun web/dashboard.browser-test.cjs
 ```
 
 第一条命令单独运行本地服务，可访问 `http://127.0.0.1:7400/` 或 `/hud.html`。浏览器回归脚本使用已安装的 Electron 和隔离数据。聚合与 HTTP 服务位于 `src/`，桌面窗口位于 `desktop/`，界面位于 `web/`。
+
+### 独立验证 Rust 采集器
+
+在 Windows 项目根目录用 Cargo 和 Bun 运行以下命令。测试只生成临时样本，不启动桌面端，也不自动发现个人日志。
+
+```powershell
+$env:AGENTMETER_TEST_DLL = (Resolve-Path .tmp/e_sqlcipher.dll).Path
+cargo test --locked --release --manifest-path bench/usage/Cargo.toml --lib
+cargo build --locked --release --manifest-path bench/usage/Cargo.toml --bin usage-collector
+Copy-Item $env:AGENTMETER_TEST_DLL bench/usage/target/release/e_sqlcipher.dll
+bun bench/usage/raw.integration.ts bench/usage/target/release/usage-collector.exe
+bun bench/usage/persistent.integration.ts bench/usage/target/release/usage-collector.exe
+```
+
+`usage-collector.exe` 接受一个明确指定的日志根目录。每次从标准输入读取一行，例如 `{"tool":"pi","instance":"default","relative":"session.jsonl"}`，返回该工具实例的累计用量。`from`、`next` 是来源文件的字节位置，`read` 表示本轮送入解析器的源字节数，不含文件属性和游标校验。逐行日志支持追加读取，文档和压缩包变更时整份重读。数据库来源支持 OMP、OpenCode、DeepSeek Harness 和 Antigravity。读取时会合并 WAL 中已提交的数据。独立命令行工具使用自己的缓存，桌面端由 Worker 调用原生库并继续使用原有加密历史库。
+
+默认只在内存中统计。Windows x64 上可指定以下参数，数据库功能需要把项目校验过的 `e_sqlcipher.dll` 放在程序旁边。
+
+- `--store <独立缓存.db>` 将计量记录、去重索引、会话状态和读取位置一起写入加密库。缓存绑定日志根目录，须放在日志目录外。与 `.key` 文件一起保留，使用同一 Windows 账户恢复。
+- `--history <历史库.db>` 仅在新建缓存时使用，从当前格式的 AgentMeter 加密历史库只读导入计量和状态。首次读取日志仍要建立 Rust 解析位置，已有请求会去重。不要将桌面历史库用作缓存。
+- `--prices <文件.json>` 启动时读取 `rules` 手动单价数组和可选的 `catalog` 公共价格目录。修改后重启会重新计价。`costs` 按币种汇总，`unpriced` 统计未计价记录数。
+
+发送 `{"type":"snapshot","tool":"pi","instance":"default"}` 可直接获取汇总。`states` 表示各会话最后记录的状态，包含历史会话，不能单凭它判断进程是否仍在运行。

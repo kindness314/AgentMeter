@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { gzipSync } from 'node:zlib';
 import { matches, read } from './lines';
 import { openHistory } from '../history';
@@ -19,6 +19,26 @@ async function parse(tool: string, text: string | Buffer, offset = 0, relative =
 		return await read({ tool, file, relative, offset, modified: 0, size: data.length });
 	} finally { await rm(dir, { recursive: true }); }
 }
+
+test('compact offsets and minute precision retain their original calendar instant', async () => {
+	const stamps = ['2026-01-02T03:04:05+0800', '2026-01-02T03:04Z'];
+	const rows = stamps.map((timestamp,i)=>({...message,id:String(i),timestamp}));
+	const batch = await parse('pi',lines({...header,parentSession:undefined},...rows));
+	expect(batch.events.slice(1).map(e=>[e.time,e.total])).toEqual(stamps.map(s=>[Date.parse(s),18]));
+});
+
+test('a replacement before opening the log cannot be committed under the old file identity', async () => {
+	const dir = await mkdtemp('.tmp/desktop-lines-'), file = `${dir}/log`;
+	try {
+		await writeFile(file,lines(header,message));
+		const logInfo = await stat(file);
+		await rename(file,file+'.old');
+		await writeFile(file,lines({...header,id:'other'},message));
+		const input = {tool:'pi',file,relative:'log.jsonl',modified:logInfo.mtimeMs,offset:0,size:logInfo.size};
+		await expect(read({...input,logInfo})).rejects.toThrow('malformed');
+		expect((await read({...input,logInfo:await stat(file)})).events[1]).toMatchObject({session:'other',total:18});
+	} finally { await rm(dir,{recursive:true}); }
+});
 
 test('equal byte offsets cannot reuse parser state after a header replacement', async () => {
 	const dir = await mkdtemp('.tmp/desktop-lines-'), file = `${dir}/log`;

@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test';
 import { decodeHistoryPage } from './analytics.js';
 import { applyPrices, priceBook } from './pricing.js';
-import { activityHistory, analyze, decodePage, efficiency, efficiencyRows, inputSize, modelTrend, prepareHistory, range, report, summarizeHistory } from './analytics.js';
+import { activityHistory, analyze, comparisonPeriod, decodePage, efficiency, efficiencyRows, inputSize, modelTrend, prepareHistory, range, report, summarizeHistory } from './analytics.js';
 
 const at = (month: number, day: number, hour = 0, year = 2024) => new Date(year, month - 1, day, hour).getTime();
 function row(time: number, data: Record<string, unknown> = {}) {
@@ -23,6 +23,26 @@ test('compact history preserves time offsets, errors, sparse columns and reprici
 		expect(result.totals).toEqual(analyze(plain).totals);
 		expect(result.errors[0]).toMatchObject({id:'a',request:'r',recovered:true});
 	}
+});
+
+test('a smaller view keeps whole sessions, prior owner evidence and comparisons without unrelated tools', () => {
+	const held = [['omp','a','held']];
+	const rows = [row(2,{session:'held',kind:'active'}), row(1,{session:'s',kind:'session',project:'p'}),
+		row(11,{total:7}),row(40,{total:9}),row(3,{session:'then',total:4}),row(20,{tool:'pi',total:12})];
+	const source = prepareHistory(rows,[],held);
+	const ranges = [{from:10,to:20},{from:3,to:4}];
+	const membership = new Set<string>();
+	const selected = source.sessionRows(ranges,true,membership);
+	expect(selected).toEqual(rows.slice(0,5));
+	expect(source.sessionRows(ranges,false)).toEqual(rows.slice(1,5));
+	expect(membership.has(JSON.stringify(['pi','a','s']))).toBe(false);
+	expect(membership.has(JSON.stringify(['omp','a','s']))).toBe(true);
+	const span = {...ranges[0],currentWindow:true};
+	expect(analyze(prepareHistory(selected,[],held),span)).toEqual(analyze(source,span));
+	source.append([row(18,{tool:'pi',total:5})]);
+	const next = source.sessionRows(ranges,true);
+	expect(next.filter(r=>r.tool==='pi').map(r=>r.total)).toEqual([5,12]);
+	expect(analyze(next,span).totals.total).toBe(12);
 });
 
 test('packed pages preserve sparse fields, repeated strings and measured zeroes across row shapes', () => {
@@ -182,6 +202,7 @@ test('local calendar presets cross leap days, Mondays and year boundaries', () =
 		['year', at(1, 1), at(1, 1, 0, 2025)],
 	] as const) expect(range(preset, now)).toEqual({ from, to });
 });
+
 
 test('previous calendar month and previous year preserve filters and exclusive ends', () => {
 	const rows = [row(at(2, 29), { total: 4 }), row(at(2, 1), { total: 9, tool: 'pi' }),

@@ -1,0 +1,133 @@
+import assert from 'node:assert/strict';
+import {spawn} from 'node:child_process';
+import {once} from 'node:events';
+import {createInterface} from 'node:readline';
+import {appendFileSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync} from 'node:fs';
+import {dirname,join,resolve} from 'node:path';
+import {gzipSync} from 'node:zlib';
+import * as lines from '../../src/monitor/adapters/lines';
+import * as docs from '../../src/monitor/adapters/documents';
+import * as databases from '../../src/monitor/adapters/databases';
+
+const root=mkdtempSync(resolve('.tmp/desktop-raw-'));
+const proc=spawn(resolve(process.argv[2]),[root],{windowsHide:true,stdio:['pipe','pipe','inherit']});
+const done=once(proc,'exit');
+const replies=createInterface({input:proc.stdout})[Symbol.asyncIterator]();
+const timestamp='2026-04-05T09:10:11.120Z';
+const header={type:'session',id:'session',timestamp};
+const message=(id:string,input:number)=>({type:'message',timestamp,id,message:{role:'assistant',content:'PRIVATE',usage:{input,output:2,cacheRead:1,cacheWrite:2}}});
+const log=(...rows:unknown[])=>rows.map(row=>JSON.stringify(row)+'\r\n').join('');
+function save(relative:string,data:string|Uint8Array) {
+	const path=join(root,relative);
+	mkdirSync(dirname(path),{recursive:true});
+	writeFileSync(path,data);
+	return path;
+}
+async function scan(tool:string,relative:string,instance='main',error=false) {
+	proc.stdin.write(JSON.stringify({tool,relative,instance})+'\n');
+	const {value}=await replies.next();
+	assert.ok(value && !value.includes('PRIVATE') && !value.includes('session.jsonl'));
+	const reply=JSON.parse(value);
+	assert.equal(Boolean(reply.error),error,JSON.stringify({tool,relative,reply}));
+	return reply;
+}
+async function compare(tool:string,relative:string,data:string|Uint8Array) {
+	const file=save(relative,data);
+	const reader=lines.matches(tool,relative)?lines:docs.matches(tool,relative)?docs:databases;
+	const {events}=await reader.read({tool,relative,file,offset:0,size:statSync(file).size,modified:Date.now()});
+	const usage=events.filter(e=>e.kind==='usage'&&!e.codexDuplicateOf);
+	const result=await scan(tool,relative,relative);
+	assert.equal(result.count,usage.length,tool);
+	assert.equal(result.known,usage.filter(e=>e.total!=null).length,tool);
+	for(const key of ['input','output','total','cacheRead','cacheWrite','cacheWriteLong','amount'] as const)
+		assert.equal(result[key],usage.reduce((n,e)=>n+(e[key]??0),0),`${tool} ${key}`);
+	assert.equal((await scan(tool,relative,relative)).read,0);
+}
+try {
+	const relative='session.jsonl', first=log(header,message('a',5));
+	const file=save(relative,first);
+	assert.equal((await scan('pi',relative)).total,10);
+	const extra=Buffer.from(log(message('a',5),message('二',11)));
+	const at=extra.indexOf('二')+1;
+	appendFileSync(file,extra.subarray(0,at));
+	const tail=await scan('pi',relative);
+	assert.equal(tail.count,1);
+	assert.equal(tail.next,first.length+log(message('a',5)).length);
+	appendFileSync(file,extra.subarray(at));
+	const resumed=await scan('pi',relative);
+	assert.equal(resumed.total,26);
+	assert.equal(resumed.from,tail.next);
+	assert.equal(resumed.read,statSync(file).size-tail.next);
+	appendFileSync(file,log(message('bad',9))+'{PRIVATE\n');
+	await scan('pi',relative,'main',true);
+	save(relative,log({...header,id:'new'},message('a',1)));
+	const rotated=await scan('pi',relative);
+	assert.equal(rotated.from,0);
+	assert.equal(rotated.total,32);
+	// The replacement keeps the old byte boundary but changes the session header.
+	save(relative,log({...header,id:'alt'},message('a',1),message('b',2)));
+	const replaced=await scan('pi',relative);
+	assert.deepEqual([replaced.from,replaced.count,replaced.total],[0,5,45]);
+	const abort=message('err',3);
+	save('failed.jsonl',log(header,{...abort,message:{...abort.message,stopReason:'aborted'}}));
+	assert.equal((await scan('pi','failed.jsonl','failed')).total,8);
+	save('archive.jsonl.gz',gzipSync(first));
+	assert.equal((await scan('pi','archive.jsonl.gz')).total,45);
+	assert.equal((await scan('pi','archive.jsonl.gz','other')).total,10);
+	save('credentials.jsonl',first);
+	for (const f of ['credentials.jsonl','../session.jsonl','nested/../session.jsonl','x:stream.jsonl']) await scan('pi',f,'main',true);
+	await compare('omp','omp.jsonl',log({type:'title'},header,message('a',4),message('a',4),{type:'model_usage',timestamp,id:'helper',usage:{input:3,output:1,cost:{total:0.3}}}));
+	await compare('pi','pi.jsonl',log(header,message('a',0),message('b',7)).trimEnd());
+	const claude={type:'assistant',timestamp,sessionId:'a',requestId:'q',message:{id:'m',usage:{input_tokens:4,output_tokens:1}}};
+	const chunk={...claude,costUSD:0.25,message:{id:'m',usage:{...claude.message.usage,cache_creation:{ephemeral_5m_input_tokens:2,ephemeral_1h_input_tokens:3}}}};
+	const c=save('agent-x.jsonl',log(claude));
+	assert.equal((await scan('claude','agent-x.jsonl')).total,5);
+	appendFileSync(c,log(chunk,claude));
+	const enriched=await scan('claude','agent-x.jsonl');
+	assert.deepEqual([enriched.count,enriched.total,enriched.cacheWriteLong,enriched.amount],[1,10,3,0.25]);
+	await compare('claude','claude.jsonl',log(chunk,chunk));
+	const meta={type:'session_meta',timestamp,payload:{id:'s'}};
+	const counter=(n:number,t:number)=>({type:'event_msg',timestamp:Date.parse(timestamp)+t,payload:{type:'token_count',info:{total_token_usage:{input_tokens:n,output_tokens:2,cached_input_tokens:1}}}});
+	const prefix=log(meta,counter(9,1)), suffix=log(counter(9,2),counter(14,3),counter(2,4));
+	const x=save('active.jsonl',prefix);
+	assert.equal((await scan('codex','active.jsonl')).total,11);
+	appendFileSync(x,suffix);
+	assert.equal((await scan('codex','active.jsonl')).total,20);
+	const archive=Buffer.concat([Bun.zstdCompressSync(prefix),Bun.zstdCompressSync(suffix)]);
+	await compare('codex','rollout.jsonl.zst',archive);
+	save('truncated.jsonl.zst',archive.subarray(0,-1));
+	await scan('codex','truncated.jsonl.zst','main',true);
+	const gem={type:'gemini',timestamp,id:'m',tokens:{input:7,cached:4,output:6,thoughts:1,total:14}};
+	const start={sessionId:'gem',startTime:timestamp,messages:[gem]};
+	await compare('gemini','p/chats/session-a.json',JSON.stringify(start));
+	const doc='p/chats/session-revised.json';
+	save(doc,JSON.stringify(start));
+	assert.equal((await scan('gemini',doc)).total,14);
+	save(doc,JSON.stringify({...start,messages:[{...gem,tokens:{...gem.tokens,total:20}}]},null,2));
+	const corrected=await scan('gemini',doc);
+	assert.deepEqual([corrected.count,corrected.total],[1,20]);
+	await compare('gemini','p/chats/session-b.jsonl',log(start,{$set:{messages:[gem]}},{...gem,tokens:{...gem.tokens,total:18}}));
+	const session={type:'session',version:4,id:'s',createdAt:1};
+	const event=(seq:number,type:string,n:number)=>({type,seq,time:seq+1,data:{turn:1,step:2,usage:{inputTokens:n,outputTokens:2}}});
+	const attempt=log(session,event(1,'assistant/attempt',4)), end=log(event(2,'assistant/message',6));
+	const d=save('a/session.v4.jsonl',attempt);
+	assert.equal((await scan('dsh','a/session.v4.jsonl')).total,6);
+	appendFileSync(d,end);
+	assert.equal((await scan('dsh','a/session.v4.jsonl')).total,8);
+	save('a/session.v3.jsonl','INVALID');
+	assert.equal((await scan('dsh','a/session.v3.jsonl')).read,0);
+	await compare('dsh','b/session.v4.jsonl.zstd',Bun.zstdCompressSync(attempt+end+log(event(3,'llm/retry-started',0),event(4,'assistant/attempt',9))));
+	await compare('opencode','message/ses_a/msg_b.json',JSON.stringify({role:'assistant',time:{created:1,completed:2},tokens:{input:3,output:1,reasoning:2,cache:{read:4,write:5}}}));
+	const uuid='11111111-1111-1111-1111-111111111111';
+	const cursor=`agent-transcripts/${uuid}.txt`;
+	save(cursor,'PRIVATE');
+	assert.equal((await scan('cursor',cursor)).read,0);
+	save('conversation_metadata.json',JSON.stringify({conversations:{[uuid]:{last_modified_time:1},['2'+uuid.slice(1)]:{is_internal:true,last_modified_time:2}}}));
+	assert.equal((await scan('antigravity','conversation_metadata.json')).sessions,1);
+	console.log('Raw adapters, incremental scans, replay, recovery, archives and metadata passed');
+} finally {
+	proc.stdin.end();
+	const [code]=await done;
+	rmSync(root,{recursive:true,force:true});
+	assert.equal(code,0);
+}

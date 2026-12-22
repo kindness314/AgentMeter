@@ -4,6 +4,7 @@ import { pipeline } from 'node:stream/promises';
 import { setImmediate } from 'node:timers/promises';
 import { createGunzip } from 'node:zlib';
 import { scanArchive } from './zstd';
+import { native } from '../native';
 import { fillsClaudeCache, type PendingUsage, type QuotaReading, type UsageEvent } from '../events';
 
 export const roots: Record<string, string[]> = {
@@ -442,6 +443,7 @@ function logAnchor(fd: number, end: number, decoded?: Buffer) {
 export async function read(input: { tool: string; file: string; relative: string; offset: number; modified: number; size: number; checkParentReplay?:boolean; logInfo?:Stats; previousAnchor?:string }) {
 	const { tool, file, relative, offset, size } = input;
 	if (!matches(tool, relative)) throw Error('unsupported');
+	if (native) return native.read(1,input);
 	const events: UsageEvent[] = [];
 	if (offset === size) return { next: offset, events };
 	const zstd = /\.zst$/i.test(relative);

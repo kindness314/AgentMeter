@@ -170,7 +170,7 @@ async function ingest(history: History, source: Report, item: Candidate, force: 
 		quotaReplay ? 'v10q/' : tool === 'codex' ? 'v10/' : tool === 'pi' ? 'v5/' :
 		// v7 also checkpointed lower generations that had never been decoded.
 		tool === 'dsh' ? 'v8/' :
-		tool === 'antigravity' && /\.db$/i.test(file) ? 'v5/' :
+		tool === 'antigravity' && /\.db$/i.test(file) ? 'v6/' :
 		tool === 'gemini' && relative.endsWith('.jsonl') ? 'v4/' :
 		tool === 'omp' ? ompVersion :
 		tool === 'gemini' ? 'v3/' :
@@ -189,7 +189,7 @@ async function ingest(history: History, source: Report, item: Candidate, force: 
 	}
 	const ompIndex = tool === 'omp' && /stats\.db$/i.test(file);
 	const ompCutoff = ompIndex ? sessionCutoffs(history,key) : undefined;
-	const input = { tool, file, relative, offset, size: info.size, modified: info.mtimeMs,
+	const input = { tool, file, relative, offset, size: info.size, modified: info.mtimeMs, walSize: item.walSize,
 		logInfo: incremental ? info : undefined, previousAnchor: offset ? previous?.anchor : undefined,
 		checkParentReplay: tool === 'codex' && previous?.stamp.startsWith('v9/'),
 		ompSessions: ompIndex ? history.ompSessions(instance) : undefined, ompCutoff };

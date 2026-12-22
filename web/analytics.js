@@ -371,6 +371,36 @@ export function prepareHistory(rows, uncertain = [], occupied) {
 		comparison = comparisonRange && period(comparison, comparisonRange.from, comparisonRange.to);
 	}
 	return {
+		// Match the worker's session selection. Keep earlier metadata, attempts and
+		// state transitions for every matching session, including live owners.
+		sessionRows([span, compare], live, membership = new Set()) {
+			const blocks = [];
+			for (let start = 0; start < rows.length;) {
+				const {tool,instance,session} = rows[start];
+				const key = JSON.stringify([tool,instance,session]);
+				let end = start, include = false, state;
+				const held = live && owners?.has(key);
+				while (end < rows.length) {
+					const row = rows[end];
+					if (row.session !== session || row.tool !== tool || row.instance !== instance) break;
+					if (!include) {
+						const time = row.time;
+						if ((time >= span.from && time < span.to) || (compare && time >= compare.from && time < compare.to)) include = true;
+						else if (held && time < span.from && states.has(row.kind) && laterState(row,state)) state = row;
+					}
+					end++;
+				}
+				if (include || state?.kind === 'active') membership.add(key);
+				blocks.push({start,end,key});
+				start = end;
+			}
+			// Owner-only sessions may be appended after the ordered database rows.
+			const selected = [];
+			for (const {start,end,key} of blocks) {
+				if (membership.has(key)) for (let i=start;i<end;i++) selected.push(rows[i]);
+			}
+			return selected;
+		},
 		append(batch) {
 			if (!batch.length) return;
 			mergeRows(rows, batch);

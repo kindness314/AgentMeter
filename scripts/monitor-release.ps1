@@ -36,7 +36,7 @@ $runtime = @(
     'vk_swiftshader_icd.json', 'vulkan-1.dll'
 )
 $desktop = @('monitor.cjs', 'monitor-app.cjs', 'monitor-botheart.cjs', 'monitor-lifetime.cjs', 'monitor-preload.cjs',
-    'monitor-consent.cjs', 'monitor-isolation.cjs',
+    'monitor-consent.cjs', 'monitor-isolation.cjs', 'monitor-pipe.cjs',
     'monitor-hud.cjs', 'monitor-hud-preload.cjs', 'monitor-glass.cjs', 'glass-material.cjs', 'monitor-watch.cjs', 'monitor-prices.mjs', 'official-prices.mjs')
 $web = @('monitor.html', 'monitor.css', 'monitor.js', 'analytics.js', 'monitor-panel.js', 'pricing.js', 'budget.js', 'amount.js', 'insights.js',
     'monitor-controls.js', 'monitor-hud.html', 'monitor-hud.css', 'monitor-hud.js',
@@ -84,17 +84,30 @@ try {
     Copy-Item "$dist\locales\*.pak" "$payload\locales"
     foreach ($file in $desktop) { Copy-Item -LiteralPath "$root\desktop\$file" "$app\desktop" }
     foreach ($file in $web) { Copy-Item -LiteralPath "$root\web\$file" "$app\web" }
-    & bun build src/monitor/worker.ts --compile --no-compile-autoload-dotenv --no-compile-autoload-bunfig --outfile "$app\.tmp\monitor-worker.exe"
+    $buildArgs = @("$app\.tmp")
+    if ($sign) {
+        function Sign-ReleaseFile([string]$file) {
+            $signed = Set-AuthenticodeSignature -LiteralPath $file -Certificate $certificate -HashAlgorithm SHA256 -TimestampServer $TimestampServer
+            if ($signed.Status -ne 'Valid') { throw "Authenticode signing failed: $file" }
+            & "$PSScriptRoot\monitor-verify-timestamp.ps1" -File $file -CertificateSha256 $SigningCertificateSha256
+        }
+        # The worker embeds the SHA-256 of the final Authenticode-signed DLL.
+        & bun scripts/monitor-build.ts @buildArgs --native-only
+        if ($LASTEXITCODE -ne 0) { throw 'Native library build failed' }
+        $library = "$app\.tmp\monitor-native.dll"
+        Sign-ReleaseFile $library
+        $buildArgs += @('--signed-native', (Get-FileHash -LiteralPath $library -Algorithm SHA256).Hash.ToLowerInvariant())
+    }
+    & bun scripts/monitor-build.ts @buildArgs
     if ($LASTEXITCODE -ne 0) { throw 'Worker build failed' }
+    Move-Item -LiteralPath "$app\.tmp\Rust-THIRD-PARTY.txt" -Destination $payload
     @{ name = 'agentmeter'; productName = 'AgentMeter'; version = $version; main = 'desktop/monitor.cjs'; type = 'module' } |
         ConvertTo-Json | Set-Content -LiteralPath "$app\package.json" -Encoding ASCII
     Copy-Item -LiteralPath "$PSScriptRoot\monitor-install.ps1" $package
     Copy-Item -LiteralPath "$PSScriptRoot\monitor-install.cmd" "$package\Install.cmd"
     if ($sign) {
-        foreach ($file in @("$payload\AgentMeter.exe", "$app\.tmp\monitor-worker.exe", "$package\monitor-install.ps1", "$app\scripts\monitor-isolation.ps1")) {
-            $signed = Set-AuthenticodeSignature -LiteralPath $file -Certificate $certificate -HashAlgorithm SHA256 -TimestampServer $TimestampServer
-            if ($signed.Status -ne 'Valid') { throw "Authenticode signing failed: $file" }
-            & "$PSScriptRoot\monitor-verify-timestamp.ps1" -File $file -CertificateSha256 $SigningCertificateSha256
+        foreach ($file in @("$payload\AgentMeter.exe", "$app\.tmp\monitor-runtime.exe", "$package\monitor-install.ps1", "$app\scripts\monitor-isolation.ps1")) {
+            Sign-ReleaseFile $file
         }
     }
     $hashes = @{}

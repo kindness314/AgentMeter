@@ -1,7 +1,7 @@
 {
 	"name": "agentmeter",
 	"productName": "AgentMeter",
-	"version": "0.2.3",
+	"version": "0.3.0",
 	"private": true,
 	"type": "module",
 	"description": "AgentMeter tracks local AI agent usage, costs and session status.",
@@ -9,7 +9,7 @@
 		"extensions": ["./src/extension.ts"]
 	},
 	"scripts": {
-		"build:monitor-worker": "bun build src/monitor/worker.ts --compile --no-compile-autoload-dotenv --no-compile-autoload-bunfig --outfile .tmp/monitor-worker.exe",
+		"build:monitor-worker": "bun scripts/monitor-build.ts",
 		"test:monitor-worker": "bun run build:monitor-worker && node src/monitor/worker.integration.cjs",
 		"monitor": "electron desktop/monitor.cjs",
 		"test:monitor-desktop": "bun run build:monitor-worker && node desktop/monitor.integration.cjs",

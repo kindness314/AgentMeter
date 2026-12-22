@@ -265,6 +265,14 @@ function applicableRate(periods, time) {
 	return periods[low].rule;
 }
 
+// Use a base model only for API equivalence when an exact variant price is unavailable.
+const agyBaseModels = new Map([
+	['gemini-4-hydrogen-tiered-high', 'gemini-4-hydrogen'],
+	['gemini-4-hydrogen-tiered-xhigh', 'gemini-4-hydrogen'],
+	['claude-opus-5-5-medium', 'claude-opus-5-5'],
+	['claude-opus-5-5-high', 'claude-opus-5-5'],
+]);
+
 // Revalue the selected workload without changing any ledger rows, even if a
 // source estimate is already present. Only comparable USD rates enter this sum.
 export function equivalentSummary(rows,book,latest=false) {
@@ -295,9 +303,12 @@ export function equivalentSummary(rows,book,latest=false) {
 				const manual = applicableRate(book.get(row.tool)?.get(row.model)?.get(row.provider ?? ''),latest ? now : row.time);
 				if (manual?.currency === 'USD') rule = manual;
 			}
+			const base = rule === undefined && row.tool === 'antigravity' && agyBaseModels.get(row.model);
+			if (base) rule = publicRate(book,{tool:row.tool,model:base,time:row.time,cacheRead:row.cacheRead,
+				cacheWrite:row.cacheWrite},input,latest,true);
 			const prices = localTariff(rule,row);
 			if (estimate(row,prices,input) != null) {
-				const verified = rule.source === 'official';
+				const verified = !base && rule.source === 'official';
 				(verified ? official : supplement).combine(prices.cost.units,prices.cost.scale);
 				if (verified) officialCount++;
 				priced++;

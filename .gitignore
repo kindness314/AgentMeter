@@ -1,6 +1,7 @@
 node_modules/
 *.bak-*
 .tmp/
+/bench/usage/target/
 /*.bun-build
 /Microsoft/Windows/PowerShell/ModuleAnalysisCache
 /NuGet/Migrations/

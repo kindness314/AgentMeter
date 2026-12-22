@@ -28,6 +28,18 @@ function Assert-InstallDirectory([string]$Directory) {
         throw "安装目录已被其他文件占用，请检查 $Directory"
     }
 }
+function Test-CollectorFiles([string]$Directory) {
+    if (!(Test-Path -LiteralPath "$Directory\AgentMeter.exe" -PathType Leaf) -and
+        !(Test-Path -LiteralPath "$Directory\OmpSeeMonitor.exe" -PathType Leaf)) { return $false }
+    $bin = "$Directory\resources\app\.tmp"
+    if (!(Test-Path -LiteralPath "$bin\monitor-runtime.exe" -PathType Leaf)) {
+        return (Test-Path -LiteralPath "$bin\monitor-worker.exe" -PathType Leaf)
+    }
+    foreach ($file in @('monitor-worker.js','monitor-worker.js.sha256','monitor-native.dll','e_sqlcipher.dll')) {
+        if (!(Test-Path -LiteralPath "$bin\$file" -PathType Leaf)) { return $false }
+    }
+    return [IO.File]::ReadAllText("$bin\monitor-worker.js.sha256") -ceq (Get-FileHash -LiteralPath "$bin\monitor-worker.js").Hash.ToLowerInvariant()
+}
 function Remove-InstallContents([string]$Directory) {
     foreach ($item in (Get-ChildItem -LiteralPath $Directory -Force)) {
         if ($Directory -eq $previous -and $item.Name -eq $marker) { continue }
@@ -93,7 +105,8 @@ $replaceOldLink = $upgrade -and (Test-Path -LiteralPath $oldLink -PathType Leaf)
     !([IO.File]::GetAttributes($oldLink) -band [IO.FileAttributes]::ReparsePoint) -and
     (New-Object -ComObject Shell.Application).NameSpace($ShortcutDirectory).ParseName('本地用量监控.lnk').GetLink.Path -eq $legacyExe
 $files = Get-Content -LiteralPath "$PSScriptRoot\files.json" -Raw -Encoding UTF8 | ConvertFrom-Json
-if (!$files.'AgentMeter.exe' -or !$files.'resources\app\.tmp\monitor-worker.exe' -or !$files.'resources\app\.tmp\e_sqlcipher.dll') {
+if (!$files.'AgentMeter.exe' -or !$files.'resources\app\.tmp\monitor-runtime.exe' -or !$files.'resources\app\.tmp\e_sqlcipher.dll' -or
+    !$files.'resources\app\.tmp\monitor-native.dll' -or !$files.'resources\app\.tmp\monitor-worker.js' -or !$files.'resources\app\.tmp\monitor-worker.js.sha256') {
     throw '安装清单不完整，请重新解压安装包。'
 }
 [void][IO.Directory]::CreateDirectory($stage)
@@ -106,13 +119,20 @@ try {
         [IO.File]::Copy((Join-Path $payload $name), $dest)
         if ((Get-FileHash -LiteralPath $dest).Hash -ne $entry.Value) { throw "安装文件校验失败 $name" }
     }
+    $expected = [IO.File]::ReadAllText("$stage\resources\app\.tmp\monitor-worker.js.sha256")
+    if ($expected -cne $files.'resources\app\.tmp\monitor-worker.js'.ToLowerInvariant()) { throw 'Worker digest mismatch' }
     Set-Content -LiteralPath "$stage\$marker" -Value 'OmpSeeMonitor'
     if ($pendingCleanup) {
-        if ((!(Test-Path -LiteralPath $exe -PathType Leaf) -and !(Test-Path -LiteralPath $legacyExe -PathType Leaf)) -or
-            !(Test-Path -LiteralPath "$current\resources\app\.tmp\monitor-worker.exe" -PathType Leaf)) {
-            throw "当前版本不完整，已保留旧版，请检查 $previous"
+        if (Test-CollectorFiles $current) {
+            Remove-PreviousInstall
+        } else {
+            if (!(Test-CollectorFiles $previous)) { throw "两个版本均不完整，已保留原文件，请检查 $InstallRoot" }
+            # Leave the damaged directory intact. If interrupted here, the next run restores previous.
+            $damaged = Join-Path $InstallRoot ('incomplete-' + [guid]::NewGuid())
+            Move-InstallDirectory $current $damaged
+            Write-Warning "已保留不完整的版本 $damaged"
+            Move-InstallDirectory $previous $current
         }
-        Remove-PreviousInstall
     }
     if ($upgrade) { Move-InstallDirectory $current $previous }
     $activated = $false

@@ -12,6 +12,7 @@ import { desktopWatches } from "./watch";
 import { dimensions, historyVersion, measures } from "./events";
 import { openProtectedHistory, type HistoryRow } from "./history";
 import { openPaged, sealedVersion } from './history-store';
+import { startNative } from './native';
 
 const fields = ['tool','instance','session','id','time','kind', ...dimensions, ...measures, 'failedUsage'] as const;
 const rangeFields = [...fields, 'partial'] as const;
@@ -188,7 +189,7 @@ export async function serve(path: string, catalog: Catalog, useDesktopWatch = fa
 	// Only complete, unfiltered streams are reusable. Pin the database revision
 	// on the reader before yielding so an import cannot relabel an older page.
 	let full: {revision:number; lines:string[]} | undefined;
-	function* encoded(rows:Iterable<PageRow>, ranges?:Period[], revision?:number) {
+	function* encoded(rows:Iterable<PageRow>, ranges?:Period[], revision?:number, pages?:Iterable<string>) {
 		if (revision !== undefined && full?.revision === revision) {
 			yield* full.lines;
 			return;
@@ -197,8 +198,7 @@ export async function serve(path: string, catalog: Catalog, useDesktopWatch = fa
 		let retained: string[] | undefined = revision === undefined ? undefined : [];
 		let remaining = 8 * 1024 * 1024;
 		const page:PageRow[] = [];
-		function flush() {
-			const line = encodePage(page,ranges);
+		function retain(line:string) {
 			if (retained) {
 				remaining -= line.length * 2;
 				if (remaining < 0) retained = undefined;
@@ -206,11 +206,15 @@ export async function serve(path: string, catalog: Catalog, useDesktopWatch = fa
 			}
 			return line;
 		}
-		for (const row of rows) {
-			page.push(row);
-			if (page.length === 512) yield flush();
+		if (pages) {
+			for (const line of pages) yield retain(line);
+		} else {
+			for (const row of rows) {
+				page.push(row);
+				if (page.length === 512) yield retain(encodePage(page,ranges));
+			}
+			if (page.length) yield retain(encodePage(page,ranges));
 		}
-		if (page.length) yield flush();
 		if (retained && revision !== undefined) full = {revision,lines:retained};
 	}
 	function* pages(request: ReturnType<typeof parse>) {
@@ -228,7 +232,7 @@ export async function serve(path: string, catalog: Catalog, useDesktopWatch = fa
 			const revision = connection && request.type === 'events' && !key && !ranges && !response.append
 				? connection.query<{revision:number},[]>('SELECT revision FROM usage_summary WHERE id=1').get()!.revision : undefined;
 			let sent = 0;
-			for (const line of encoded(response.rows,ranges,revision)) {
+			for (const line of encoded(response.rows,ranges,revision,'pages' in response ? response.pages : undefined)) {
 				console.log(line);
 				if (connection && ++sent % 4 === 0) yield;
 			}
@@ -237,6 +241,18 @@ export async function serve(path: string, catalog: Catalog, useDesktopWatch = fa
 		} finally { connection?.exec('ROLLBACK'); }
 	}
 	let autoFailed = false, autoTimer: ReturnType<typeof setInterval> | undefined;
+	let startupWork: ReturnType<typeof setTimeout> | undefined;
+	function finishStartupWork() {
+		if (!startupWork) return;
+		clearTimeout(startupWork);
+		startupWork = undefined;
+		updateDigests();
+		automatic();
+	}
+	function runWhenIdle() {
+		if (stream) startupWork = setTimeout(runWhenIdle,250);
+		else finishStartupWork();
+	}
 	function automatic() {
 		if (!renderer || scheduled || !monitor.snapshot().count) return;
 		try {
@@ -327,8 +343,13 @@ export async function serve(path: string, catalog: Catalog, useDesktopWatch = fa
 							void initial.then(() => {
 								if (!autoTimer) return;
 								scheduleDay();
-								updateDigests();
-								automatic();
+								// The desktop needs the first history pages before background
+								// reports and backups. A hidden panel may never request a page.
+								if (desktop) startupWork = setTimeout(runWhenIdle,1500);
+								else {
+									updateDigests();
+									automatic();
+								}
 							});
 						} else if (changed && midnight && !delayed) delayed = setTimeout(updateDigests,3000);
 						ok = true;
@@ -343,6 +364,7 @@ export async function serve(path: string, catalog: Catalog, useDesktopWatch = fa
 					else console.log('{"type":"more"}');
 				} else {
 					await initial;
+					finishStartupWork();
 					let ok: unknown = false;
 					try {
 						if (request.type === 'add') ok = await monitor.add(request.tool, request.root);
@@ -371,6 +393,7 @@ export async function serve(path: string, catalog: Catalog, useDesktopWatch = fa
 	} finally {
 		stream?.return(undefined);
 		reader?.close(true);
+		finishStartupWork();
 		clearInterval(autoTimer);
 		autoTimer = undefined;
 		clearTimeout(midnight);
@@ -388,6 +411,7 @@ if (import.meta.main) {
 		const home = isolated ? process.env.AGENTMETER_SOURCE_HOME : process.env.USERPROFILE || process.env.HOME;
 		if (!home || !isAbsolute(home)) throw new Error("Home unavailable");
 		const roots = isolated ? JSON.parse(process.env.AGENTMETER_ROOTS ?? 'null') : undefined;
+		startNative();
 		await serve(process.argv[2], discover(home,roots), process.argv[3] === '--desktop-watch');
 	} catch {
 		console.error("Monitor unavailable");

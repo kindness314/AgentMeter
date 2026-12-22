@@ -2,6 +2,7 @@ import { readFile, readdir } from "node:fs/promises";
 import { basename, dirname } from "node:path";
 import { revisedUsage, type UsageEvent } from "../events";
 import { archiveLimit, decodeFrames } from './zstd';
+import { native } from '../native';
 
 export const roots: Record<string, string[]> = {
 	gemini: [".gemini/tmp"],
@@ -206,6 +207,7 @@ function dsh(text: string, version: number): UsageEvent[] {
 export async function read(input: Input): Promise<{next: number; events: UsageEvent[]}> {
 	const {tool, relative, size: next, file} = input;
 	if (!matches(tool, relative)) throw Error("unsupported");
+	if (native) return native.read(2,input);
 	if (tool === "cursor") {
 		// Transcript filenames already identify the session. Do not load conversation content.
 		const [, project, folder, child, session] = cursor.exec(relative)!;

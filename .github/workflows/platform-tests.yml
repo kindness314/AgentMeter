@@ -31,18 +31,30 @@ jobs:
       - name: Test session path aliases
         run: bun test ./src/usage-aggregation.test.ts -t 'aliases'
       - name: Test scan protection against replaced directory links
+        if: runner.os != 'Windows'
         run: bun test ./src/monitor/discovery.test.ts -t 'replaced directory links'
       - name: Check prices, budgets and report calculations
         run: bun test desktop/official-prices.test.ts web/pricing.test.ts web/budget.test.ts web/analytics.test.ts desktop/monitor-hud.test.ts desktop/monitor.test.ts
+      - name: Prepare stable Rust for the native collector
+        if: runner.os == 'Windows'
+        run: |
+          rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal --no-self-update
+          "RUSTUP_TOOLCHAIN=stable-x86_64-pc-windows-msvc" >> $env:GITHUB_ENV
       - name: Prepare verified SQLCipher library
         if: runner.os == 'Windows'
         run: powershell -NoProfile -File scripts/monitor-sqlcipher.ps1
+      - name: Build the Windows worker and native collector
+        if: runner.os == 'Windows'
+        run: bun run build:monitor-worker
       - name: Check collection, recovery, snapshots and desktop permissions
         if: runner.os == 'Windows'
         run: bun test src/monitor/adapters/lines.test.ts src/monitor/adapters/documents.test.ts src/monitor/adapters/databases.test.ts src/monitor/discovery.test.ts src/monitor/service.test.ts src/monitor/history.test.ts src/monitor/backups.test.ts src/monitor/protected-history.test.ts desktop/monitor-botheart.test.ts desktop/monitor-consent.test.ts desktop/monitor-isolation.test.ts
+      - name: Check the same source readers and encrypted snapshots with Rust
+        if: runner.os == 'Windows'
+        run: bun test --preload ./src/monitor/testing/native.ts src/monitor/adapters/lines.test.ts src/monitor/adapters/documents.test.ts src/monitor/adapters/databases.test.ts src/monitor/discovery.test.ts src/monitor/service.test.ts src/monitor/protected-history.test.ts
       - name: Check compiled worker
         if: runner.os == 'Windows'
-        run: bun run test:monitor-worker
+        run: node src/monitor/worker.integration.cjs
       - name: Check installer upgrades and rollback
         if: runner.os == 'Windows'
         run: powershell -NoProfile -File scripts/monitor-install.test.ps1

@@ -32,6 +32,12 @@ test("only transcript, metadata and canonical generation paths qualify", () => {
 	}
 });
 
+test('Gemini keeps finite usage when another counter overflows', async () => {
+	const data = '{"sessionId":"s","startTime":1,"messages":[{"type":"gemini","id":"m","timestamp":2,"tokens":{"input":1e999,"output":3,"total":7}}]}';
+	const events = await collect('gemini','p/chats/session-a.json',data);
+	expect(events[1]).toMatchObject({output:3,total:7});
+	expect(events[1].input).toBeUndefined();
+});
 test("Gemini preserves total including thoughts without adding cached input twice", async () => {
 	const header = {sessionId: uuid, startTime: new Date(modified).toISOString()};
 	const msg = {id: "m", timestamp: header.startTime, type: "gemini", model: "gemini-2", content: "PRIVATE",

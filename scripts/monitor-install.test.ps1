@@ -23,7 +23,12 @@ try {
         [void][IO.Directory]::CreateDirectory($dir)
     }
     Copy-Item "$PSScriptRoot\monitor-install.ps1" $installer
-    Set-Content "$payload\resources\app\.tmp\monitor-worker.exe" 'synthetic'
+    Set-Content "$payload\resources\app\.tmp\monitor-runtime.exe" 'synthetic'
+    $worker = "$payload\resources\app\.tmp\monitor-worker.js"
+    Set-Content $worker 'synthetic worker'
+    [IO.File]::WriteAllText("$worker.sha256", (Get-FileHash $worker).Hash.ToLowerInvariant())
+    $native = 'resources\app\.tmp\monitor-native.dll'
+    Set-Content "$payload\$native" 'native-v1'
     $dll = 'resources\app\.tmp\e_sqlcipher.dll'
     Set-Content "$payload\$dll" 'cipher-v1'
     Set-Content "$payload\obsolete.dll" 'v1'
@@ -32,6 +37,11 @@ try {
     $link = (New-Object -ComObject WScript.Shell).CreateShortcut("$desktop\AgentMeter.lnk")
     if ($link.TargetPath -ne $exe -or (Get-Content $exe) -ne 'v1') { throw 'Broken installation' }
     Set-Content $history 'synthetic history'
+    Set-Content $worker 'different worker'
+    Publish-Fixture 'v2'
+    try { Install-Fixture; throw 'Accepted mismatched worker digest' } catch { if ($_.Exception.Message -ne 'Worker digest mismatch') { throw } }
+    if ((Get-Content $exe) -ne 'v1') { throw 'Lost working version after worker mismatch' }
+    [IO.File]::WriteAllText("$worker.sha256", (Get-FileHash $worker).Hash.ToLowerInvariant())
     Remove-Item "$payload\obsolete.dll"
     Remove-Item "$payload\$dll"
     Publish-Fixture 'v2'
@@ -41,6 +51,15 @@ try {
         throw 'Upgrade without SQLCipher did not preserve the working installation'
     }
     Set-Content "$payload\$dll" 'cipher-v2'
+    Remove-Item "$payload\$native"
+    Publish-Fixture 'v2'
+    try { Install-Fixture; throw 'Accepted missing native library' } catch { if ($_.Exception.Message -notlike '安装清单不完整*') { throw } }
+    Set-Content "$payload\$native" 'native-v2'
+    Publish-Fixture 'v2'
+    Set-Content "$payload\$native" 'corrupt'
+    try { Install-Fixture; throw 'Accepted corrupt native library' } catch { if ($_.Exception.Message -ne "安装文件校验失败 $native") { throw } }
+    if ((Get-Content $exe) -ne 'v1' -or (Get-Content "$target\current\$native") -ne 'native-v1') { throw 'Lost working native library' }
+    Set-Content "$payload\$native" 'native-v2'
     Publish-Fixture 'v2'
     Set-Content "$payload\AgentMeter.exe" 'corrupt'
     # Interrupted immediately after moving the working version out of current.
@@ -54,6 +73,31 @@ try {
     $rejected = $false
     try { & $installer -InstallRoot $target -ShortcutDirectory "$root\missing" } catch { $rejected = $true }
     if (!$rejected -or (Get-Content $exe) -ne 'v1') { throw 'Shortcut failure did not restore previous version' }
+    # With both slots occupied, never discard the only bootable copy.
+    foreach ($missing in @($native,$dll,'resources\app\.tmp\monitor-worker.js','resources\app\.tmp\monitor-worker.js.sha256','resources\app\.tmp\monitor-runtime.exe')) {
+        Copy-Item -LiteralPath "$target\current" -Destination $previous -Force -Recurse
+        Remove-Item -LiteralPath "$target\current\$missing"
+        $rejected = $false
+        try { & $installer -InstallRoot $target -ShortcutDirectory "$root\missing" } catch { $rejected = $true }
+        if (!$rejected -or !(Test-Path -LiteralPath "$target\current\$missing") -or (Get-Content $exe) -ne 'v1') {
+            throw "Incomplete installation lost the working version after a shortcut failure ($missing)"
+        }
+    }
+    Copy-Item -LiteralPath "$target\current" -Destination $previous -Force -Recurse
+    Set-Content "$target\current\resources\app\.tmp\monitor-worker.js" 'wrong worker'
+    $rejected = $false
+    try { & $installer -InstallRoot $target -ShortcutDirectory "$root\missing" } catch { $rejected = $true }
+    if (!$rejected -or (Get-Content "$target\current\resources\app\.tmp\monitor-worker.js") -ne 'synthetic worker') {
+        throw 'Digest mismatch left a broken worker after rollback'
+    }
+    Copy-Item -LiteralPath "$target\current" -Destination $previous -Force -Recurse
+    Remove-Item -LiteralPath "$target\current\$native", "$previous\$dll"
+    $rejected = $false
+    try { Install-Fixture } catch { $rejected = $_.Exception.Message -like '两个版本均不完整*' }
+    if (!$rejected -or !(Test-Path "$target\current\$dll") -or !(Test-Path "$previous\$native")) {
+        throw 'Two incomplete installations should both be retained for recovery'
+    }
+    Copy-Item -LiteralPath "$previous\$native" -Destination "$target\current\$native"
     # A closing process can still hold a child file without FILE_SHARE_DELETE.
     $handle = [IO.File]::OpenRead($exe)
     $release = [PowerShell]::Create()
@@ -66,7 +110,7 @@ try {
         $handle.Dispose()
         $release.Dispose()
     }
-    if ((Get-Content $exe) -ne 'v2' -or (Test-Path "$target\current\obsolete.dll")) { throw 'Upgrade failed' }
+    if ((Get-Content $exe) -ne 'v2' -or (Get-Content "$target\current\$native") -ne 'native-v2' -or (Test-Path "$target\current\obsolete.dll")) { throw 'Upgrade failed' }
     [void][IO.Directory]::CreateDirectory($previous)
     Set-Content "$previous\keep.txt" 'unrelated'
     [IO.Directory]::Move("$target\current", "$target\saved")

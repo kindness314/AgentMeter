@@ -98,6 +98,24 @@ test('malformed reference rows survive a sibling refresh until actually removed'
 	expect(equivalentSummary([usage],priceBook([],mergeCatalog({p:{models:{other}}},next,3,{}))).priced).toBe(0);
 });
 
+test('Antigravity effort variants use base tariffs only for supplemental equivalents',()=>{
+	for (const [host,base,suffixes] of [['google','gemini-4-hydrogen',['-tiered-high','-tiered-xhigh']],
+		['anthropic','claude-opus-5-5',['-medium','-high']]] as const) {
+		const book=priceBook([],published(host,base,[standard]));
+		for (const suffix of suffixes) {
+			const row={...usage,tool:'antigravity',provider:null,model:base+suffix,cacheWrite:0,total:160};
+			expect(equivalentSummary([row],book,true)).toMatchObject({priced:1,officialCount:0,supplementAmount:0.000612});
+			expect(equivalentSummary([{...row,tool:'omp'},{...row,model:row.model+'-fast'}],book,true).priced).toBe(0);
+			const exact=priceBook([{...rate,tool:row.tool,model:row.model,provider:'',currency:'USD'}],published(host,base,[standard]));
+			expect(equivalentSummary([row],exact,true).amount).toBe(0.00038);
+			const unavailable=priceBook([],published(host,base,[{...standard,cacheRead:null}]));
+			expect(equivalentSummary([row],unavailable,true).priced).toBe(0);
+			const ledger=[row];
+			applyPrices(ledger,book);
+			expect(ledger[0]).not.toHaveProperty('amount');
+		}
+	}
+});
 test('latest revaluation uses the last observed standard price and the original request size',()=>{
 	const first={...standard,cacheWriteLong:undefined};
 	const catalog=published('google','gemini-test',[first]);

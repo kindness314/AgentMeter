@@ -4,6 +4,7 @@ import { basename, win32 } from "node:path";
 import { pathToFileURL } from "node:url";
 import { zstdDecompressSync } from "node:zlib";
 import { revisedUsage, type UsageEvent } from "../events";
+import { native } from '../native';
 
 export const roots: Record<string, string[]> = {
 	opencode: [".local/share/opencode"],
@@ -107,6 +108,7 @@ function fingerprint(file: string) {
 export async function read(input: Input): Promise<{ next: number; events: UsageEvent[] }> {
 	const { file, tool, relative } = input;
 	if (!matches(tool, relative) || basename(file) !== basename(relative)) fail("unsupported");
+	if (native) return native.read(3,input);
 	try {
 		const old = legacy.exec(relative);
 		const before = old ? null : fingerprint(file);
@@ -537,7 +539,7 @@ function antigravity(db: Database, file: string) {
 				if (started && !meta.has(8)) events.push({...context,id:'step:running',kind:'active',time:started});
 			}
 		}
-		const eligible = generations ? "(status=3 OR (step_type=15 AND status IN (5,6)))" : "status=3";
+		const eligible = generations ? "(status=3 OR (step_type=15 AND status IN (5,6,7)))" : "status=3";
 		const steps = db.query<Row, []>(`SELECT idx, step_type, status, metadata FROM steps WHERE step_type IN (15,23) AND ${eligible} AND metadata IS NOT NULL ORDER BY idx`);
 		for (const row of steps.iterate()) {
 			const meta = wire(row.metadata), time = protoTime(meta.get(1));

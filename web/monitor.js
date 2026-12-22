@@ -40,6 +40,28 @@ let snapshot;
 let revision;
 let cursor;
 let loadedRange;
+// The cursor belongs to the worker selection. A narrower view shares its rows
+// without changing that selection, so returning to it still accepts deltas.
+let source, rangeExpiry, membership, previousView;
+function releaseSource() {
+	if (pending) {
+		rangeExpiry = setTimeout(releaseSource,1000);
+		return;
+	}
+	source = {rows,history,key:loadedRange,ranges:JSON.parse(loadedRange),partial:source.partial};
+	membership = rangeExpiry = cursor = previousView = undefined;
+}
+function covers(ranges) {
+	if (!source || ranges === null) return false;
+	if (!source.ranges) return true;
+	if (!ranges) return false;
+	const [first] = source.ranges;
+	const now = Date.now();
+	// Ownership outside the first worker period was not requested.
+	if (ranges[0].from <= now && now < ranges[0].to && !(first.from <= now && now < first.to)) return false;
+	return ranges.every(({from,to}) => source.ranges.some(span => span.from <= from && to <= span.to
+		&& (!source.partial || span.to === to)));
+}
 let loadedAt, stopped = false;
 function decodeEvents(events) {
 	const batch = [];
@@ -47,17 +69,33 @@ function decodeEvents(events) {
 	if (book.size) applyPrices(batch, book);
 	return batch;
 }
-function applyEvents(events, batch) {
-	watch = null;
-	if (!events.append) availableTools.clear();
-	for (const row of batch) availableTools.add(row.tool || '未知');
-	syncToolChoices();
-	if (book.size) applyPrices(batch, book);
-	if (events.append) history.append(batch);
-	else {
-		rows = batch;
-		history = prepareHistory(rows,snapshot?.uncertain,snapshot?.occupied);
+function showRange(ranges, key, switching = false) {
+	// Retain one larger subview, sharing its row objects with the worker selection.
+	const cached = switching && previousView?.key === key ? previousView : undefined;
+	if (cached || !switching) previousView = undefined;
+	if (switching && membership && key !== source.key && rows.length > (previousView?.rows.length ?? 0)) {
+		previousView = {key:loadedRange,rows,history,membership};
 	}
+	if (key === source.key) {
+		previousView = undefined;
+		clearTimeout(rangeExpiry);
+		membership = rangeExpiry = undefined;
+		rows = source.rows;
+		history = source.history;
+	} else if (cached) {
+		({rows,history,membership} = cached);
+	} else {
+		const now = Date.now();
+		membership = new Set();
+		rows = source.history.sessionRows(ranges,ranges[0].from <= now && now < ranges[0].to,membership);
+		history = prepareHistory(rows,snapshot.uncertain,snapshot.occupied);
+		// Incoming events must not extend the lifetime of an unused larger selection.
+		rangeExpiry ??= setTimeout(releaseSource,60000);
+	}
+	watch = null;
+	availableTools.clear();
+	for (const row of rows) availableTools.add(row.tool || '未知');
+	syncToolChoices();
 	lastScope = undefined;
 	filterValues = null;
 }
@@ -176,7 +214,7 @@ function eventRanges(span) {
 	}
 	return [span];
 }
-function setPeriod(value) {
+function setPeriod(value, defer = false) {
 	previousGroup = null;
 	selectedPeriod = value;
 	byId('dates').hidden = value !== 'custom';
@@ -188,6 +226,7 @@ function setPeriod(value) {
 	}
 	if (rollingPeriod()) rollingNow = Date.now();
 	query.bucket = rollingPeriod() || value === 'today' || value === 'yesterday' ? 'hour' : value === 'year' ? 'month' : 'day';
+	if (defer) schedulePeriodRefresh();
 	changed();
 }
 function setFilter(key, value) {
@@ -808,19 +847,25 @@ async function refresh() {
 	if (pending) { again = true; return; }
 	pending = true;
 	try {
-		let next, events, requestedRange, batch;
+		let next, events, requestedRange, ranges, batch, readRanges, healthChanged;
 		try {
 			next = await monitor.snapshot();
 			if (periodTimer !== undefined) return;
+			healthChanged = JSON.stringify(next.uncertain) !== JSON.stringify(snapshot?.uncertain)
+				|| JSON.stringify(next.occupied) !== JSON.stringify(snapshot?.occupied);
 			if (next.status !== 'stopped' && rollingPeriod() && (next.revision !== revision || next.live?.day !== snapshot?.live?.day ||
 				Math.floor(Date.now()/60000) !== Math.floor(rollingNow/60000))) rollingNow = Date.now();
 			if (visible && next.status !== 'stopped' && !next.progress && page !== 'settings') {
-				const ranges = eventRanges(period());
+				ranges = eventRanges(period());
 				requestedRange = JSON.stringify(ranges);
 				if (ranges !== null && (next.revision !== revision || loadedRange !== requestedRange)) {
-					batch = [];
-					events = await monitor.events(cursor, ranges, line => batch.push(...decodeHistoryPage(JSON.parse(line))));
-					if (!events) { showStatus('retry'); return; }
+					const reuse = covers(ranges);
+					if (!reuse || next.revision !== revision) {
+						readRanges = reuse ? source.ranges : ranges;
+						batch = [];
+						events = await monitor.events(cursor, readRanges, line => batch.push(...decodeHistoryPage(JSON.parse(line))));
+						if (!events) { showStatus('retry'); return; }
+					}
 				}
 			}
 		} catch {
@@ -853,11 +898,11 @@ async function refresh() {
 			if (toggle.getAttribute('aria-checked') !== checked) toggle.setAttribute('aria-checked', checked);
 		}
 		byId('hud-switch').setAttribute('aria-checked', String(next.hud));
-		const healthChanged = JSON.stringify(next.uncertain) !== JSON.stringify(snapshot?.uncertain)
-			|| JSON.stringify(next.occupied) !== JSON.stringify(snapshot?.occupied);
 		snapshot = next;
 		if (healthChanged) {
+			previousView = undefined;
 			history = prepareHistory(rows,next.uncertain,next.occupied);
+			if (source) source.history = source.rows === rows ? history : prepareHistory(source.rows,next.uncertain,next.occupied);
 			lastScope = undefined;
 		}
 		syncVisibility();
@@ -866,20 +911,50 @@ async function refresh() {
 			return;
 		}
 		const span = period();
-		if (events) {
+		if (ranges !== null && page !== 'settings' && visible) {
 			// A different date can be selected while the worker is streaming pages.
 			if (requestedRange !== JSON.stringify(eventRanges(span))) {
 				again = true;
 				return;
 			}
-			// Changes outside the loaded periods advance the cursor without changing rows.
-			if (!events.append || batch.length) {
-				applyEvents(events, batch);
-				if (!filters.hidden) syncQuery();
+			let changed = loadedRange !== requestedRange || (healthChanged && !!membership);
+			if (events) {
+				previousView = undefined;
+				if (book.size) applyPrices(batch,book);
+				if (events.append) {
+					source.history.append(batch);
+					if (batch.length && !changed && membership) {
+						// A new session needs pre-period evidence from the backing set.
+						const visibleBatch = [];
+						for (const row of batch) {
+							if (membership.has(JSON.stringify([row.tool,row.instance,row.session]))) visibleBatch.push(row);
+							else if (ranges.some(({from,to})=>row.time >= from && row.time < to) || next.occupied?.length) {
+								changed = true;
+								break;
+							}
+						}
+						if (!changed) {
+							batch = visibleBatch;
+							history.append(batch);
+						}
+					}
+					if (batch.length && !changed) {
+						for (const row of batch) availableTools.add(row.tool || '未知');
+						syncToolChoices();
+						watch = filterValues = null;
+						lastScope = undefined;
+					}
+				} else {
+					source = {rows:batch,history:prepareHistory(batch,next.uncertain,next.occupied),ranges:readRanges,
+						key:JSON.stringify(readRanges),partial:!!readRanges && batch.some(row=>row.partial)};
+					changed = true;
+				}
+				cursor = events.cursor;
+				revision = next.revision;
 			}
+			if (changed) showRange(ranges,requestedRange,!events && !healthChanged);
+			if (!filters.hidden && (changed || batch?.length)) syncQuery();
 			loadedRange = requestedRange;
-			cursor = events.cursor;
-			revision = next.revision;
 		}
 		if (page === 'settings') return;
 		if (span && revision === next.revision && loadedRange === requestedRange) loadedAt = Date.now();
@@ -1214,12 +1289,13 @@ function saveRates(next, saved) {
 	notify('已按用量发生日期重新估算，来源金额保持不变。', 'saved');
 }
 function reprice() {
+	previousView = undefined;
 	void monitor.configureBudget(policy, rules);
-	applyPrices(rows, book);
-	watch = null;
-	history = prepareHistory(rows,snapshot?.uncertain,snapshot?.occupied);
-	lastScope = undefined;
-	filterValues = null;
+	if (source) {
+		applyPrices(source.rows, book);
+		source.history = prepareHistory(source.rows,snapshot.uncertain,snapshot.occupied);
+		showRange(loadedRange && JSON.parse(loadedRange),loadedRange);
+	}
 	syncQuery();
 	render();
 }
@@ -1311,8 +1387,7 @@ function choosePeriod(value) {
 		savePreferences();
 	}
 	if (value !== selectedPeriod) {
-		schedulePeriodRefresh();
-		setPeriod(value);
+		setPeriod(value, true);
 	} else if (searchTimer !== undefined) applySearch();
 	if (value === 'custom') {
 		const invalid = byId('dates').querySelector('[aria-invalid="true"]');
@@ -1326,7 +1401,7 @@ function schedulePeriodRefresh() {
 	periodTimer = setTimeout(() => {
 		periodTimer = undefined;
 		void refresh();
-	}, 75);
+	}, covers(eventRanges(period())) ? 0 : 20);
 }
 preset.onchange = () => choosePeriod(preset.value);
 liveSection.onclick = event => {
@@ -1509,6 +1584,8 @@ monitor.onFilter(tool => {
 	}
 	editor.addEventListener('close', follow, {once:true});
 });
+byId('startup').remove();
+document.body.removeAttribute('data-starting');
 monitor.onChange(() => { void refresh(); });
 monitor.onVisibility(next => {
 	if (visible === next) return;

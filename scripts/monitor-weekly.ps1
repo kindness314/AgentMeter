@@ -3,7 +3,7 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot
 $exe = Join-Path $root 'node_modules\electron\dist\electron.exe'
 $entry = Join-Path $root 'desktop\monitor.cjs'
-foreach ($file in @($exe, $entry, "$root\.tmp\monitor-worker.exe", "$root\web\monitor.html", "$root\web\monitor.js")) {
+foreach ($file in @($exe, $entry, "$root\.tmp\monitor-runtime.exe", "$root\.tmp\monitor-native.dll", "$root\.tmp\monitor-worker.js", "$root\.tmp\monitor-worker.js.sha256", "$root\web\monitor.html", "$root\web\monitor.js")) {
     if (!(Test-Path -LiteralPath $file -PathType Leaf)) { throw "Missing $file" }
 }
 $link = Join-Path $Desktop 'AgentMeter.lnk'

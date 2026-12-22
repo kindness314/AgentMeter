@@ -33,7 +33,7 @@ function Install-LocalPackage {
 function Test-Launch([int] $expected) {
     $options = New-Object System.Diagnostics.ProcessStartInfo
     $options.FileName = $exe
-    $options.Arguments = "--user-data-dir=`"$data`""
+    $options.Arguments = "--user-data-dir=`"$data`" --host-resolver-rules=`"MAP * ~NOTFOUND`""
     $options.WorkingDirectory = $root
     $options.UseShellExecute = $false
     [void]$options.EnvironmentVariables.Remove('NODE_OPTIONS')
@@ -49,21 +49,33 @@ function Test-Launch([int] $expected) {
             if ($p.HasExited -or $watch.Elapsed.TotalSeconds -gt 20) { throw 'Packaged startup failed' }
             Start-Sleep -Milliseconds 100
             $p.Refresh()
-        } until ($p.MainWindowHandle -ne 0 -and (Test-Path "$data\history\history.db"))
+        } until ($p.MainWindowHandle -ne 0)
         $startup = $watch.ElapsedMilliseconds
-        $worker = Get-CimInstance Win32_Process -Filter "ParentProcessId=$($p.Id) AND Name='monitor-worker.exe'"
+        # The startup screen precedes the collector. Even an existing history.db can belong to the last run.
+        do {
+            if ($p.HasExited -or $watch.Elapsed.TotalSeconds -gt 20) { throw 'Packaged HUD did not start' }
+            Start-Sleep -Milliseconds 100
+            $p.Refresh()
+            $native = $p.Modules | Where-Object { $_.ModuleName -eq '@hicccc77+electron-liquid-glass.node' }
+        } until ($native -and (Test-Path "$data\history\history.db"))
+        $worker = Get-CimInstance Win32_Process -Filter "ParentProcessId=$($p.Id) AND Name='monitor-runtime.exe'"
         if (@($worker).Count -ne 1) { throw 'Expected a single owned worker' }
         $process = Get-Process -Id $worker.ProcessId
         $cipher = $process.Modules | Where-Object { $_.ModuleName -eq 'e_sqlcipher.dll' }
         if (!$cipher -or $cipher.FileName -ne "$target\current\resources\app\.tmp\e_sqlcipher.dll") { throw 'Packaged SQLCipher did not load locally' }
-        $native = $p.Modules | Where-Object { $_.ModuleName -eq '@hicccc77+electron-liquid-glass.node' }
-        if (!$native -or !$native.FileName.StartsWith("$target\current\resources\app\node_modules\")) { throw 'Packaged native glass did not load locally' }
+        if (!$native.FileName.StartsWith("$target\current\resources\app\node_modules\")) { throw 'Packaged native glass did not load locally' }
         $cpu = $process.CPU
         $process.WaitForExit(1000) | Out-Null
         $process.Refresh()
         Write-Output "Window visible ${startup}ms. Worker idle sample 1s, CPU $([math]::Round(($process.CPU-$cpu)*1000))ms, working set $([math]::Round($process.WorkingSet64/1MB,1)) MiB"
         & $bun "$PSScriptRoot\monitor-check-history.ts" "$data\history\history.db" $expected
         if ($LASTEXITCODE -ne 0) { throw 'Unexpected persisted counts' }
+        # A restored history may need no parser. Check the loaded module after the fixture has been consumed.
+        if (Test-Path -LiteralPath "$inputDir\session.jsonl") {
+            $process.Refresh()
+            $collector = $process.Modules | Where-Object { $_.ModuleName -eq 'monitor-native.dll' }
+            if (!$collector -or $collector.FileName -ne "$target\current\resources\app\.tmp\monitor-native.dll") { throw 'Packaged native collector did not load locally' }
+        }
         $backups = "$data\history\backups"
         do {
             if ($p.HasExited -or $watch.Elapsed.TotalSeconds -gt 25) { throw 'Packaged encrypted backup unavailable' }
@@ -91,9 +103,22 @@ try {
     [void][IO.Directory]::CreateDirectory($inputDir)
     [void][IO.Directory]::CreateDirectory($data)
     [IO.Compression.ZipFile]::ExtractToDirectory($zip, "$root\package")
+    $notices = [IO.File]::ReadAllText("$root\package\payload\Rust-THIRD-PARTY.txt")
+    $manifest = [IO.File]::ReadAllText("$root\package\files.json") | ConvertFrom-Json
+    if ($manifest.'Rust-THIRD-PARTY.txt' -ne (Get-FileHash -LiteralPath "$root\package\payload\Rust-THIRD-PARTY.txt").Hash) {
+        throw 'Native license notices missing from installation manifest'
+    }
+    foreach ($credit in @('ruzstd@','Moritz Borcherding','libloading@','provided that the above copyright notice','LICENSE-UNICODE')) {
+        if (!$notices.Contains($credit)) { throw "Missing third-party credit $credit" }
+    }
+    $nativeBytes = [IO.File]::ReadAllBytes("$root\package\payload\resources\app\.tmp\monitor-native.dll")
+    $nativeText = [Text.Encoding]::UTF8.GetString($nativeBytes)
+    if ($nativeText.Contains($project) -or $nativeText -match '(?i)[a-z]:[\\/][^\x00-\x1f]{1,512}\.(rs|pdb)\b') {
+        throw 'Native library contains a local build path'
+    }
     if (!$LocalUnsigned) {
         $app = "$root\package\payload\resources\app"
-        foreach ($file in @("$root\package\payload\AgentMeter.exe", "$app\.tmp\monitor-worker.exe", "$root\package\monitor-install.ps1", "$app\scripts\monitor-isolation.ps1")) {
+        foreach ($file in @("$root\package\payload\AgentMeter.exe", "$app\.tmp\monitor-runtime.exe", "$app\.tmp\monitor-native.dll", "$root\package\monitor-install.ps1", "$app\scripts\monitor-isolation.ps1")) {
             & "$PSScriptRoot\monitor-verify-timestamp.ps1" -File $file -CertificateSha256 $TrustedCertificateSha256
         }
     }

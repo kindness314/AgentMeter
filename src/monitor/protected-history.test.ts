@@ -7,6 +7,8 @@ import { join, resolve } from 'node:path';
 import { mkdtempSync, readdirSync, readFileSync, rmSync, linkSync, writeFileSync } from 'node:fs';
 import { openHistory, openProtectedHistory } from './history';
 import { openPaged } from './history-store';
+import { native } from './native';
+import { decodePage } from '../../web/analytics.js';
 import { applyPendingRestore, createBackup, scheduleRestore, verifyBackup } from './backups';
 
 const roots:string[] = [];
@@ -28,6 +30,68 @@ win('Windows Worker and Node can open each other’s DPAPI envelopes without exp
 	`],{input:protect(data),windowsHide:true});
 	expect(unprotect(result).equals(data)).toBe(true);
 },15000);
+win('range pages preserve exact prices, sparse counters and failed attempts across session boundaries', () => {
+	const path=fixture(), {history}=openProtectedHistory(path);
+	const reader=openPaged(path);
+	try {
+		const usage={kind:'usage',time:4,session:'项目/一',id:'a',input:0,output:3,total:3,
+			amount:0.12345678901234568,amountType:'actual',currency:'USD',model:'m"\\line\n'};
+		history.appendBatch(key,{from:0,to:2,events:[usage,{...usage,session:'other',kind:'error',errorClass:'api'}]});
+		history.appendBatch({...key,tool:'dsh'},{from:0,to:2,events:[{...usage,request:'r',attempt:1},
+			{kind:'error',id:'b',session:usage.session,request:'r',attempt:1,time:5}]});
+		const ranges=[{from:4,to:5}];
+		const initial=history.sync(undefined,ranges,[],reader);
+		const full = [...history.sync().rows];
+		expect([...initial.rows]).toEqual(full);
+		expect(full).toContainEqual(expect.objectContaining({...usage,tool:'pi',instance:key.instance}));
+		expect([...history.sessionEvents('pi',key.instance,usage.session,reader)]).toEqual(full.filter(r=>r.tool==='pi' && r.session===usage.session));
+		const current=history.sync(undefined,ranges,[],reader);
+		expect([...current.rows].filter(r=>r.failedUsage).map(r=>r.amount)).toEqual([usage.amount,usage.amount]);
+		history.appendBatch(key,{from:2,to:3,events:[{...usage,session:'three',cacheRead:0}]});
+		const delta=history.sync(current.cursor,ranges,[],reader);
+		expect(delta.append).toBe(true);
+		expect([...delta.rows]).toMatchObject([{...usage,session:'three',cacheRead:0}]);
+	} finally {reader.close(true);history.close();}
+});
+test.if(!!native)('split a measured failure at row 512, preserve the SQL snapshot and count its request once', () => {
+	const path=fixture(), {history}=openProtectedHistory(path), reader=openPaged(path);
+	const time = new Date(2026,5,1,12).getTime();
+	const events = Array.from({length:513},(_,i)=>({session:'a:b',id:String(i).padStart(4,'0'),time:time+i,
+		kind:i===511?'error':'usage',total:i,input:0,output:i,amount:0.12345678901234568,amountType:'actual',currency:'USD'}));
+	try {
+		history.appendBatch(key,{from:0,to:513,events});
+		reader.exec('BEGIN');
+		const sync = history.sync(undefined,undefined,[],reader);
+		const pages=sync.pages!;
+		const page=decodePage(JSON.parse(pages.next().value as string));
+		expect(page.length).toBe(512);
+		expect(page[511].kind).toBe('error');
+		expect(page[511].total).toBeUndefined();
+		history.appendBatch(key,{from:513,to:514,events:[{...events[0],id:'late',total:7}]});
+		const tail=[...pages].flatMap(line=>decodePage(JSON.parse(line)));
+		expect(tail.map(r=>[r.id,r.kind,r.total,r.failedUsage,r.amount])).toEqual([
+			['0511','usage',511,1,events[511].amount],['0512','usage',512,undefined,events[512].amount]]);
+		reader.exec('ROLLBACK');
+		expect([...history.sync(sync.cursor).rows].map(row=>row.id)).toEqual(['late']);
+		const snapshot = history.today(time+1000,{perMinute:1000,spike:2,book:new Map()},false);
+		for (const span of Object.values(snapshot.periods)) expect(span).toMatchObject({sessions:1,requests:514,errors:1,total:131335,input:0});
+	} finally {reader.close(true);history.close();}
+});
+win('full replay enriches a duplicate across pages and rolls back an unrelated conflict', () => {
+	const {history}=openProtectedHistory(fixture());
+	const events=Array.from({length:560},(_,i)=>({session:'replay',id:`r${i}`,time:i+1,kind:'usage',total:i}));
+	const enriched={...events[511],output:0,amount:0.12345678901234568,currency:'USD',amountType:'actual'};
+	const replay=[...events.slice(0,512),enriched,...events.slice(512)];
+	try {
+		history.record(key,{from:0,to:560,events},'a','');
+		expect(()=>history.record({...key,generation:2},{from:0,to:562,events:[...replay,{...events[550],total:1}]},'b','')).toThrow('Event conflict');
+		expect(history.checkpoint(key)?.stamp).toBe('a');
+		expect(history.event(key,'replay','r511')?.amount).toBeNull();
+		expect(history.record({...key,generation:2},{from:0,to:561,events:replay},'c','')).toBe(true);
+		expect(history.event(key,'replay','r511')).toMatchObject(enriched);
+		expect(history.events().length).toBe(560);
+	} finally {history.close();}
+});
 win('migration and committed writes survive reopening from disk without a graceful shutdown', () => {
 	const path = fixture();
 	const plain = openHistory(path);

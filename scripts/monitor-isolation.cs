@@ -40,6 +40,7 @@ sealed class Collector : ServiceBase {
             !AssignProcessToJobObject(job, Process.GetCurrentProcess().Handle)) throw new System.ComponentModel.Win32Exception();
     }
     readonly ManualResetEvent stopping = new ManualResetEvent(false);
+    readonly ManualResetEvent ready = new ManualResetEvent(false);
     Thread loop;
     SecurityIdentifier user;
 
@@ -172,7 +173,7 @@ sealed class Collector : ServiceBase {
         }
     }
     internal static Process StartWorker() {
-        var info = new ProcessStartInfo(Path.Combine(Root,"monitor-worker.exe"), "\"" + Path.Combine(Data,"history.db") + "\" --isolated") {
+        var info = new ProcessStartInfo(Path.Combine(Root,"monitor-runtime.exe"), "\"" + Path.Combine(Data,"history.db") + "\" --isolated") {
             WorkingDirectory = Root, UseShellExecute = false, CreateNoWindow = true,
             RedirectStandardInput = true, RedirectStandardOutput = true, StandardOutputEncoding = Utf8
         };
@@ -260,7 +261,12 @@ sealed class Collector : ServiceBase {
             try {
                 using (var pipe = Listen(Name, ServiceSid, user))
                 using (var worker = StartWorker()) {
-                    try { if (AwaitReady(worker)) Session(worker, pipe); }
+                    try {
+                        if (AwaitReady(worker)) {
+                            ready.Set();
+                            Session(worker, pipe);
+                        }
+                    }
                     finally {
                         pipe.Dispose();
                         worker.StandardInput.Close();
@@ -279,6 +285,15 @@ sealed class Collector : ServiceBase {
         user = new SecurityIdentifier(File.ReadAllText(Path.Combine(Root,"owner.txt")));
         loop = new Thread(RunLoop) { IsBackground = true };
         loop.Start();
+        // During replacement, SCM must not report Running until the worker has opened its store.
+        if (args.Length == 1 && args[0] == "upgrade") {
+            RequestAdditionalTime(60000);
+            if (!ready.WaitOne(45000)) {
+                stopping.Set();
+                loop.Join(7000);
+                throw new System.TimeoutException("Collector did not become ready");
+            }
+        }
     }
     protected override void OnStop() { stopping.Set(); loop.Join(7000); }
     static int Main(string[] args) {

@@ -63,10 +63,16 @@ function Test-Client([int]$Expected, [switch]$Append) {
         if (!$client.WaitForExit(10000) -or $client.ExitCode) { throw 'Client disconnect failed' }
     } finally { if (!$client.HasExited) { $client.Kill() }; $client.Dispose() }
 }
+$install = @{
+    OwnerSid = $owner.Value; SourceHome = $env:USERPROFILE; Roots = @($source)
+    RuntimeSha256 = $hashes.'resources\app\.tmp\monitor-runtime.exe'
+    WorkerSha256 = $hashes.'resources\app\.tmp\monitor-worker.js'
+    NativeSha256 = $hashes.'resources\app\.tmp\monitor-native.dll'
+    DllSha256 = $hashes.'resources\app\.tmp\e_sqlcipher.dll'
+    HostSha256 = $hashes.'resources\app\scripts\monitor-isolation.cs'
+}
 try {
-    & "$app\scripts\monitor-isolation.ps1" -OwnerSid $owner.Value -SourceHome $env:USERPROFILE -Roots @($source) `
-        -WorkerSha256 $hashes.'resources\app\.tmp\monitor-worker.exe' -DllSha256 $hashes.'resources\app\.tmp\e_sqlcipher.dll' `
-        -HostSha256 $hashes.'resources\app\scripts\monitor-isolation.cs'
+    & "$app\scripts\monitor-isolation.ps1" @install
     $account = [Security.Principal.NTAccount]::new('NT SERVICE',$name).Translate([Security.Principal.SecurityIdentifier])
     # The restricted worker resolves each path component. No inheritance or directory listing on parents.
     for ($parent = Split-Path $source; $parent.StartsWith($env:USERPROFILE + '\') -or $parent -eq $env:USERPROFILE; $parent = Split-Path $parent) {
@@ -95,10 +101,17 @@ try {
         throw 'Desktop identity decrypted the service key'
     } catch [Security.Cryptography.CryptographicException] { }
     Stop-Service $name
-    if (Get-Process -Name monitor-worker -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq "$dest\monitor-worker.exe" }) { throw 'Orphaned collector worker' }
+    if (Get-Process -Name monitor-runtime -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq "$dest\monitor-runtime.exe" }) { throw 'Orphaned collector worker' }
     [IO.File]::Delete($log)
     Start-Service $name
     Test-Client 23
+    $keyHash = (Get-FileHash "$dest\data\history.db.key").Hash
+    $dataAcl = (Get-Acl "$dest\data").Sddl
+    & "$app\scripts\monitor-isolation.ps1" @install -Upgrade
+    Test-Client 23
+    if ((Get-FileHash "$dest\data\history.db.key").Hash -ne $keyHash -or (Get-Acl "$dest\data").Sddl -ne $dataAcl) {
+        throw 'Upgrade changed the key or data ACL'
+    }
     Write-Output 'SCM identity, restricted ACL, DPAPI isolation, background collection and restart passed.'
 } finally {
     if (Get-Service $name -ErrorAction SilentlyContinue) {

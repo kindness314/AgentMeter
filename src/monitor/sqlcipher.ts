@@ -3,6 +3,17 @@ import { CString, dlopen, toArrayBuffer, type Pointer } from 'bun:ffi';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
+import { native } from './native';
+
+// Keep statement pointers inside this module. The Rust reader borrows a bound
+// statement for one synchronous call, and never resets or finalizes it.
+type NativeStatement = {
+	pages(args:unknown[],ranges?:{from:number;to:number}[]): Generator<string>;
+	periods(times:number[]): string;
+};
+export function nativeStatement(db:Database, sql:string) {
+	return db.query(sql) as unknown as NativeStatement;
+}
 
 // Windows Bun statically links SQLite. Only the history connection uses this DLL.
 function load() {
@@ -109,6 +120,24 @@ export function connectCipher(path:string, key:Buffer | null, mode:'read'|'write
 			try { while (!closed && !finalized && step()) yield row(); } finally { reset(); }
 		}
 		return {
+			*pages(args:unknown[],ranges?:{from:number;to:number}[]) {
+				const options = Buffer.from(JSON.stringify({ranges}));
+				let resume = false;
+				bind(args);
+				try {
+					while (!closed && !finalized) {
+						const data = native!.query(stmt,resume ? Buffer.from(JSON.stringify({ranges,resume})) : options);
+						if (data.length > 1) yield data.slice(1);
+						if (data[0] === '.') return;
+						resume = data[0] === '!';
+					}
+				} finally { reset(); }
+			},
+			periods(times:number[]) {
+				bind([]);
+				try { return native!.query(stmt,Buffer.from(JSON.stringify({periods:times}))); }
+				finally { reset(); }
+			},
 			iterate, all:(...args:unknown[])=>Array.from(iterate(...args)),
 			values:(...args:unknown[])=>Array.from(iterate(...args),Object.values),
 			get(...args:unknown[]) { bind(args); try { return step() ? row() : null; } finally { reset(); } },

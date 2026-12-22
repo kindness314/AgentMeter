@@ -1,13 +1,16 @@
 #Requires -Version 5.1
 #Requires -RunAsAdministrator
 # Run only from administrator-controlled media after independently authenticating this
-# script and all three SHA-256 values. Never elevate the per-user desktop installer.
+# script and all five SHA-256 values. Never elevate the per-user desktop installer.
 [CmdletBinding()]
 param(
+    [switch]$Upgrade,
     [Parameter(Mandatory)][string]$OwnerSid,
     [Parameter(Mandatory)][string]$SourceHome,
     [Parameter(Mandatory)][string[]]$Roots,
+    [Parameter(Mandatory)][ValidatePattern('^[0-9a-fA-F]{64}$')][string]$RuntimeSha256,
     [Parameter(Mandatory)][ValidatePattern('^[0-9a-fA-F]{64}$')][string]$WorkerSha256,
+    [Parameter(Mandatory)][ValidatePattern('^[0-9a-fA-F]{64}$')][string]$NativeSha256,
     [Parameter(Mandatory)][ValidatePattern('^[0-9a-fA-F]{64}$')][string]$DllSha256,
     [Parameter(Mandatory)][ValidatePattern('^[0-9a-fA-F]{64}$')][string]$HostSha256
 )
@@ -42,8 +45,12 @@ function Copy-VerifiedFile([string]$Source,[string]$File,[string]$Expected) {
     [IO.File]::Copy($Source,$target,$false)
     if ((Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash -ne $Expected) { throw "Untrusted $File" }
 }
-function Copy-Collector {
-    Copy-VerifiedFile "$PSScriptRoot\..\.tmp\monitor-worker.exe" 'monitor-worker.exe' $WorkerSha256
+function Copy-Collector([string]$dest) {
+    Copy-VerifiedFile "$PSScriptRoot\..\.tmp\monitor-runtime.exe" 'monitor-runtime.exe' $RuntimeSha256
+    Copy-VerifiedFile "$PSScriptRoot\..\.tmp\monitor-worker.js" 'monitor-worker.js' $WorkerSha256
+    Copy-VerifiedFile "$PSScriptRoot\..\.tmp\monitor-native.dll" 'monitor-native.dll' $NativeSha256
+    # Pin the independently supplied hash in the administrator-controlled service directory.
+    [IO.File]::WriteAllText((Join-Path $dest 'monitor-worker.js.sha256'),$WorkerSha256.ToLowerInvariant(),$utf8)
     Copy-VerifiedFile "$PSScriptRoot\..\.tmp\e_sqlcipher.dll" 'e_sqlcipher.dll' $DllSha256
     Copy-VerifiedFile "$PSScriptRoot\monitor-isolation.cs" 'monitor-isolation.cs' $HostSha256
     $oldTemp = $env:TEMP
@@ -118,7 +125,7 @@ function Install-Collector {
     $created = $false
     $starting = $false
     try {
-        Copy-Collector
+        Copy-Collector $dest
         Invoke-ServiceControl create
         $created = $true
         Invoke-ServiceControl privs $name SeChangeNotifyPrivilege
@@ -151,4 +158,92 @@ function Install-Collector {
         throw
     }
 }
-Install-Collector
+function Assert-CollectorConfiguration {
+    foreach ($path in @($data,"$dest\Collector.exe","$dest\owner.txt","$dest\home.txt","$dest\roots.json")) {
+        if ([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint) { throw 'Unexpected collector link.' }
+    }
+    if (![IO.Directory]::Exists($data) -or [IO.File]::ReadAllText("$dest\owner.txt") -ne $owner.Value -or
+        [IO.File]::ReadAllText("$dest\home.txt") -ne $SourceHome -or
+        [IO.File]::ReadAllText("$dest\roots.json") -ne (ConvertTo-Json -InputObject $Roots -Compress)) {
+        throw 'Upgrade requires the original owner, home and ordered source roots.'
+    }
+}
+function Stop-ExistingCollector {
+    $service = Get-Service -Name $name
+    if ($service.Status -eq 'StartPending') { $service.WaitForStatus('Running',[TimeSpan]::FromSeconds(15)) }
+    if ($service.Status -eq 'Running') { $service.Stop() }
+    $service.WaitForStatus('Stopped',[TimeSpan]::FromSeconds(30))
+}
+function Start-ExistingCollector([bool]$CheckReady) {
+    $service = Get-Service -Name $name
+    if ($CheckReady) { $service.Start([string[]]@('upgrade')) } else { $service.Start() }
+    $service.WaitForStatus('Running',[TimeSpan]::FromSeconds(70))
+}
+function Update-CollectorFiles([string]$Stage,[bool]$WasRunning) {
+    # Never move or enumerate the service-writable data tree. Keep old files until startup succeeds.
+    $files = @('Collector.exe','monitor-isolation.cs','monitor-runtime.exe','monitor-worker.js',
+        'monitor-worker.js.sha256','monitor-native.dll','e_sqlcipher.dll')
+    $old = Join-Path $Stage 'previous'
+    [void][IO.Directory]::CreateDirectory($old)
+    $saved = @()
+    $placed = @()
+    if ($WasRunning) { Stop-ExistingCollector }
+    try {
+        foreach ($file in ($files + 'monitor-worker.exe')) {
+            $path = Join-Path $dest $file
+            if (![IO.File]::Exists($path)) { continue }
+            if ([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint) { throw 'Unexpected collector link.' }
+            [IO.File]::Move($path,"$old\$file")
+            $saved += $file
+        }
+        foreach ($file in $files) {
+            [IO.File]::Move("$Stage\$file","$dest\$file")
+            $placed += $file
+        }
+        if ($WasRunning) { Start-ExistingCollector $true }
+    } catch {
+        $failureMessage = $_.Exception.Message
+        try {
+            if ($WasRunning) { Stop-ExistingCollector }
+            foreach ($file in $placed) { [IO.File]::Move("$dest\$file","$Stage\$file") }
+            foreach ($file in $saved) { [IO.File]::Move("$old\$file","$dest\$file") }
+            if ($WasRunning) { Start-ExistingCollector $false }
+        } catch {
+            throw "$failureMessage Rollback failed: $($_.Exception.Message) Inspect $dest and $old."
+        }
+        throw
+    }
+    foreach ($file in $saved) { [IO.File]::Delete("$old\$file") }
+}
+function Update-Collector {
+    $service = Get-Service -Name $name
+    $registration = "HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\$name"
+    if ($service.Status -notin 'Stopped','Running' -or
+        [Microsoft.Win32.Registry]::GetValue($registration,'ImagePath',$null) -ne ('"' + $binary + '"') -or
+        [Microsoft.Win32.Registry]::GetValue($registration,'ObjectName',$null) -ne "NT SERVICE\$name" -or
+        ([IO.File]::GetAttributes($dest) -band [IO.FileAttributes]::ReparsePoint)) { throw 'Unexpected collector registration or state.' }
+    $acl = [IO.Directory]::GetAccessControl($dest)
+    if (!$acl.AreAccessRulesProtected -or $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -ne 'S-1-5-32-544') {
+        throw 'Unexpected collector directory permissions.'
+    }
+    foreach ($rule in $acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])) {
+        if ($rule.IdentityReference.Value -notin 'S-1-5-18','S-1-5-32-544' -and
+            ($rule.FileSystemRights -band -bnot [Security.AccessControl.FileSystemRights]'ReadAndExecute,Synchronize')) {
+            throw 'Unexpected collector directory access.'
+        }
+    }
+    Assert-CollectorConfiguration
+    $stage = Join-Path $dest 'upgrade'
+    # Refuse concurrent upgrades and preserve an interrupted transaction for recovery.
+    New-Item -ItemType Directory -Path $stage -ErrorAction Stop | Out-Null
+    try {
+        Copy-Collector $stage
+        Update-CollectorFiles $stage ($service.Status -eq 'Running')
+    } finally {
+        $old = Join-Path $stage 'previous'
+        if ([IO.Directory]::Exists($old) -and [IO.Directory]::GetFileSystemEntries($old).Length) {
+            Write-Warning "Previous collector files retained at $old"
+        } else { [IO.Directory]::Delete($stage,$true) }
+    }
+}
+if ($Upgrade) { Update-Collector } else { Install-Collector }

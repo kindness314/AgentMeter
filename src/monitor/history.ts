@@ -3,9 +3,11 @@ import { dimensions, fillsClaudeCache, historyVersion, measures, type Batch, typ
 import { win32 } from "node:path";
 import { liveCosts, liveUsage, type LiveConfig } from './live';
 import { attempts, failedUsage, hasUsage, measuredFailure, metered } from './attempts';
-import { range, requiresOwner } from '../../web/analytics.js';
+import { decodePage, range, requiresOwner } from '../../web/analytics.js';
 import type { SessionKey as Occupant } from './occupancy';
 import { openPaged, prepareStore, readStore } from './history-store';
+import { native } from './native';
+import { nativeStatement } from './sqlcipher';
 
 const fields = ["time", "kind", ...dimensions, ...measures] as const;
 const streamArgs = (s: StreamKey) => [s.tool, s.instance, s.stream, s.generation] as const;
@@ -253,9 +255,9 @@ export function readProtectedHistory<T>(store:Database, read:(db:Database)=>T):T
 export function openProtectedHistory(path:string) {
 	prepareStore(path,store=>readProtectedHistory(store,db=>db.serialize()),db=>historyConnection(db).close());
 	const db = openPaged(path,false);
-	return {history:historyConnection(db),db};
+	return {history:historyConnection(db,true),db};
 }
-function historyConnection(db:Database) {
+function historyConnection(db:Database, encrypted = false) {
 	// Bun's query cache is bounded. Uncached statements retain the Windows file handle until finalized.
 	const statements: { finalize(): void }[] = [];
 	// The worker owns the history connection. Cache only persisted cursors, never file metadata reads.
@@ -505,8 +507,10 @@ function historyConnection(db:Database) {
 			const version = chargeVersion.get()!.data_version;
 			const prior = billing && previous === billingSequence && billing.version === version && from === billing.from && to >= billing.to ? billing : undefined;
 			billing = { from, to, late: [], version, remaining:keyBudget };
+			const start = prior?.to ?? from;
 			return { cursor: ++billingSequence, append: !!prior, nextAt: nextCharge.get(to)!.time,
-				rows: chargeRows(reader, prior?.to ?? from, to, prior?.late) };
+				pages: encrypted && native && !prior?.late.length && start < to ? nativeStatement(reader,chargeRange).pages([start,to]) : undefined,
+				rows: chargeRows(reader, start, to, prior?.late) };
 		}
 		const recent = prepare<Omit<HistoryRow,'id'>,[number,number]>(`SELECT time,kind,${chargeFields},instance,session,total,durationMs,${failedUsage} AS failedUsage
 			FROM events INDEXED BY events_by_time WHERE time>? AND time<=? AND kind IN ('usage','error')`);
@@ -591,10 +595,12 @@ function historyConnection(db:Database) {
 			return blocks;
 		}
 		type Window = ReturnType<typeof liveUsage>;
-		let pulse: {window:Window; data:ReturnType<Window['read']> & {day:number|null}; next:number; asOf:number; config:LiveConfig} | undefined;
+		type LiveSnapshot = ReturnType<Window['read']> & {day:number|null};
+		const cloneLive = (data:LiveSnapshot):LiveSnapshot => ({...data,alerts:[...data.alerts],costs:data.costs.map(cost=>({...cost}))});
+		let pulse: {window:Window; data:LiveSnapshot; next:number; asOf:number; config:LiveConfig} | undefined;
 		function live(now: number, config: LiveConfig) {
 			const prior = pulse?.config === config && now >= pulse.asOf && now < pulse.window.expires ? pulse : undefined;
-			if (prior && now < prior.next) return prior.data;
+			if (prior && now < prior.next) return cloneLive(prior.data);
 			const window = prior?.window ?? liveUsage(config);
 			if (prior && now >= window.minuteEnd) {
 				const cutoff = now - 60000;
@@ -606,7 +612,7 @@ function historyConnection(db:Database) {
 			const day = rollingDay(now);
 			pulse = {window, data:{...window.read(), day:day.known ? day.tokens : null}, asOf:now, config,
 				next:Math.min(window.minuteEnd,window.expires, day.expires, upcoming.get(now)!.time ?? Infinity) };
-			return pulse.data;
+			return cloneLive(pulse.data);
 		}
 		const overview = prepareOverview(prepare);
 		// Persist only the last requested tool totals at shutdown. No extra commit per HUD refresh.
@@ -705,7 +711,10 @@ function historyConnection(db:Database) {
 			// A transcript transaction can only remove fallback entries. Its upper bound stays
 			// safe for out-of-order lines and is discarded before another file can add entries.
 			let checkedSession: string | undefined, fallbackThrough = -Infinity;
+			const replay = encrypted && native && allowEnrichment && !batch.from && !index && batch.events.length >= 64 &&
+				['pi','claude','omp','codex'].includes(s.tool) ? replayCheck(s,batch.events) : undefined;
 			for (const row of batch.events) {
+				const identical = replay?.(row);
 				if (index && !row.ompStream && row.kind === 'usage' && inherited(s.instance,row,event(s,row.session,'session'))) continue;
 				let revised = false;
 				const openMessage = allowEnrichment && s.tool === 'opencode' && row.revision != null;
@@ -719,6 +728,7 @@ function historyConnection(db:Database) {
 					}
 				}
 				if (row.kind === 'waiting' && rememberWait.run(s.tool,s.instance,row.session,row.id,s.stream).changes) changed = true;
+				if (identical && !row.codexDuplicateOf) continue;
 				const values = fields.map(k => row[k] ?? null);
 				// A later explicit confirmation was a distinct usage in v4. Remove only
 				// the verified old row when the replacement is already in this session.
@@ -1032,7 +1042,9 @@ function historyConnection(db:Database) {
 		const earliest = prepare<{ time: number | null }, [string, string, string]>(`
 			SELECT first_time AS time FROM omp_log_bounds WHERE instance=?2 AND session=?3
 			UNION ALL SELECT min(time) FROM events WHERE tool=?1 AND instance=?2 AND session=?3 AND kind IN ('usage','error') LIMIT 1`);
-		const rows = (reader:Database) => reader.query<HistoryRow, []>(projection + " ORDER BY tool,instance,session,id").iterate();
+		const rows = (reader:Database) => encrypted ? unpack(reader.query<Packed,[]>(
+			packedProjection(',tool,instance,session') + ' ORDER BY tool,instance,session,id').iterate())
+			: reader.query<HistoryRow, []>(projection + " ORDER BY tool,instance,session,id").iterate();
 		// Scan each time span separately, sorting only the session keys. The primary key
 		// then streams all evidence and detail rows for a session in their original order.
 		type Session = Pick<HistoryRow, "tool" | "instance" | "session">;
@@ -1056,13 +1068,78 @@ function historyConnection(db:Database) {
 			selection = {ranges:ranges.map(({from,to}) => ({from,to})),firstCursor};
 			return keys;
 		}
+		// SQLCipher crosses the native boundary for every column, even a NULL. Pack
+		// strings and integers together, but keep REAL amounts at binary precision.
+		type Packed = {data:string;amount:number|null};
+		// Keep a stable row shape in the hot loop. Session scans already have the
+		// three identifying strings and need not serialize them for every event.
+		const packedProjection = (identity:string) => `SELECT json_array(id,time,kind,project,parent,request,model,provider,
+			access,protocol,origin,entry,errorClass,metering,amountType,currency,attempt,input,output,cacheRead,cacheWrite,
+			cacheWriteLong,total,durationMs,stateOrder,nullif(${failedUsage},0)${identity}) AS data,amount FROM events`;
+		const packedSession = packedProjection('') + ' WHERE tool=? AND instance=? AND session=? ORDER BY id';
+		function unpackRow({data,amount}:Packed, key?:SessionKey): HistoryRow {
+			const [id,time,kind,project,parent,request,model,provider,access,protocol,origin,entry,errorClass,metering,
+				amountType,currency,attempt,input,output,cacheRead,cacheWrite,cacheWriteLong,total,durationMs,stateOrder,
+				failedUsage,tool,instance,session] = JSON.parse(data);
+			return {tool:key ? key[0] : tool,instance:key ? key[1] : instance,session:key ? key[2] : session,
+				id,time,kind,project,parent,request,model,provider,access,protocol,origin,entry,errorClass,metering,
+				amountType,currency,attempt,input,output,cacheRead,cacheWrite,cacheWriteLong,total,durationMs,stateOrder,
+				amount,failedUsage};
+		}
+		function* unpack(records:Iterable<Packed>, key?:SessionKey): Generator<HistoryRow> {
+			for (const row of records) yield unpackRow(row,key);
+		}
+		// A forced rescan may repeat thousands of identical measurements. Fetch
+		// at most one page at a time, and consume each old ID only once. Later
+		// fragments still see all intervening corrections through the normal path.
+		function replayCheck(s: StreamKey, events:UsageEvent[]) {
+			const session = events[0].session;
+			if (events.some(row=>row.session !== session) || !lookup.get(s.tool,s.instance,session,events[0].id)) return;
+			if (s.tool === 'omp' && latestFallback.get(s.instance,session)) return;
+			const stmt = nativeStatement(db,`SELECT id,${fields.join(',')} FROM events
+				WHERE tool=? AND instance=? AND session=? AND id IN (SELECT value FROM json_each(?))`);
+			const prior = new Map<string,UsageEvent>();
+			let i = 0;
+			return (row:UsageEvent) => {
+				if (i % 512 === 0) {
+					prior.clear();
+					const ids = events.slice(i,i+512).map(event=>event.id);
+					for (const page of stmt.pages([s.tool,s.instance,session,JSON.stringify(ids)])) {
+						for (const old of decodePage(JSON.parse(page))) prior.set(old.id,old);
+					}
+				}
+				i++;
+				const old = prior.get(row.id);
+				if (!old) return false;
+				prior.delete(row.id);
+				return fields.every(k=>(row[k] ?? null) === (old[k] ?? null));
+			};
+		}
+		// Use explicit columns because ALTER TABLE changes their physical order.
+		const nativeProjection = `SELECT tool,instance,session,id,${fields.join(',')},nullif(${failedUsage},0) AS failedUsage,
+			${measuredFailure} AS measuredFailure FROM events`;
+		function* nativeEvents(reader:Database, keys?: (EventKey | SessionKey)[], ranges?: TimeRange[]) {
+			if (!keys) {
+				yield* nativeStatement(reader,nativeProjection+' ORDER BY tool,instance,session,id').pages([]);
+				return;
+			}
+			if (!keys.length) return;
+			// Keep one statement across sessions so small logs share a page. An IN
+			// subquery retains primary-key order without sorting the event payloads.
+			const stmt = nativeStatement(reader,nativeProjection+` WHERE (tool,instance,session) IN (
+				SELECT json_extract(value,'$[0]'),json_extract(value,'$[1]'),json_extract(value,'$[2]') FROM json_each(?)
+			) ORDER BY tool,instance,session,id`);
+			yield* stmt.pages([JSON.stringify(keys)],ranges);
+		}
 		function* readKeys(reader:Database, keys: (EventKey | SessionKey)[]) {
 			if (!keys.length) return;
-			const sessions = sessionRows(reader);
+			const packed = encrypted ? reader.query<Packed,SessionKey>(packedSession) : undefined;
+			const sessions = packed ? undefined : sessionRows(reader);
 			const projectedEvent = reader.query<HistoryRow, EventKey>(projection + byKey);
 			for (const key of keys) {
-				if (key.length === 3) yield* sessions.iterate(...key);
-				else yield projectedEvent.get(...key)!;
+				if (key.length === 4) yield projectedEvent.get(...key)!;
+				else if (sessions) yield* sessions.iterate(...key);
+				else yield* unpack(packed!.iterate(...key),key);
 			}
 		}
 		// Pin both views to the same SQLite read transaction and local day. No renderer or billing cursor moves.
@@ -1082,6 +1159,8 @@ function historyConnection(db:Database) {
 			FROM events ${where} GROUP BY tool`;
 		const periodRange = prepare<PeriodRow,[number,number]>(periodSql('WHERE time>=?1 AND time<?2'));
 		const periodAll = prepare<PeriodRow,[]>(periodSql(''));
+		const nativePeriods = encrypted && native && nativeStatement(db,`SELECT tool,instance,session,time,${metered},total,input,output,
+			kind IN ('usage','error') AND NOT (${failedUsage}),kind='error' FROM events ORDER BY tool,instance,session,id`);
 		function summarizePeriod(rows: PeriodRow[], from: number | null, to: number) {
 			let total: number | null = null, input: number | null = null, output: number | null = null;
 			let requests = 0, errors = 0, sessions = 0;
@@ -1148,7 +1227,7 @@ function historyConnection(db:Database) {
 				const d30 = range('30d',generatedAt).from;
 				cachedPeriods = {
 					revision, from, published:false,
-					value: {
+					value: nativePeriods ? JSON.parse(nativePeriods.periods([d7,d30,to])) : {
 						week: summarizePeriod(periodRange.all(d7, to), d7, to),
 						month: summarizePeriod(periodRange.all(d30, to), d30, to),
 						all: summarizePeriod(periodAll.all(), null, to),
@@ -1156,7 +1235,7 @@ function historyConnection(db:Database) {
 				};
 			}
 			cachedPeriods.published = true;
-			return {generatedAt, overview:cached, periods:cachedPeriods.value, live:importing ? undefined : live(generatedAt,config)};
+			return {generatedAt, overview:structuredClone(cached), periods:structuredClone(cachedPeriods.value), live:importing ? undefined : live(generatedAt,config)};
 		});
 		const roots = prepare<Registration, []>("SELECT * FROM roots");
 		const success = prepare<{ time: number }, [string, string]>("SELECT time FROM successes WHERE tool=? AND instance=?");
@@ -1166,7 +1245,7 @@ function historyConnection(db:Database) {
 				catch (error) { invalidate(); throw error; }
 			},
 			event, position, reconcileOmp, events: () => Array.from(attempts(rows(db))),
-			sessionEvents: (tool:string, instance:string, session:string, reader = db) => attempts(sessionRows(reader).iterate(tool,instance,session)),
+			sessionEvents: (tool:string, instance:string, session:string, reader = db) => attempts(readKeys(reader,[[tool,instance,session]])),
 			ompIds: () => ompIds.all().map(row=>row.session),
 			recentOmp: (from:number) => recentOmp.iterate(from),
 			ompSessions(instance: string) {
@@ -1202,7 +1281,8 @@ function historyConnection(db:Database) {
 						keys.push(key);
 					}
 				}
-				return {cursor,append:!!delta,rows:attempts(keys ? readKeys(reader,keys) : rows(reader))};
+				const pages = encrypted && native && !delta ? nativeEvents(reader,keys,ranges) : undefined;
+				return {cursor,append:!!delta,pages,rows:attempts(keys ? readKeys(reader,keys) : rows(reader))};
 			},
 			overview: readOverview, charges, live, today,
 			waitingFiles: () => waitingFiles.all(),

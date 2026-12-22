@@ -48,6 +48,40 @@ test('measured errors retain consumption once across all cursors, an expired win
 	} finally {db.close();}
 });
 
+test('dsh failure evidence counts one request and one charge across every summary surface', () => {
+	const db = openHistory(':memory:');
+	const key = {...stream,tool:'dsh'};
+	const error = {...first,id:'error:1',kind:'error',request:'turn:1',attempt:1,total:9,input:5,output:2,
+		amount:0.25,amountType:'actual',currency:'USD'};
+	const usage = {...first,id:'usage:1',kind:'usage',request:'turn:1',attempt:1,total:9,input:5,output:2,
+		amount:0.25,amountType:'actual',currency:'USD'};
+	try {
+		db.appendBatch(key,{from:0,to:2,events:[error,usage]});
+		const snapshot = db.today(first.time,{perMinute:2,spike:2,book:new Map()},false);
+		expect(snapshot.overview.totals).toMatchObject({requests:1,errorCount:1,total:9,known:1});
+		expect(snapshot.periods.all).toMatchObject({requests:1,errors:1,total:9});
+		expect(db.live(first.time,{perMinute:2,spike:2,book:new Map()})).toMatchObject({count:1,hour:9,costs:[{currency:'USD',amount:0.25}]});
+	} finally { db.close(); }
+});
+
+test('late dsh failure invalidates warm period totals before the next read', () => {
+	const path = file(), config = {perMinute:2,spike:2,book:new Map()};
+	const key = {...stream,tool:'dsh'};
+	const usage = {...first,id:'usage:1',request:'turn:1',attempt:1,total:9,input:5,output:2};
+	let db = openHistory(path);
+	try {
+		db.appendBatch(key,{from:0,to:1,events:[usage]});
+		db.today(first.time,config,false);
+		db.appendBatch(key,{from:1,to:2,events:[{...usage,id:'error:1',kind:'error',time:first.time-1}]});
+		const warm = db.today(first.time,config,false);
+		db.close();
+		db = openHistory(path);
+		const cold = db.today(first.time,config,false);
+		expect(warm.overview.totals).toEqual(cold.overview.totals);
+		expect(warm.periods.all).toEqual(cold.periods.all);
+	} finally { db.close(); }
+});
+
 test('failures with no usage, partial counters and a standalone source price stay distinct', () => {
 	const db = openHistory(':memory:');
 	try {
@@ -157,6 +191,19 @@ test('equal-time usage ties keep the same leading tool after a restart', () => {
 		db=openHistory(path);
 		expect(warm).toEqual(db.live(first.time,config));
 		expect(warm.five).toBe(24);
+	} finally { db.close(); }
+});
+
+test('live snapshots do not expose mutable internal arrays', () => {
+	const db = openHistory(':memory:'), config = {perMinute:2,spike:2,book:new Map()};
+	try {
+		db.appendBatch({...stream,tool:'pi'},{from:0,to:1,events:[{...first,time:first.time,amount:0.25,amountType:'actual',currency:'USD'}]});
+		const firstRead = db.live(first.time,config);
+		firstRead.alerts.push('污染');
+		firstRead.costs[0].amount = 999;
+		const secondRead = db.live(first.time,config);
+		expect(secondRead.alerts).toEqual([]);
+		expect(secondRead.costs).toEqual([{currency:'USD',amount:0.25}]);
 	} finally { db.close(); }
 });
 
@@ -395,6 +442,21 @@ test("batch checkpoint reads distinguish instances and expose a new generation o
 
 		db.recordMany([[other, { from: 2, to: 3, events: [zero] }, "next", "e"]], error => { throw error; });
 		expect(db.checkpoint(other)).toEqual({ generation: 1, offset: 3, stamp: "next", anchor: "e" });
+	} finally { db.close(); }
+});
+
+test('today period snapshots do not let consumers mutate the cached totals', () => {
+	const db = openHistory(':memory:'), time = new Date(2026, 4, 15, 12).getTime();
+	try {
+		db.appendBatch(stream,{from:0,to:1,events:[{...first,time,total:12}]});
+		const firstRead = db.today(time,{perMinute:2,spike:2,book:new Map()},false);
+		firstRead.overview.totals.total = 777;
+		firstRead.periods.all.total = 999;
+		firstRead.periods.week.tools.fixture.total = 888;
+		const secondRead = db.today(time,{perMinute:2,spike:2,book:new Map()},false);
+		expect(secondRead.overview.totals.total).toBe(12);
+		expect(secondRead.periods.all.total).toBe(12);
+		expect(secondRead.periods.week.tools.fixture.total).toBe(12);
 	} finally { db.close(); }
 });
 
