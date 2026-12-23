@@ -1,7 +1,46 @@
 import { expect, test } from "bun:test";
 import { EventEmitter } from "node:events";
 import { bindLifetime } from "./monitor-lifetime.cjs";
-import { startupGuard, serialPreferences, acceptsFrame } from "./monitor-app.cjs";
+import { startupGuard, serialPreferences, acceptsFrame, themeBatch } from "./monitor-app.cjs";
+
+test('a theme burst publishes only the final pair and preserves intervening layout changes', async () => {
+	const settings = {theme:'sky', hudTheme:'panel', hudMode:1};
+	const saved:typeof settings[] = [], published:typeof settings[] = [];
+	const batch = themeBatch(settings, () => saved.push({...settings}), () => published.push({...settings}));
+	const requests = [batch.set('theme','rose'), batch.set('hudTheme','system'), batch.set('theme','mint')];
+	settings.hudMode = 5;
+	expect(settings.theme).toBe('sky');
+	expect(await Promise.all(requests)).toEqual([true,true,true]);
+	expect(saved).toEqual([{theme:'mint',hudTheme:'system',hudMode:5}]);
+	expect(published).toEqual(saved);
+	const roundTrip = [batch.set('hudTheme','sky'),batch.set('hudTheme','system')];
+	expect(batch.flush()).toBe(true);
+	expect(await Promise.all(roundTrip)).toEqual([true,true]);
+	expect(saved).toHaveLength(1);
+	expect(published).toHaveLength(1);
+});
+
+test('failed theme writes roll back both choices and a shutdown flush saves the retry immediately', async () => {
+	const settings = {theme:'iris',hudTheme:'sky'};
+	let writable = false;
+	const saved:typeof settings[] = [], published:typeof settings[] = [];
+	const batch = themeBatch(settings, () => {
+		if (!writable) throw Error('disk');
+		saved.push({...settings});
+	}, () => published.push({...settings}));
+	const rejected = [batch.set('theme','rose'),batch.set('hudTheme','panel')];
+	expect(batch.flush()).toBe(false);
+	expect(await Promise.all(rejected)).toEqual([false,false]);
+	expect(settings).toEqual({theme:'iris',hudTheme:'sky'});
+	expect(published).toEqual([]);
+	writable = true;
+	const retry = batch.set('hudTheme','panel');
+	expect(batch.flush()).toBe(true);
+	expect(saved).toEqual([{theme:'iris',hudTheme:'panel'}]);
+	expect(await retry).toBe(true);
+	batch.flush();
+	expect(published).toEqual(saved);
+});
 
 test('privileged actions require the active main frame, expected page and owning web contents', () => {
 	const url = 'file:///sample/monitor.html';

@@ -1,5 +1,6 @@
 import { button, display, el, outputSpeed, time } from './monitor-panel.js';
 import { tokenValue } from './token-format.js';
+import { shortAmount } from './amount.js';
 
 const {monitor} = window;
 const byId = id => document.getElementById(id);
@@ -96,7 +97,11 @@ const remaining = (end, now) => {
 	const minutes = Math.ceil((end - now) / 60000);
 	return minutes < 60 ? `${minutes} 分钟` : `${Math.floor(minutes/60)} 小时 ${minutes%60} 分钟`;
 };
-const costText = (costs, factor = 1) => costs.map(c => `${c.currency}\u00a0${(c.amount * factor).toLocaleString('zh-CN',{maximumSignificantDigits:6})}`).join(' · ');
+function costText(costs, factor = 1) {
+	const label = el('span','',costs.map(c => `${c.currency}\u00a0${shortAmount(c.amount * factor)}`).join(' · '));
+	label.title = costs.map(c => `${c.currency} ${c.amount * factor}`).join(' · ');
+	return label;
+}
 function showWindows(quotas, blocks) {
 	const now = Date.now();
 	const signature = JSON.stringify([quotas,blocks,Math.floor(now/60000)]);
@@ -127,13 +132,13 @@ function showWindows(quotas, blocks) {
 		const source = el('div','block-source',el('strong','',`${name} · 5 小时用量估算`),
 			el('span','muted',`${time(from)} 起 · ${remaining(to,now)} 后结束`));
 		const usage = el('p','',`已知用量（${known}/${count} 条） `,tokenValue(total),' Token');
-		if (priced) usage.append(` · ${priced < count ? '部分' : ''}费用（含估算） ${costText(costs)}`);
+		if (priced) usage.append(` · ${priced < count ? '部分' : ''}费用（含估算） `,costText(costs));
 		source.append(usage);
 		const minutes = (now - from)/60000;
 		if (minutes >= 1 && known === count) {
 			const factor = (to-from)/(now-from);
 			const pace = el('p','muted','按当前均速 ',tokenValue(total/minutes),' Token/分，预计本段共 ',tokenValue(Math.round(total*factor)),' Token');
-			if (priced === count) pace.append(` · 预计费用 ${costText(costs,factor)}`);
+			if (priced === count) pace.append(' · 预计费用 ',costText(costs,factor));
 			source.append(pace);
 		}
 		usageWindows.append(source);
@@ -161,18 +166,18 @@ export function showLive(live, active, quotas = []) {
 	day.dataset.period = '24h';
 	day.title = '查看近 24 小时用量趋势';
 	day.setAttribute('aria-label', `查看近 24 小时用量趋势，${live.day == null ? '暂无已知用量' : live.day.toLocaleString('zh-CN') + ' Token'}`);
-	const output = value('近 5 分钟已知输出',live.fiveOutput == null ? '未记录' : tokenValue(live.fiveOutput));
+	const output = value('近 5 分钟输出量',live.fiveOutput == null ? '未记录' : tokenValue(live.fiveOutput));
 	output.querySelector('dd').id = 'live-output';
-	const rate = value('近 5 分钟输出/秒',outputSpeed(live.speed,live.fiveOutput));
+	const rate = value('近 5 分钟输出 Token/s',outputSpeed(live.speed,live.fiveOutput));
 	rate.querySelector('dd').id = 'live-speed';
 	rate.title = live.speed == null ? '近 5 分钟缺少有效输出耗时' : '近 5 分钟有耗时的请求，按输出总量除以对应总秒数计算';
-	const line = el('dl','live-values',value('近 5 分钟',tokenValue(live.five)),value('近 5 分钟用量最高',live.top ? display('tool',live.top) : '—'),
-		output,rate,value('近 1 小时',tokenValue(live.hour)),value('近 24 小时',day));
-	const costs = live.costs.map(c => `${c.currency}\u00a0${c.amount.toLocaleString('zh-CN',{maximumSignificantDigits:12})}`).join(' · ');
-	section.replaceChildren(el('div','line',el('h2','','实时用量'),el('span','muted','全部工具 · 不随筛选变化')),line,
-		el('p','muted','近 5 分钟平均消耗 ',tokenValue(live.perMinute),' Token/分 · ',tokenValue(live.five == null ? null : live.five/300),' Token/秒'),
-		el('p','muted',`近 1 小时用量 ${live.known} / ${live.count} 条`,el('span','live-priced',`已计价 ${live.priced} / ${live.count} 条`)),
-		el('p','muted',costs ? `近 1 小时${live.priced < live.count ? '部分' : ''}费用 ${costs}（含估算）` : '近 1 小时暂无计价'));
+	const line = el('dl','live-values',value('近 24 小时',day),value('近 1 小时',tokenValue(live.hour)),
+		value('近 5 分钟',tokenValue(live.five)),value('近 5 分钟用量最高',live.top ? display('tool',live.top) : '—'),output,rate);
+	const pace = el('p','muted','近 5 分钟平均消耗 ',tokenValue(live.perMinute),' Token/分');
+	if (live.five != null) pace.title = `按完整 300 秒计算，平均 ${live.five/300} Token/秒`;
+	section.replaceChildren(el('div','line',el('h2','','实时用量'),el('span','muted','全部工具 · Token · 不随筛选变化')),line,pace,
+		el('p','muted',`近 1 小时总量已知 ${live.known} / ${live.count} 条`,el('span','live-priced',`已计价 ${live.priced} / ${live.count} 条`)),
+		live.costs.length ? el('p','muted',`近 1 小时${live.priced < live.count ? '部分' : ''}费用 `,costText(live.costs),'（含估算）') : el('p','muted','近 1 小时暂无计价'));
 	if (live.alerts.length) section.append(el('p','warning',live.alerts.join(' · ')));
 }
 
@@ -193,9 +198,14 @@ export function setupControls(runAction, notify) {
 	mode.onchange = () => {
 		const pinned = mode.value === '5';
 		byId('taskbar-control').hidden = !pinned;
-		byId('hud-help').textContent = pinned
-			? '任务栏显示今日 Token 和运行中会话数，优先提示待处理、待核实和异常。保存后可左右拖动，悬停或点击向上展开。每块屏幕单独记住位置。'
-			: '悬停展开时，鼠标移入查看明细，移开自动收起。收起时和极简模式一样，优先提示待处理会话。默认同时显示运行中数量和今日用量。浮窗位置按显示器保存。';
+		byId('hud-help').textContent = [
+			'压缩行距并简写速率，适合常驻在屏幕角落。',
+			'常驻显示所选指标和各工具用量。悬停可看精确值。',
+			'常驻显示所选指标，展开速率、分时用量和费用。',
+			'只显示一行。优先提示待处理和待核实会话，平时显示下方排在最前的指标。',
+			'平时收成一行，优先提示待处理会话。移入展开明细，移开或按 Esc 收起。',
+			'在任务栏空白处显示用量和会话数，优先提示待处理。悬停或点击向上展开，可拖动换屏。各屏分别记住位置。',
+		][mode.value];
 	};
 	byId('cancel-layout').onclick = () => layout.close();
 	byId('edit-layout').onclick = () => runAction(async () => {

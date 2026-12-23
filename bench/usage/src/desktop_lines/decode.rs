@@ -287,10 +287,18 @@ impl State {
         let inherited = self.inherited_turn
             || (self.parent.as_ref().is_some_and(|s| !s.is_empty())
                 && time.zip(self.start).is_some_and(|(a, b)| a < b));
+        // Count the persisted rewrite only. Codex also sends item and context notifications.
+        let compaction = match tool {
+            "codex" => kind == "compacted" && !self.embedded,
+            "claude" => kind == "system" && row["subtype"] == "compact_boundary",
+            "omp" | "pi" => kind == "compaction",
+            _ => false,
+        };
         let token = codex && kind == "event_msg" && ty == "token_count";
         if !header
             && !token
-            && (inherited || (codex && !matches!(kind, "event_msg" | "response_item")))
+            && (inherited
+                || (codex && !compaction && !matches!(kind, "event_msg" | "response_item")))
         {
             return Ok(vec![]);
         }
@@ -299,8 +307,16 @@ impl State {
             &m["requestId"],
             &p["request_id"],
         ]));
+        let source_id = label(first([&row["id"], &row["uuid"], &p["event_id"]]));
         let line;
-        let id = if let Some(id) = label(first([&row["id"], &row["uuid"], &p["event_id"]])) {
+        let id: &str = if compaction {
+            let Some(time) = time else { return Ok(vec![]) };
+            line = match source_id {
+                Some(id) => format!("compaction:id:{id}"),
+                None => format!("compaction:time:{time}"),
+            };
+            &line
+        } else if let Some(id) = source_id {
             id
         } else {
             line = format!("line-{position}");
@@ -316,6 +332,10 @@ impl State {
         put(&mut e, "entry", self.entry.as_deref());
         put(&mut e, "request", request);
         if header {
+            return Ok(vec![e]);
+        }
+        if compaction {
+            e["kind"] = "compaction".into();
             return Ok(vec![e]);
         }
         if token {

@@ -1,9 +1,16 @@
-const displayAmount = new Intl.NumberFormat('zh-CN',{maximumFractionDigits:4});
+const displayAmount = new Intl.NumberFormat('zh-CN',{maximumFractionDigits:2});
+const smallAmount = new Intl.NumberFormat('zh-CN',{maximumFractionDigits:3});
+export function shortAmount(value) {
+	if (!Number.isFinite(value)) return '—';
+	const size = Math.abs(value);
+	if (size && size < 0.001) return value < 0 ? '>-0.001' : '<0.001';
+	return (size < 1 ? smallAmount : displayAmount).format(value);
+}
 export function spendText(costs, unpriced, subscriptions, compact = false) {
 	if (!costs.length) return subscriptions && !unpriced ? '仅有订阅等价' : '暂无计价';
 	const estimated = costs.some(c => c.hasEstimate);
 	const label = (unpriced ? '部分' : '') + (estimated ? (compact ? '估算' : '费用（含估算）') : '费用');
-	const values = costs.map(({currency,spent}) => `${currency} ${spent > 0 && spent < 0.0001 ? '<0.0001' : displayAmount.format(spent)}`);
+	const values = costs.map(({currency,spent}) => `${currency} ${shortAmount(spent)}`);
 	return `${label} ${values.join(' · ')}`;
 }
 

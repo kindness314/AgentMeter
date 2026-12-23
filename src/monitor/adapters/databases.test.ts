@@ -149,6 +149,82 @@ test("OpenCode v2 migrated assistants and legacy JSON keep one identity, error m
 	expect(JSON.stringify([events, old.events])).not.toContain("PRIVATE_SENTINEL");
 });
 
+test('OpenCode counts a completed compaction once across migrations and keeps its bill separate', async () => {
+	const old = {...assistant, summary:true, finish:'stop'};
+	const source = fixture('opencode','opencode.db',`${openSchema}
+		CREATE TABLE session(id TEXT, parent_id TEXT, directory TEXT);
+		INSERT INTO session VALUES ('ses_a','parent','D:/demo');
+		CREATE TABLE session_message(id TEXT, session_id TEXT, type TEXT, time_created INTEGER, data TEXT);
+		INSERT INTO message VALUES ('msg_a','ses_a','${JSON.stringify(old)}');
+		INSERT INTO session_message VALUES
+		('msg_a','ses_a','compaction',${time},'${JSON.stringify({...assistant,status:'completed',summary:'PRIVATE'})}'),
+		('msg_b','ses_a','compaction',${time+1},'{"status":"completed","summary":"PRIVATE"}'),
+		('msg_c','ses_a','compaction',${time+2},'{"status":"running","summary":"PRIVATE"}'),
+		('msg_d','ses_a','compaction',${time+3},'{"status":"failed","error":{"status":429,"message":"PRIVATE"}}');`);
+	const {events} = await source.collect();
+	const context = {session:'ses_a',parent:'parent',origin:'child',project:'D:/demo',kind:'compaction'};
+	expect(events.filter(e=>e.kind==='compaction')).toEqual([
+		{...context,id:'compaction:msg_a',time,model:'test-model',provider:'test-provider'},
+		{...context,id:'compaction:msg_b',time:time+1,model:null,provider:null},
+	]);
+	expect(events.filter(e=>e.kind==='usage')).toMatchObject([{id:'msg_a',total:22,amount:0.12}]);
+	expect(events.filter(e=>e.kind==='error')).toMatchObject([{id:'msg_d',errorClass:'限流'}]);
+	const legacy = fixture('opencode','storage/message/ses_a/msg_a.json');
+	writeFileSync(legacy.file, JSON.stringify(old));
+	const prior = (await legacy.collect()).events;
+	expect(prior.filter(e=>e.kind==='compaction')).toMatchObject([{id:'compaction:msg_a',time,project:'D:/demo'}]);
+	expect(JSON.stringify([events,prior])).not.toContain('PRIVATE');
+});
+
+test('OpenCode accepts explicit compaction roles without counters and ignores unfinished or non-boolean assistant summaries', async () => {
+	const source = fixture('opencode','opencode.db',`${openSchema}
+		INSERT INTO message VALUES
+		('m','s','{"role":"compaction","time":{"created":${time}}}'),
+		('n','s','{"role":"compaction","time":{"created":${time+1},"completed":${time+2}}}'),
+		('a','s','{"role":"assistant","summary":true,"time":{"created":${time}}}'),
+		('b','s','{"role":"assistant","summary":"PRIVATE","finish":"stop","time":{"created":${time}}}'),
+		('c','s','{"role":"assistant","summary":1,"finish":"stop","time":{"created":${time}}}'),
+		('d','s','{"role":"assistant","summary":true,"finish":"stop","time":{"created":${time}}}'),
+		('e','s','{"role":"assistant","summary":true,"finish":1,"time":{"created":${time}}}'),
+		('f','s','{"role":"compaction","time":{"created":${time}},"cost":"PRIVATE"}');`);
+	expect((await source.collect()).events.map(e=>[e.kind,e.id])).toEqual([
+		['compaction','compaction:m'],['compaction','compaction:n'],['compaction','compaction:d'],['compaction','compaction:f'],
+	]);
+});
+
+test('dsh can read summary metadata before the model call index is available', async () => {
+	const source = fixture('dsh','sessions.sqlite',`
+		CREATE TABLE sessions(session_id TEXT, head_segment_id INTEGER, parent_session TEXT, created_at INTEGER, cwd TEXT, inherited_count INTEGER);
+		INSERT INTO sessions VALUES ('s',2,NULL,${time},'D:/demo',0);
+		CREATE TABLE events(segment_id INTEGER, seq INTEGER, time INTEGER, type TEXT, codec INTEGER, data ANY);
+		INSERT INTO events VALUES (2,1,${time+1},'compaction/summary',1,X'001122');`);
+	expect((await source.collect()).events).toMatchObject([
+		{kind:'session',session:'s'}, {kind:'compaction',id:'compaction:1',time:time+1,session:'s'},
+	]);
+});
+
+test('dsh deduplicates owned summary markers across SQLite indexes, including cold and unmetered events', async () => {
+	const source = fixture('dsh','sessions.sqlite',`
+		CREATE TABLE sessions(session_id TEXT, head_segment_id INTEGER, parent_session TEXT, created_at INTEGER, cwd TEXT, inherited_count INTEGER);
+		INSERT INTO sessions VALUES ('child',2,'a',${time},'D:/demo',2);
+		CREATE TABLE llm_calls(segment_id INTEGER, seq INTEGER, time INTEGER, turn INTEGER, step INTEGER, provider TEXT, model TEXT, input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER, cache_write_tokens INTEGER);
+		INSERT INTO llm_calls VALUES (2,2,${time+2},1,1,'p','m',1,2,NULL,NULL),(2,3,${time+3},1,1,'p','m',5,2,NULL,NULL);
+		CREATE TABLE events(segment_id INTEGER, seq INTEGER, time INTEGER, type TEXT, codec INTEGER, data ANY);
+		INSERT INTO events VALUES (2,1,${time+1},'compaction/summary',254,X''), (2,3,${time+3},'compaction/summary',254,X''),
+			(2,4,${time+4},'compaction/summary',0,'{"summary":"PRIVATE","shadowedTokenCount":900}'),
+			(2,5,${time+5},'compaction/end',0,'{"error":"PRIVATE"}');
+		CREATE TABLE compactions(segment_id INTEGER, seq INTEGER, time INTEGER, kind TEXT, shadowed_tokens INTEGER);
+		INSERT INTO compactions VALUES (2,1,${time+1},'summary',10),(2,3,${time+3},'summary',20),
+			(2,6,${time+6},'summary',30),(2,7,${time+7},'prune',40);`);
+	const {events} = await source.collect();
+	const markers = events.filter(e=>e.kind==='compaction');
+	expect(markers.map(e=>[e.id,e.time])).toEqual([['compaction:3',time+3],['compaction:4',time+4],['compaction:6',time+6]]);
+	expect(markers[0]).toEqual({session:'child',parent:'a',origin:'child',entry:'CLI',project:'demo',kind:'compaction',
+		id:'compaction:3',time:time+3,model:'m',provider:'p'});
+	expect(events.filter(e=>e.kind==='usage').map(e=>[e.request,e.total])).toEqual([['1:1',3],['compaction:3:1:1',7]]);
+	expect(JSON.stringify(events)).not.toContain('PRIVATE');
+});
+
 test("dsh reads physical derived calls including archived metadata and excludes inherited fork prefixes and tool bodies", async () => {
 	const source = fixture("dsh", ".segments/sessions.sqlite", `
 		CREATE TABLE sessions(session_id TEXT, head_segment_id INTEGER, parent_session TEXT, created_at INTEGER, cwd TEXT, inherited_count INTEGER);

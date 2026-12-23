@@ -39,6 +39,7 @@ $desktop = @('monitor.cjs', 'monitor-app.cjs', 'monitor-botheart.cjs', 'monitor-
     'monitor-consent.cjs', 'monitor-isolation.cjs', 'monitor-pipe.cjs',
     'monitor-hud.cjs', 'monitor-hud-preload.cjs', 'monitor-glass.cjs', 'glass-material.cjs', 'monitor-watch.cjs', 'monitor-prices.mjs', 'official-prices.mjs')
 $web = @('monitor.html', 'monitor.css', 'monitor.js', 'analytics.js', 'monitor-panel.js', 'pricing.js', 'budget.js', 'amount.js', 'insights.js',
+    'usage-diagnosis.js', 'personal-baseline.js', 'session-patterns.js',
     'monitor-controls.js', 'monitor-hud.html', 'monitor-hud.css', 'monitor-hud.js',
     'scenarios.js', 'scenario-panel.js', 'session-flow.js', 'session-flow.css', 'digest-panel.js', 'token-format.js')
 Push-Location -LiteralPath $root

@@ -182,36 +182,48 @@ const openFields = `data ->> '$.time.created' AS created, data ->> '$.time.compl
 	coalesce(data ->> '$.modelID',data ->> '$.model.id') AS model,
 	coalesce(data ->> '$.providerID',data ->> '$.model.providerID') AS provider,
 	data ->> '$.path.root' AS project, data ->> '$.cost' AS cost, data ->> '$.outcome' AS outcome,
+	(data ->> '$.status' IS NULL OR data ->> '$.status'='completed') AS settled,
+	(json_type(data,'$.summary')='true' AND json_type(data,'$.finish')='text'
+		AND data ->> '$.finish' NOT IN ('','error')) AS finished_summary,
 	data ->> '$.tokens.input' AS input_tokens, data ->> '$.tokens.output' AS output_tokens,
 	data ->> '$.tokens.reasoning' AS reasoning, data ->> '$.tokens.cache.read' AS cache_read_tokens,
 	data ->> '$.tokens.cache.write' AS cache_write_tokens, data ->> '$.tokens.total' AS total_tokens,
 	json_type(data,'$.error')='object' AS failed, coalesce(data ->> '$.error.name',data ->> '$.error.type') AS error_type,
 	coalesce(data ->> '$.error.status',data ->> '$.error.data.statusCode') AS status`;
 
-function openEvent(r: Row, context: Context): UsageEvent | null {
+function openMessage(r: Row, context: Context, append: (e: UsageEvent) => void) {
 	const id = key(r.id), created = r.created ?? r.time_created;
 	if (r.role === "idle") {
 		const kind = r.outcome === "failed" ? "failed" : r.outcome === "succeeded" ? "completed" : r.outcome === "interrupted" ? "exited" : "unknown";
-		return { ...context, id, kind, time: timestamp(created) };
+		return append({ ...context, id, kind, time: timestamp(created) });
 	}
-	if (r.role !== "assistant" && r.role !== "compaction") return null;
+	if (r.role !== "assistant" && r.role !== "compaction") return;
+	// Legacy assistant summaries are flagged before generation starts. Wait for a successful finish.
+	const compact = !r.failed && r.settled && (r.role === 'compaction' || r.finished_summary);
 	const amounts = tokens(r, count(r.reasoning) ?? 0);
-	if (!r.failed && !amounts.total && r.completed == null) return null;
+	const measured = compact
+		? (typeof r.cost === 'number' && r.cost > 0 && Number.isFinite(r.cost)) || amounts.total != null ||
+			amounts.input != null || amounts.output != null || amounts.cacheRead != null || amounts.cacheWrite != null
+		: r.failed || amounts.total || r.completed != null;
+	if (!measured && (!compact || created == null)) return;
 	const time = timestamp(created), completed = r.completed == null ? null : timestamp(r.completed);
-	return { ...context, id, time, kind: r.failed ? "error" : "usage", request: id,
-		revision: r.failed || completed != null ? 1 : 0,
-		project: context.project ?? label(r.project), model: label(r.model), provider: label(r.provider),
+	const project = context.project ?? label(r.project), model = label(r.model), provider = label(r.provider);
+	if (compact) append({...context, id:`compaction:${id}`, time, project, model, provider, kind:'compaction'});
+	if (!measured) return;
+	append({ ...context, id, time, kind: r.failed ? "error" : "usage", request: id,
+		revision: r.failed || completed != null ? 1 : 0, project, model, provider,
 		durationMs: completed && completed > time ? completed - time : null,
 		errorClass: r.failed ? errorClass(r.error_type, r.status) : null,
-		...amounts, ...price(r.cost || null), metering: "输入不含缓存，输出含推理，缓存读写另计" };
+		...amounts, ...price(r.cost || null), metering: "输入不含缓存，输出含推理，缓存读写另计" });
 }
 function oldMessage(db: Database, path: RegExpExecArray, file: string) {
 	const row = db.query<Row, [string]>(`SELECT data ->> '$.id' AS id, data ->> '$.sessionID' AS session,
 		data ->> '$.role' AS role, ${openFields} FROM (SELECT ? AS data)`).get(readFileSync(file, "utf8"))!;
 	if ((row.id != null && row.id !== path[2]) || (row.session != null && row.session !== path[1]) || !row.role) fail("malformed");
 	row.id ??= path[2];
-	const event = openEvent(row, { session: path[1]! });
-	return event ? [event] : [];
+	const events: UsageEvent[] = [];
+	openMessage(row, { session: path[1]! }, e => events.push(e));
+	return events;
 }
 function openCode(db: Database) {
 	const sessions = new Map<string, Context>();
@@ -238,8 +250,7 @@ function openCode(db: Database) {
 			FROM ${table} WHERE ${role} IN ('assistant','compaction','idle')`;
 		for (const row of db.query<Row, []>(sql).iterate()) {
 			const session = key(row.session_id);
-			const event = openEvent(row, sessions.get(session) ?? { session });
-			if (event) append(event);
+			openMessage(row, sessions.get(session) ?? { session }, append);
 		}
 	}
 	if (!recognized) fail("unsupported");
@@ -280,7 +291,7 @@ function openCode(db: Database) {
 // The session_* views repeat each inherited event. Join a derived row only to its owning head segment.
 function dsh(db: Database) {
 	const fields = columns(db, "sessions");
-	if (!fields || !columns(db, "llm_calls")) fail("unsupported");
+	if (!fields) fail("unsupported");
 	const events: UsageEvent[] = [];
 	const sessions = new Map<number, Context>();
 	const headers = `SELECT session_id, head_segment_id, created_at, cwd, parent_session, ${optional(fields, "origin")} FROM sessions`;
@@ -292,9 +303,28 @@ function dsh(db: Database) {
 		events.push({ ...context, id: "session", kind: "session", time: timestamp(row.created_at) });
 	}
 	const owned = "JOIN sessions s ON x.segment_id=s.head_segment_id AND x.seq>=s.inherited_count";
+	// The derived index may lag events. Both retain the summary identity even for cold
+	// data. Tool pruning can occur many times per summary and isn't a session summary.
+	const hasEvents = columns(db, 'events');
+	const summaries = new Map<number, Map<number, UsageEvent>>();
+	const markers = [];
+	if (hasEvents) markers.push(`SELECT x.segment_id,x.seq,x.time FROM events x ${owned} WHERE x.type='compaction/summary'`);
+	if (columns(db, 'compactions')) markers.push(`SELECT x.segment_id,x.seq,x.time FROM compactions x ${owned} WHERE x.kind='summary'`);
+	if (markers.length) {
+		for (const row of db.query<Row, []>(markers.join(' UNION ALL ')).iterate()) {
+			const segment = row.segment_id as number, seq = count(row.seq) ?? fail('malformed');
+			let bySeq = summaries.get(segment);
+			if (!bySeq) summaries.set(segment, bySeq = new Map());
+			if (bySeq.has(seq)) continue;
+			const marker = {...sessions.get(segment)!, id:`compaction:${seq}`, kind:'compaction', time:timestamp(row.time)};
+			bySeq.set(seq, marker);
+			events.push(marker);
+		}
+	}
+	if (!columns(db, 'llm_calls')) return summaries.size ? events : fail('unsupported');
 	// llm_calls contains settled calls (including archived payloads). Only decode events absent
 	// from that index, and only the types needed for usage settlement, retries and turn outcomes.
-	const extra = columns(db, "events") ? `UNION ALL
+	const extra = hasEvents ? `UNION ALL
 		SELECT x.segment_id, seq, time, NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,type,codec,data
 		FROM events x ${owned} WHERE x.type IN ('assistant/attempt','llm/retry-started','turn/end','assistant/message')
 		AND x.codec<>254 AND NOT EXISTS (SELECT 1 FROM llm_calls l WHERE l.segment_id=x.segment_id AND l.seq=x.seq)` : "";
@@ -303,10 +333,13 @@ function dsh(db: Database) {
 		FROM llm_calls x ${owned} ${extra} ORDER BY 1,2`;
 	const attempts = new Map<string, number>();
 	const settlements = new Map<string, number>();
-	let previous: Context | undefined;
+	let previous: Context | undefined, bySeq: Map<number, UsageEvent> | undefined;
 	for (const row of db.query<Row, []>(calls).iterate()) {
 		const context = sessions.get(row.segment_id as number)!;
-		if (previous !== context) { attempts.clear(); settlements.clear(); previous = context; }
+		if (previous !== context) {
+			attempts.clear(); settlements.clear(); previous = context;
+			bySeq = summaries.get(row.segment_id as number);
+		}
 		const seq = count(row.seq) ?? fail("malformed"), time = timestamp(row.time);
 		let failure: string | undefined;
 		if (row.type) {
@@ -344,12 +377,16 @@ function dsh(db: Database) {
 			if (request && attempt) attempts.set(request, attempt + 1);
 			continue;
 		}
-		const base = { ...context, time, request, attempt, model: label(row.model), provider: label(row.provider) };
+		const summary = bySeq?.get(seq);
+		const model = label(row.model), provider = label(row.provider);
+		if (summary) { summary.model = model; summary.provider = provider; }
+		const call = summary && request ? `${summary.id}:${request}` : request;
+		const base = { ...context, time, request:call, attempt, model, provider };
 		if (failure) events.push({ ...base, id: `error:${seq}`, kind: "error", errorClass: failure });
 		const usage = tokens(row);
 		if (usage.input == null && usage.output == null && usage.cacheRead == null && usage.cacheWrite == null) continue;
 		const event = { ...base, id: `usage:${seq}`, kind: "usage", ...usage, metering: "输入不含缓存，缓存读写另计" };
-		const slot = request && `${request}:${attempt}`;
+		const slot = !summary && request && `${request}:${attempt}`;
 		const previousIndex = slot ? settlements.get(slot) : undefined;
 		if (previousIndex !== undefined) events[previousIndex] = revisedUsage(event, events[previousIndex]);
 		else {

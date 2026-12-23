@@ -328,12 +328,14 @@ test('net savings weight totals by currency, include write losses and keep a zer
 	expect(current.comparison.cacheCosts[0]).toMatchObject({ count: 1, netSavings: -0.0001 });
 	expect(analyze(history, { ...options, filters: { tool: 'codex' } }).totals.cacheCosts).toEqual([usd]);
 	expect(JSON.parse(report(current, 'json')).totals.cacheCosts).toEqual([cny, usd, eur]);
-	for (const format of ['md', 'csv']) {
-		const text = report(current, format);
-		expect(text).toContain('缓存净节省');
-		expect(text).toContain('CNY -0.00005');
-		expect(text).toContain('EUR 未知');
-	}
+	const csv = report(current, 'csv'), md = report(current, 'md');
+	for (const text of [csv, md]) expect(text).toContain('缓存净节省');
+	expect(csv).toContain('CNY -0.00005');
+	expect(csv).toContain('EUR 未知');
+	expect(md).toContain('| 合计 | 全部 | CNY | 2 | 0.00102 | 0.00107 |');
+	expect(md).toMatch(/合计 \| 全部 \| CNY .*\| -0\.00005 \| -4\.90\d+% \|/);
+	expect(md).toMatch(/合计 \| 全部 \| EUR .*\| -0\.00002 \| 未知 \|/);
+	expect(md).toMatch(/对比 \| 全部 \| CNY .*\| -0\.0001 \|/);
 });
 
 test('zero reads and decimal break-even never signal a loss', () => {

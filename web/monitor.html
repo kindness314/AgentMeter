@@ -27,7 +27,7 @@
 			</div>
 			<div role="group" aria-label="诊断">
 				<button data-tab="errors" title="查找失败请求和重试结果" aria-label="错误排查">错误<span>排查</span></button>
-				<button data-tab="evaluation" title="查看响应速度和缓存使用情况" aria-label="效率评估">效率<span>评估</span></button>
+				<button data-tab="evaluation" title="查看优先检查项、跟踪变化与效率指标" aria-label="使用诊断"><span>使用</span>诊断</button>
 			</div>
 			<button data-tab="settings" title="管理浮窗、数据源和备份" aria-label="监控设置"><span>监控</span>设置</button>
 		</nav>
@@ -89,6 +89,12 @@
 				<button id="edit-layout">浮窗布局</button>
 			</div>
 			<p class="muted">开启速览后，单击托盘图标即可查看今日用量。</p>
+			<div class="heading"><h2 id="theme-title">动态配色</h2></div>
+			<div id="panel-theme-title">主面板与托盘速览</div>
+			<div id="themes" class="theme-options" role="radiogroup" aria-labelledby="panel-theme-title"></div>
+			<div id="hud-theme-title">桌面浮窗与任务栏抽屉</div>
+			<div id="hud-themes" class="theme-options" role="radiogroup" aria-labelledby="hud-theme-title"></div>
+			<p class="muted">「跟随面板」同步主面板配色，「跟随系统」同步 Windows 强调色。色块依次代表用量、趋势和费用。</p>
 			<div class="heading"><h2>历史备份与恢复</h2><button id="create-backup">立即备份</button><button id="show-backups">管理备份</button></div>
 			<p id="backup-status" class="muted" role="status"></p>
 			<p class="muted">有记录时每天自动备份一次，保留最近 7 份。手动和恢复前备份单独保留。包含历史、来源路径、桌面设置、单价和预算，仅保存在本机。</p>
@@ -97,8 +103,11 @@
 			<div class="heading"><h2>公开模型单价</h2><button id="update-prices">立即更新</button>
 				<label><input type="checkbox" id="auto-prices" checked>每天自动更新</label></div>
 			<p id="price-status" role="status" class="muted"></p>
-			<p class="muted">下载 OpenAI、Anthropic、Google 和 DeepSeek 的官方标准 API 报价，由 models.dev 补充。用量仅在本机匹配，单价按每百万 Token 以美元计算。首次下载可补估历史，后续变价从更新时生效。</p>
-			<p class="muted">在「费用分析」中可按历史时价或最新报价查看 API 等价成本。切换报价不会改写原始金额或预算。日常费用仍优先采用来源金额和手填单价。</p>
+			<p class="muted">按美元 / 百万 Token 报价。用量仅在本机匹配，首次下载可补估历史，后续变价从更新时生效。</p>
+			<details><summary>报价来源与计费方式</summary>
+				<p class="muted">采用 OpenAI、Anthropic、Google 和 DeepSeek 官方标准价，缺价时由 models.dev 补充。日常费用优先采用来源金额和手填单价。</p>
+				<p class="muted">在「费用分析」中切换历史时价或最新报价，只影响 API 等价成本，不会改写原始金额或预算。</p>
+			</details>
 			<div class="heading"><h2>本地模型单价</h2><button id="add-rate">添加单价</button></div>
 			<p class="muted">每百万 Token 单价按用量发生时的本地日期匹配。价格变动时点“新增调价”保留旧价，纠正录入错误时点“编辑”。来源金额优先。</p>
 			<div id="rates"></div>
@@ -135,14 +144,14 @@
 		<div class="heading"><h2 id="layout-title">浮窗布局</h2><button id="cancel-layout">取消</button></div>
 		<form id="layout-form">
 			<label>显示器<select id="hud-display" required></select></label>
-			<label>浮窗模式<select id="hud-mode"><option value="4">悬停展开</option><option value="5">任务栏抽屉</option><option value="3">极简</option><option value="0">紧凑</option><option value="1">简洁</option><option value="2">详细</option></select></label>
+			<label>浮窗模式<select id="hud-mode" aria-describedby="hud-help"><option value="4">悬停展开</option><option value="5">任务栏抽屉</option><option value="3">极简</option><option value="0">紧凑</option><option value="1">简洁</option><option value="2">详细</option></select></label>
 			<label id="taskbar-control" hidden>水平位置<input id="taskbar-position" type="range" min="0" max="1000" step="1" aria-describedby="hud-help"><output id="taskbar-percent" for="taskbar-position"></output></label>
 			<div class="line">
 				<label>字号<input id="hud-size" type="number" min="11" max="16" required></label>
 				<label>不透明度 (%)<input id="hud-opacity" type="number" min="50" max="100" required></label>
 				<label><input id="hud-lock" type="checkbox">锁定拖动</label>
 			</div>
-			<p id="hud-help" class="muted"></p>
+			<p id="hud-help" class="muted" aria-live="polite"></p>
 			<div id="hud-metrics"></div>
 			<p id="layout-error" class="warning" role="alert"></p>
 			<div class="line"><button id="save-layout" class="primary">保存布局</button></div>

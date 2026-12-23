@@ -35,6 +35,8 @@ jobs:
         run: bun test ./src/monitor/discovery.test.ts -t 'replaced directory links'
       - name: Check prices, budgets and report calculations
         run: bun test desktop/official-prices.test.ts web/pricing.test.ts web/budget.test.ts web/analytics.test.ts desktop/monitor-hud.test.ts desktop/monitor.test.ts
+      - name: Check usage diagnosis, session patterns and display precision
+        run: bun test web/insights.test.ts web/personal-baseline.test.ts web/session-patterns.test.ts web/usage-diagnosis.test.ts web/token-format.test.ts
       - name: Prepare stable Rust for the native collector
         if: runner.os == 'Windows'
         run: |

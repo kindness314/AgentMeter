@@ -1,4 +1,4 @@
-import { activityHistory, analyze, comparisonPeriod, decodeHistoryPage, decodePage, fieldLabels, modelTrend, prepareHistory, range, report, summarizeHistory } from './analytics.js';
+import { activityHistory, analyze, comparisonPeriod, decodeHistoryPage, decodePage, errorCode, fieldLabels, modelTrend, prepareHistory, range, report, summarizeHistory } from './analytics.js';
 import * as panel from './monitor-panel.js';
 import { defaults as watchDefaults, monthlyWatch, validatePolicy, watchSpan } from './budget.js';
 import { applyPrices, equivalentSummary, inclusiveInput, priceBook, supportsRates } from './pricing.js';
@@ -6,6 +6,8 @@ import { formWarning, healthReport, liveSection, restorePreferences, setupContro
 import { scenarioView } from './scenario-panel.js';
 import { openDigests } from './digest-panel.js';
 import { tokenValue } from './token-format.js';
+import { referenceStart } from './usage-diagnosis.js';
+import { costLeaders } from './insights.js';
 
 const { monitor } = window;
 const { el, button, display, dimensions, options } = panel;
@@ -110,11 +112,62 @@ let lastCustom;
 const dateHint = byId('date-hint'), defaultDateHint = dateHint.textContent;
 let timer, searchTimer, noticeTimer, periodTimer;
 let composingSearch = false;
-let showingSaveConfirmation = false;
+let noticeKind;
 let visible = false;
 let pending = false;
 let again = false;
 let busy = false, updatingPrices = false;
+function applyTheme(node, key, [,seed,secondary,tertiary]) {
+	if (node.dataset.theme === key && node.style.getPropertyValue('--seed') === seed) return;
+	node.dataset.theme = key;
+	node.style.setProperty('--seed',seed);
+	node.style.setProperty('--secondary',secondary ?? '');
+	node.style.setProperty('--tertiary',tertiary ?? '');
+}
+function themeOptions(group, field) {
+	let selected, request;
+	const inputs = new Map();
+	group.onchange = async event => {
+		const current = request = monitor.setTheme(event.target.value,field);
+		const saved = await current.catch(() => false);
+		if (current !== request) return;
+		request = undefined;
+		if (!saved) {
+			inputs.get(selected).checked = true;
+			notify('配色未能保存，请检查本地设置目录是否可写。','theme-error');
+		} else if (noticeKind === 'theme-error') clearNotice();
+	};
+	return (key, colors, panel) => {
+		if (!inputs.size) {
+			function option(id,name) {
+				const input = document.createElement('input');
+				input.type = 'radio';
+				input.name = field;
+				input.value = id;
+				inputs.set(id,input);
+				group.append(el('label','',input,name));
+				return input;
+			}
+			if (panel) option('panel','跟随面板');
+			for (const [id,palette] of Object.entries(colors)) applyTheme(option(id,palette[0]),id,palette);
+		}
+		if (panel) applyTheme(inputs.get('panel'),panel,colors[panel]);
+		selected = key;
+		if (!request) inputs.get(key).checked = true;
+	};
+}
+const panelThemes = themeOptions(byId('themes'),'theme');
+const hudThemes = themeOptions(byId('hud-themes'),'hudTheme');
+monitor.onTheme((key, colors, hudKey) => {
+	applyTheme(document.documentElement,key,colors[key]);
+	panelThemes(key,colors);
+	hudThemes(hudKey,colors,key);
+});
+monitor.onAccent(seed => {
+	for (const node of document.querySelectorAll(':root[data-theme="system"], .theme-options input[data-theme="system"]')) {
+		node.style.setProperty('--seed',seed);
+	}
+});
 const enhanced = await monitor.enhanced();
 if (enhanced) {
 	for (const id of ['source-tool','add-source','backup-copies','backup-destination']) byId(id).hidden = true;
@@ -128,21 +181,26 @@ catch { notify('无法恢复本地设置，已保留恢复文件。'); }
 let simulating = false;
 let latestPrices = false;
 const equivalents = new WeakMap();
-function selectedUsage(metadata) {
+function selectedUsage(metadata, leaders) {
 	const usage = [];
-	history.visitUsage({...metadata, comparisonRange:null}, row => usage.push(row));
+	history.visitUsage({...metadata, comparisonRange:null}, (row,project) => {
+		usage.push(row);
+		leaders?.add(row,project);
+	});
 	return usage;
 }
 function equivalentCosts(result) {
 	let summary = equivalents.get(result);
 	if (!summary || summary.latest !== latestPrices) {
-		summary = { latest: latestPrices, values: equivalentSummary(selectedUsage(result.metadata), book, latestPrices) };
+		const leaders = summary ? null : costLeaders();
+		const values = equivalentSummary(selectedUsage(result.metadata, leaders), book, latestPrices);
+		summary = { latest:latestPrices, values, leaders:summary?.leaders ?? leaders.read() };
 		equivalents.set(result, summary);
 	}
 	return panel.equivalentCosts(summary.values, latestPrices, latest => {
 		latestPrices = latest;
 		render();
-	}, quoteStatus);
+	}, quoteStatus, result.totals, summary.leaders);
 }
 const dashboard = setupDashboard(() => { savePreferences(); render(); });
 const usageWindows = byId('usage-windows');
@@ -200,6 +258,7 @@ function eventRanges(span) {
 	if (page === 'budget') return [span];
 	if (selectedPeriod === 'all') return undefined;
 	const comparison = comparisonPeriod(span.from, span.to, query.compare, selectedPeriod);
+	if (page === 'evaluation') span = {from:referenceStart(span.from),to:span.to};
 	// The query moves with the clock, but the worker cursor can span entire hours.
 	if (rollingPeriod()) {
 		const hour = 3600000;
@@ -243,13 +302,13 @@ function fillFilters() {
 	filterValues = new Map();
 	for (const key of Object.keys(dimensions)) {
 		if (key === 'tool') continue;
-		const choices = new Set(['未知']);
+		const choices = new Set([key === 'errorClass' ? 'unknown' : '未知']);
 		if (key === 'sessionType') { choices.add('main'); choices.add('child'); }
 		else if (key === 'status' || key === 'pricing') {
 			choices.clear();
 			for (const value of Object.keys(key === 'status' ? fieldLabels.status : panel.pricing)) choices.add(value);
 		} else {
-			for (const row of rows) if (row[key]) choices.add(row[key]);
+			for (const row of rows) if (row[key]) choices.add(key === 'errorClass' ? errorCode(row[key]) : row[key]);
 		}
 		const items = Array.from(choices, value => new Option(display(key, value), value));
 		const select = byId(`filter-${key}`);
@@ -697,11 +756,12 @@ function render() {
 			const emptyStats = page === 'stats' && !eventCount;
 			if (!emptyStats) parts.push(counts());
 			if (query.compare) parts.push(panel.comparison(result));
+			if (page === 'stats' && !emptyStats) parts.push(equivalentCosts(result));
 			if (page === 'stats' && result.comparison && (totals.count || result.comparison.count)) parts.push(panel.changeView(history, result));
 			if (!emptyStats) {
 				if (page === 'stats' && query.groupBy === 'project' && totals.count) parts.push(panel.projectView(result, drill));
 				parts.push(costs());
-				if (page === 'stats') parts.push(equivalentCosts(result), groups(), trend());
+				if (page === 'stats') parts.push(groups(), trend());
 				else parts.push(trend(), groups());
 			}
 		}
@@ -715,7 +775,7 @@ function render() {
 		}));
 	} else if (page === 'errors') {
 		if (eventCount) parts.push(panel.errors(result, openSession, openFailedSessions));
-	} else if (page === 'evaluation' && eventCount) parts.push(panel.evaluation(result, () => {
+	} else if (page === 'evaluation' && eventCount) parts.push(panel.evaluation(result, rows, () => {
 		showRecords = true;
 		showExited = true;
 		navigate('sessions');
@@ -780,17 +840,17 @@ function render() {
 }
 function clearNotice() {
 	clearTimeout(noticeTimer);
-	showingSaveConfirmation = false;
+	noticeKind = undefined;
 	byId('notice').textContent = '';
 }
 function dismissSaveConfirmation() {
-	if (showingSaveConfirmation) clearNotice();
+	if (noticeKind === 'saved') clearNotice();
 }
 // Capture before a click can trigger a fresh confirmation or a sync error.
 document.addEventListener('click', dismissSaveConfirmation, true);
 function notify(message, kind) {
 	clearTimeout(noticeTimer);
-	showingSaveConfirmation = kind === 'saved';
+	noticeKind = kind;
 	byId('notice').textContent = message;
 	noticeTimer = setTimeout(clearNotice, 3500);
 }

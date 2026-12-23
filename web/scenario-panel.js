@@ -1,11 +1,19 @@
 import { button, disclosure, display, el, eventLink, list, options, sameEvent } from './monitor-panel.js';
 import { inclusiveInput } from './pricing.js';
 import { decimal, simulate, subscription } from './scenarios.js';
+import { shortAmount } from './amount.js';
 
 const fields = { input: '普通输入', output: '输出', cacheRead: '缓存读取', cacheWrite: '缓存写入' };
 const number = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 12 });
 const format = n => !Number.isFinite(n) ? '—' : n && Math.abs(n) < 1e-12 ? String(n) : number.format(n);
 const amount = (currency, n) => Number.isFinite(n) ? `${currency} ${format(n)}` : '—';
+function estimate(currency, value) {
+	if (!Number.isFinite(value)) return '—';
+	const label = el('span','',`${currency} ${shortAmount(value)}`);
+	label.title = amount(currency,value);
+	label.setAttribute('aria-label',label.title);
+	return label;
+}
 const note = text => el('p', 'muted', text);
 const unit = text => /^[a-z]{3}$/i.test(text.trim()) ? text.trim().toUpperCase() : '';
 const version = r => JSON.stringify([r.tool, r.provider, r.model, r.effectiveFrom]);
@@ -127,11 +135,11 @@ export function scenarioView(usage, rules, period, editRate) {
 		}
 		const { currency } = rate;
 		const s = simulate(usage, rate);
-		const money = n => amount(currency, n);
+		const money = n => estimate(currency, n);
 		result.replaceChildren(note(`${manual.hidden ? title(rate) : rate.model} · ${currency} / 百万 Token · `
 			+ Object.entries(fields).map(([key, label]) => `${label} ${key === 'cacheWrite' && inclusiveInput(rate.tool) ? '不适用' : format(rate[key])}`).join(' · ')),
-			el('p', '', `模拟总额 ${money(s.total)} · 可模拟 ${s.count} / ${s.rows.length} 条 · 已排除订阅等价 ${s.excluded} 条`),
-			el('p', '', `同币种可比 ${s.comparable} 条 · 原金额 ${money(s.baseline)} · 同批模拟 ${money(s.paired)} · 差额（模拟 − 原金额）${money(s.delta)}`),
+			el('p', '', '模拟总额 ',money(s.total),` · 可模拟 ${s.count} / ${s.rows.length} 条 · 已排除订阅等价 ${s.excluded} 条`),
+			el('p', '', `同币种可比 ${s.comparable} 条 · 原金额 `,money(s.baseline),' · 同批模拟 ',money(s.paired),' · 差额（模拟 − 原金额）',money(s.delta)),
 			note('原金额包括实际金额、来源估算和本地估算。异币种或缺少原金额的记录只参与模拟。点击时间核对原事件。'),
 			evidence('模型模拟明细', s.rows, currency, true));
 	}
@@ -162,7 +170,9 @@ export function scenarioView(usage, rules, period, editRate) {
 		recovery.replaceChildren(note(hypothetical ? '假定该工具全部可模拟用量都属于订阅，忽略原金额和订阅标记，按上方候选单价重新计算。'
 			: '只统计同币种且标记为订阅等价的金额。若工具未提供订阅标记，可改选假定计费。'),
 			warning ? el('p', 'warning', warning) : '',
-			tool ? el('p', '', `${display('tool', tool)} · ${hypothetical ? '假定按量费用' : '订阅等价金额'} ${amount(code, s.total)} · 计入 ${s.count} / ${s.rows.length} 条 · 差额（计入金额 − 订阅价）${amount(code, s.delta)} · 回本倍数 ${Number.isFinite(s.ratio) ? `${format(s.ratio)} 倍` : '—'}`) : '',
+			tool ? el('p', '', `${display('tool', tool)} · ${hypothetical ? '假定按量费用' : '订阅等价金额'} `,estimate(code,s.total),
+				` · 计入 ${s.count} / ${s.rows.length} 条 · 差额（计入金额 − 订阅价）`,estimate(code,s.delta),
+				' · 回本倍数 ', Number.isFinite(s.ratio) ? `${format(s.ratio)} 倍` : '—') : '',
 			note('倍数为计入金额除以订阅总价，1 倍表示持平。订阅价为零时不计算倍数。仅比较当前筛选样本，不代表实际节约。'),
 			evidence('订阅回本明细', s.rows, code, false));
 	}

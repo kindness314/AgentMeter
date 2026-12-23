@@ -265,8 +265,15 @@ function decode(tool: string, relative: string, state: State, row: Row, position
 		}
 	}
 	const inherited = state.inheritedTurn || (state.parent && state.start != null && time < state.start);
+	// Codex emits several notifications for the same rewrite. Only the durable
+	// rollout record counts, and an embedded parent can precede its first turn.
+	const compaction = codex ? row.type === 'compacted' : claude ? row.type === 'system' && row.subtype === 'compact_boundary'
+		: row.type === 'compaction';
+	if (compaction && (state.embeddedParent || !Number.isSafeInteger(time) ||
+		(typeof stamp !== 'string' && typeof stamp !== 'number'))) return [];
 	const request = text(row.requestId ?? m.requestId ?? p.request_id);
-	const id = text(row.id ?? row.uuid ?? p.event_id) ?? `line-${position}`;
+	const sourceId = text(row.id ?? row.uuid ?? p.event_id);
+	const id = compaction ? (sourceId ? `compaction:id:${sourceId}` : `compaction:time:${time}`) : sourceId ?? `line-${position}`;
 	const event: UsageEvent = { session: state.session, id, time, kind: 'unknown', parent: state.parent, origin: state.origin,
 		project: state.project, provider: state.provider, model: state.model, entry: state.entry, request };
 	if (header) return [{ ...event, id: 'session', kind: 'session' }];
@@ -305,6 +312,10 @@ function decode(tool: string, relative: string, state: State, row: Row, position
 		return [measured];
 	}
 	if (inherited) return [];
+	if (compaction) {
+		event.kind = 'compaction';
+		return [event];
+	}
 	if (codex && row.type === 'response_item') {
 		if (p.type === 'function_call' && (p.name === 'request_user_input' || p.name === 'request_permissions') && ask(state,p.call_id))
 			return [{...event,kind:'waiting'}];
@@ -485,7 +496,8 @@ export async function read(input: { tool: string; file: string; relative: string
 			legacy = embedded && input.checkParentReplay && !parentReplay ? {next:0} : undefined;
 			if (legacy) parentReplay = [];
 		}
-		if (legacy) for (const event of decode(tool,relative,legacy,row,position)) {
+		// The old parent replay never emitted compactions. It cannot retire one.
+		if (legacy && row.type !== 'compacted') for (const event of decode(tool,relative,legacy,row,position)) {
 			orderState(event,position);
 			parentReplay!.push(event);
 		}
@@ -506,7 +518,15 @@ export async function read(input: { tool: string; file: string; relative: string
 			} else if (tool === 'claude' && (event.kind === 'unknown' || event.kind === 'usage')) {
 				// Text and price-only fragments can precede the first measured usage.
 				if (event.total != null) seen.set(identity, measured(event));
-			} else seen.set(identity,true);
+			} else {
+				seen.set(identity,true);
+				// Claude already retains recent identities for streamed replies.
+				if (event.kind === 'compaction' && tool !== 'claude') {
+					state.recent ??= [];
+					if (state.recent.length === 64) state.recent.shift();
+					state.recent.push([identity,true]);
+				}
+			}
 			if (position >= offset) events.push(event);
 		}
 	}
@@ -548,7 +568,10 @@ export async function read(input: { tool: string; file: string; relative: string
 					state = {...cached.state};
 					if (state.questions) state.questions = new Set(state.questions);
 					if (state.counterIds) state.counterIds = new Map(state.counterIds);
-					if (state.recent) seen = new Map(state.recent);
+					if (state.recent) {
+						seen = new Map(state.recent);
+						if (tool !== 'claude') state.recent = state.recent.slice();
+					}
 				}
 				const resumed = state.next;
 				let position = resumed;

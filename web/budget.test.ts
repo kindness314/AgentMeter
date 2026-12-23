@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { defaults, intervalCosts, monthlyWatch, projectCosts, spending, validatePolicy, watchSpan } from './budget.js';
+import { budgetOutlook, visibleBudgetStatus, defaults, intervalCosts, monthlyWatch, projectCosts, spending, validatePolicy, watchSpan } from './budget.js';
 import { budgetPercent, spendText } from './amount.js';
 import { applyPrices, priceBook } from './pricing.js';
 import { prepareHistory, summarizeHistory } from './analytics.js';
@@ -34,7 +34,7 @@ test('filtered spending reports known zero, tiny charges, currency boundaries an
 	const costs = intervalCosts([cost(now,0.1),cost(now,0.2,'estimated'),cost(now,0,'actual','CNY'),
 		cost(now,0.000001,'local','EUR'),cost(now,6,'subscription')]);
 	expect(costs.map(c => [c.currency,c.spent,c.estimated])).toEqual([['USD',0.3,0.2],['CNY',0,0],['EUR',0.000001,0.000001]]);
-	expect(spendText(costs,1,true)).toContain('USD 0.3 · CNY 0 · EUR <0.0001');
+	expect(spendText(costs,1,true)).toContain('USD 0.3 · CNY 0 · EUR <0.001');
 	expect(spendText([],0,true)).toBe('仅有订阅等价');
 	expect(spendText([],1,false)).toBe('暂无计价');
 });
@@ -65,6 +65,40 @@ test('monthly spending ignores out-of-month, future, subscription, cache and inc
 	expect(result.todayTotal).toBeNull();
 	expect(monthlyWatch([usage(now, { total: 0 })], policy, now).todayTotal).toBe(0);
 	expect(result.costs[2]).toMatchObject({ currency: 'EUR', spent: 0, daily: 0, forecast: 0, status: 'unset' });
+});
+
+test('budget outlook separates currencies and spreads the balance over today through month end', () => {
+	const watch = monthlyWatch([cost(date(1), 3), cost(now, 3), cost(date(2), 10, 'actual', 'CNY'),
+		cost(now, 5, 'estimated', 'CNY'), cost(now, 9, 'actual', 'EUR')], policy, now);
+	const [usd, cny, eur] = watch.costs.map(item => budgetOutlook(item, watch));
+	expect(usd).toMatchObject({ daysLeft: 15, allowance: 4 / 15, coverage: 10, balance: -1.6 });
+	expect(cny).toMatchObject({ allowance: 85 / 15, coverage: 85, balance: 71 });
+	expect(eur).toMatchObject({ allowance: null, coverage: null, balance: null });
+});
+
+test('incomplete or exhausted budgets never promise usable days or savings', () => {
+	const outlook = (rows: object[], at = now) => {
+		const watch = monthlyWatch(rows, policy, at);
+		return budgetOutlook(watch.costs[0], watch);
+	};
+	const unknown = { allowance: null, coverage: null, balance: null };
+	expect(outlook([])).toMatchObject(unknown);
+	expect(outlook([cost(date(1), 1), cost(now, 1), usage(now)])).toMatchObject(unknown);
+	for (const amount of [10, 11]) expect(outlook([cost(date(1), 0), cost(now, amount)])).toMatchObject(unknown);
+	expect(outlook([cost(now, 1)])).toMatchObject({ allowance: 9 / 15, coverage: null, balance: null });
+	expect(outlook([cost(date(1), 1), cost(date(1), 2)], date(1))).toMatchObject({ coverage: null, balance: null });
+	expect(outlook([cost(date(1), 0), cost(now, 0)])).toMatchObject({ allowance: 10 / 15, coverage: null, balance: null });
+	expect(outlook([cost(date(1), 2), cost(now, 1)], date(29))).toMatchObject({ daysLeft: 1, allowance: 7, coverage: null, balance: null });
+});
+
+test('insufficient forecast evidence leaves measured budget thresholds intact', () => {
+	for (const [amount,status] of [[6,'ok'],[8,'near'],[10,'reached'],[11,'over']] as const) {
+		const watch = monthlyWatch([cost(now,amount)],policy,now);
+		expect(visibleBudgetStatus(watch.costs[0],watch)).toBe(status);
+	}
+	const watch = monthlyWatch([cost(date(2),3),cost(now,3)],policy,now);
+	expect(visibleBudgetStatus(watch.costs[0],watch)).toBe('forecast');
+	expect(visibleBudgetStatus(watch.costs[0],{...watch,unpriced:1})).toBe('ok');
 });
 
 test('budget warnings distinguish threshold, exact exhaustion, overrun and month rollover', () => {

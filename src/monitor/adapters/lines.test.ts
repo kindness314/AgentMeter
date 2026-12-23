@@ -105,6 +105,46 @@ test('omp ignores a padded title before the header on initial, archived and resu
 	await expect(parse('omp',lines({type:'title'},message))).rejects.toThrow('unsupported');
 });
 
+for (const tool of ['omp','pi']) test(`${tool} compaction preserves helper usage and skips inherited boundaries`, async () => {
+	const marker = {type:'compaction',id:'a',timestamp,summary:'private',tokensBefore:999,usage};
+	const prefix = lines({...header,forkedAt:'fork'},marker,{...marker,id:'fork'},
+		{...marker,id:'prior',timestamp:'2026-01-01T00:00:00Z'},
+		{type:'model_change',modelId:'m',provider:'p'},{type:'model_usage',id:'a',timestamp,usage});
+	const text = prefix + lines({...marker,type:'branch_summary'},marker,marker,{...marker,id:'b'});
+	const {events} = await parse(tool,text);
+	expect(events.map(e=>[e.kind,e.total,e.amount])).toEqual([
+		['session',undefined,undefined],['usage',18,0.1],['compaction',undefined,undefined],['compaction',undefined,undefined],
+	]);
+	expect(events[2]).toMatchObject({session:'child',parent:'parent',origin:'child',project:'D:/中文',provider:'p',model:'m',time:Date.parse(timestamp)});
+	expect(JSON.stringify(events)).not.toContain('private');
+	expect((await parse(tool,text,Buffer.byteLength(prefix))).events).toEqual(events.slice(2));
+	const db = openHistory(':memory:');
+	try {
+		const key = {tool,instance:'local',stream:'session.jsonl',generation:1};
+		db.appendBatch(key,{from:0,to:2,events:(await parse(tool,prefix)).events});
+		for (const generation of [2,3]) db.record({...key,generation},{from:0,to:4,events},'stamp','anchor');
+		expect(db.events().filter(e=>e.kind==='compaction')).toHaveLength(2);
+		expect(db.overview(0,Date.parse(timestamp)+1).totals).toMatchObject({requests:1,total:18});
+	} finally { db.close(); }
+});
+
+test('Claude compaction imports only system boundaries and leaves approvals and errors intact', async () => {
+	const base = {sessionId:'s',timestamp};
+	const approval = {...base,type:'assistant',cwd:'work',entrypoint:'cli',message:{id:'q',usage,
+		content:[{type:'tool_use',name:'AskUserQuestion',id:'ask'}]}};
+	const boundary = {...base,type:'system',subtype:'compact_boundary',uuid:'q',content:'private',costUSD:10,
+		compactMetadata:{trigger:'auto',preTokens:100}};
+	const {events} = await parse('claude',lines(approval,boundary,boundary,{...boundary,uuid:'other',subtype:'status'},
+		{...base,type:'user',isCompactSummary:true,message:{content:'private'}},
+		{...base,type:'system',subtype:'api_error',error:{status:429}}),0,'subagents/agent-ab.jsonl.gz');
+	expect(events.map(e=>e.kind)).toEqual(['usage','waiting','compaction','waiting','error']);
+	expect(events[2]).toMatchObject({session:'s:ab',parent:'s',origin:'child',project:'work',entry:'cli',time:Date.parse(timestamp)});
+	expect(events[2].amount).toBeUndefined();
+	expect(events[2].total).toBeUndefined();
+	expect(events[4].errorClass).toBe('限流');
+	expect(JSON.stringify(events)).not.toContain('private');
+});
+
 test('omp helper usage, tool failures and error metadata stay separate', async () => {
 	const { events } = await parse('omp', lines(header, { type: 'model_usage', id: 'helper', timestamp, usage, duration: 49 },
 		{ type: 'message', timestamp, id: 'b', message: { role: 'toolResult', isError: true } },
@@ -234,18 +274,57 @@ test('Codex retains the legacy last-usage identity once across equal same-time i
 	} finally { db.close(); }
 });
 
+test('Codex compaction requires a dated rollout rewrite, even when several notices agree', async () => {
+	const {events} = await parse('codex',lines(codexHeader,
+		{timestamp,type:'event_msg',payload:{type:'context_compacted'}},
+		{timestamp,type:'event_msg',payload:{type:'item_completed',item:{type:'context_compaction'}}},
+		{timestamp,type:'response_item',payload:{type:'compaction'}},
+		{timestamp,type:'compaction'},{timestamp,type:'system',subtype:'compact_boundary'},
+		{type:'compacted',payload:{message:'private'}},{type:'compacted',timestamp:[timestamp]},counter(10,true)));
+	expect(events.map(e=>[e.kind,e.total])).toEqual([['session',undefined],['usage',10]]);
+});
+
+test('Codex compaction counts the durable rollout row once across notifications, archives and append boundaries', async () => {
+	const marker = {timestamp,type:'compacted',payload:{message:'private',replacement_history:[{content:'private'}],usage}};
+	const item = {type:'context_compaction',id:'item'};
+	const notice = (type:string) => ({timestamp,type:'event_msg',payload:{type,item}});
+	const prefix = lines(codexHeader,{type:'turn_context',payload:{model:'m',cwd:'work',model_provider:'p'}},
+		counter(10,true),notice('item_started'),marker);
+	const text = prefix + lines(notice('item_completed'),notice('context_compacted'),
+		{timestamp,type:'response_item',payload:{type:'compaction'}},marker,
+		{...marker,timestamp:Date.parse(timestamp)+1},counter(17,true));
+	const {events} = await parse('codex',text);
+	expect(events.map(e=>[e.kind,e.total])).toEqual([
+		['session',undefined],['usage',10],['compaction',undefined],['compaction',undefined],['usage',7],
+	]);
+	expect(events[2]).toMatchObject({session:'s',time:Date.parse(timestamp),project:'work',provider:'p',model:'m'});
+	expect(JSON.stringify(events)).not.toContain('private');
+	const offset = Buffer.byteLength(prefix);
+	expect((await parse('codex',text,offset)).events).toEqual(events.slice(3));
+	expect((await parse('codex',text,0,'rollout.jsonl.gz')).events).toEqual(events);
+	const dir = await mkdtemp('.tmp/desktop-lines-');
+	const input = {tool:'codex',file:`${dir}/log`,relative:'rollout.jsonl',modified:0,offset:0,size:offset};
+	try {
+		await writeFile(input.file,text);
+		const first = await read(input);
+		const second = await read({...input,offset:first.next,size:Buffer.byteLength(text)});
+		expect([...first.events,...second.events]).toEqual(events);
+	} finally { await rm(dir,{recursive:true}); }
+});
+
 test('Codex keeps fork ownership across embedded parent metadata and excludes restamped prior turns',async()=>{
 	const started=Date.parse(timestamp)/1000;
 	const fork={type:'session_meta',timestamp,payload:{id:'child',forked_from_id:'parent',cwd:'child-project'}};
 	const parent={type:'session_meta',timestamp,payload:{id:'parent',cwd:'old-project'}};
 	const turn=(seconds:number)=>({type:'event_msg',timestamp,payload:{type:'task_started',started_at:seconds}});
 	const usage=(total:number)=>({type:'event_msg',timestamp,payload:{type:'token_count',info:{total_token_usage:{total_tokens:total}}}});
-	const prefix=lines(fork,parent,turn(started-60),usage(100));
-	const data=prefix+lines(turn(started),usage(107));
+	const marker={timestamp,type:'compacted',payload:{message:'private'}};
+	const prefix=lines(fork,parent,marker,turn(started-60),marker,usage(100));
+	const data=prefix+lines(turn(started),marker,usage(107));
 	for(const offset of [0,Buffer.byteLength(prefix)]) {
 		const {events}=await parse('codex',data,offset);
 		expect(events.map(e=>[e.session,e.kind,e.total])).toEqual([
-			...offset?[]:[['child','session',undefined]],['child','active',undefined],['child','usage',7]]);
+			...offset?[]:[['child','session',undefined]],['child','active',undefined],['child','compaction',undefined],['child','usage',7]]);
 		expect(events.at(-1)?.project).toBe('child-project');
 	}
 });

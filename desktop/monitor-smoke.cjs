@@ -51,8 +51,8 @@ async function run() {
 	await shown(/2 \/ 3/);
 	assert.equal(desktop.win.isVisible(), true);
 	console.log("Restored", await evaluate('document.querySelector("#coverage").textContent'));
-	assert.deepEqual(await evaluate('Array.from(document.querySelectorAll("#live dd span[title]"), n => [n.textContent, n.title])'),
-		[['12.01K','12,012'],['2.4K','2,402.4'],['12.01K','12,012'],['12.01K','12,012']]);
+	assert.deepEqual(await evaluate('Array.from(document.querySelectorAll("#live span[title]"), n => [n.textContent, n.title])'),
+		[['12K','12,012'],['12K','12,012'],['12K','12,012'],['2.4K','2,402.4']]);
 	const capture = async name => {
 		await evaluate('new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve(true))))');
 		fs.writeFileSync(path.resolve(__dirname,`../.tmp/monitor-${name}.png`),(await desktop.win.webContents.capturePage()).toPNG());
@@ -63,9 +63,9 @@ async function run() {
 		return [chart.querySelector('.flow-summary strong').textContent,chart.querySelector('.flow-summary [title]').title,
 			chart.querySelector('.flow-details p').textContent,chart.querySelector('.flow-slot').title];
 	})`);
-	assert.equal(flow[0], 'Token 峰值 12.02K');
+	assert.equal(flow[0], 'Token 峰值 12K');
 	assert.equal(flow[1], '12,019');
-	assert.match(flow[2], /已知 Token 12\.02K/);
+	assert.match(flow[2], /已知 Token 12K/);
 	assert.match(flow[3], /Token 12,019/);
 	desktop.menu.items.find(item=>item.label==='数据源与备份').click();
 	await shown(/数据源健康/);
@@ -135,6 +135,34 @@ async function run() {
 			console.log('Automatic generation before opening reports and archived JSON export verified');
 		}
 	}
+	const theme = () => evaluate('document.querySelector("#themes :checked").value');
+	assert.equal(await theme(),'system');
+	const hudTheme = () => evaluate('document.querySelector("#hud-themes :checked").value');
+	assert.equal(await hudTheme(),'panel');
+	assert.equal(await evaluate(`window.monitor.setTheme('panel','theme')`),false);
+	assert.equal(await evaluate(`window.monitor.setTheme('sky','hudMode')`),false);
+	assert.equal(await evaluate(`window.monitor.setTheme('__proto__')`),false);
+	await click('#themes input[value="iris"]');
+	const activeColor = `document.documentElement.style.getPropertyValue('--seed')`;
+	const iris = await evaluate(`document.querySelector('#themes input[value="iris"]').style.getPropertyValue('--seed')`);
+	const floating = BrowserWindow.getAllWindows().find(win=>win !== desktop.win);
+	for (let i=0;i<40 && await floating.webContents.executeJavaScript(activeColor) !== iris;i++) await delay(50);
+	assert.ok(iris && await evaluate(activeColor) === iris && await floating.webContents.executeJavaScript(activeColor) === iris);
+	assert.equal(await theme(),'iris');
+	const blocked = path.join(data,'desktop.json.new');
+	fs.mkdirSync(blocked);
+	try {
+		await click('#hud-themes input[value="mint"]');
+		await shown(/配色未能保存/);
+		assert.equal(await hudTheme(),'panel');
+		assert.equal(await floating.webContents.executeJavaScript(activeColor),iris);
+	} finally { fs.rmdirSync(blocked); }
+	await click('#hud-themes input[value="sky"]');
+	const sky = await evaluate(`document.querySelector('#hud-themes input[value="sky"]').style.getPropertyValue('--seed')`);
+	for (let i=0;i<40 && await floating.webContents.executeJavaScript(activeColor) !== sky;i++) await delay(50);
+	assert.equal(await floating.webContents.executeJavaScript(activeColor),sky);
+	assert.doesNotMatch(await evaluate('document.querySelector("#notice").textContent'),/配色未能保存/);
+	assert.equal(await evaluate(activeColor),iris);
 	await toggle('#sources button');
 	await shown(/已完成来源复查/);
 	await shown(/强制复查/);
@@ -189,7 +217,7 @@ async function run() {
 	let background = backgrounds[0];
 	assert.equal(await evaluate('document.querySelector("#toggle-hud").getAttribute("aria-checked")'), 'true');
 	const hud = await surface('standard');
-	assert.match(await hud.webContents.executeJavaScript('document.querySelector("#rate").title'), /2,402\.4 Token\/分\n近5分 12,012\n近1小时 12,012/);
+	assert.match(await hud.webContents.executeJavaScript('document.querySelector("#rate").title'), /2,402\.4 Token\/分\n近5分 12,012 Token\n近1小时 12,012 Token/);
 	assert.equal(await hud.webContents.executeJavaScript(`document.querySelector('#health').hidden && document.querySelector('#handle').dataset.locked==='true' && document.querySelector('#rate').innerText.includes('输出/秒')`),true);
 	await evaluate(`window.monitor.configureLayout({...${JSON.stringify(custom)},metrics:['total','health','rate','alerts','budget','tools'],fontSize:13,opacity:100,locked:false})`);
 	assert.equal(screen.getDisplayMatching(hud.getBounds()).id,target.id);
@@ -240,17 +268,17 @@ async function run() {
 			assert.equal((await evaluate('window.monitor.layout()')).mode,3);
 			assert.ok(height < 50 && width < 260);
 			assert.equal(await hud.webContents.executeJavaScript('surface.read().then(r=>r.glass)'),null);
-			assert.match(await hud.webContents.executeJavaScript('document.body.innerText'), /12\.01K Token/);
+			assert.match(await hud.webContents.executeJavaScript('document.body.innerText'), /12K Token/);
 			assert.match(await hud.webContents.executeJavaScript('document.querySelector("#strip").title'), /12,012/);
 			assert.equal(await hud.webContents.executeJavaScript('document.querySelector("#strip").scrollWidth <= document.querySelector("#strip").clientWidth'),true);
 			fs.writeFileSync(path.resolve(__dirname,'../.tmp/monitor-strip.png'),(await hud.webContents.capturePage()).toPNG());
 			await evaluate(`window.monitor.configureLayout({...${JSON.stringify(custom)},mode:3,fontSize:16})`);
 			const stripText = () => hud.webContents.executeJavaScript('document.querySelector("#strip").textContent');
-			for (let i=0;i<40 && !(await stripText()).includes('Token/秒');i++) await delay(50);
-			assert.match(await stripText(), /— Token\/秒/);
+			for (let i=0;i<40 && !(await stripText()).includes('暂无输出记录');i++) await delay(50);
+			assert.match(await stripText(), /暂无输出记录/);
 			assert.match(await hud.webContents.executeJavaScript('document.querySelector("#strip").title'), /2,402\.4 Token\/分/);
 			assert.equal(await hud.webContents.executeJavaScript(`document.querySelector('#handle').dataset.locked==='true' && document.body.scrollWidth <= innerWidth`),true);
-			for (const [metric,expected] of [['health',/运行中 0/],['tools',/Codex 12\.01K/],['alerts',/提醒|实时数据/],['budget',/本月|预算|计价/]]) {
+			for (const [metric,expected] of [['health',/运行中 0/],['tools',/Codex 12K/],['alerts',/提醒|实时数据/],['budget',/本月|预算|计价/]]) {
 				await evaluate(`window.monitor.configureLayout({...${JSON.stringify(custom)},mode:3,metrics:['${metric}']})`);
 				for (let i=0;i<40 && !expected.test(await stripText());i++) await delay(50);
 				assert.match(await stripText(),expected);
@@ -260,7 +288,7 @@ async function run() {
 	}
 	fs.writeFileSync(path.resolve(__dirname,'../.tmp/monitor-hud.png'),(await hud.webContents.capturePage()).toPNG());
 	console.log('Native glass bright/dark response, four modes and single-line metric selection verified');
-	assert.match(await hud.webContents.executeJavaScript('document.body.innerText'), /12\.01K Token/);
+	assert.match(await hud.webContents.executeJavaScript('document.body.innerText'), /12K Token/);
 	await hud.webContents.executeJavaScript('document.querySelector("#dock").click()');
 	const docked = () => hud.webContents.executeJavaScript('!document.querySelector("#restore").hidden && document.querySelector("main").hidden');
 	for (let i = 0; i < 30 && !await docked(); i++) await delay(50);
@@ -292,6 +320,12 @@ async function run() {
 	desktop.win.close();
 	desktop.tray.emit("click");
 	const quick = await surface('quick');
+	assert.equal(await quick.webContents.executeJavaScript(activeColor),iris);
+	const palette = `['--chart','--cost'].map(name=>getComputedStyle(document.documentElement).getPropertyValue(name))`;
+	const preview = await evaluate(`['--chart','--cost'].map(name=>getComputedStyle(document.querySelector('#themes :checked')).getPropertyValue(name))`);
+	assert.ok(preview.every(Boolean) && preview[0] !== preview[1]);
+	for (const win of [desktop.win,quick]) assert.deepEqual(await win.webContents.executeJavaScript(palette),preview);
+	assert.deepEqual(await hud.webContents.executeJavaScript(palette),await evaluate(`['--chart','--cost'].map(name=>getComputedStyle(document.querySelector('#hud-themes :checked')).getPropertyValue(name))`));
 	if (secondaryOnly) assert.equal(screen.getDisplayMatching(quick.getBounds()).id,target.id);
 	await quick.webContents.executeJavaScript('document.querySelector("#unit").click()');
 	assert.match(await quick.webContents.executeJavaScript('document.body.innerText'), /100%/);
@@ -304,7 +338,10 @@ async function run() {
 		assert.ok(hud.isVisible() && !hud.isMinimized() && quick.isVisible() && !quick.isMinimized());
 		assert.ok(quick.isFocused());
 		const [hudTotal, detail] = await Promise.all([
-			hud.webContents.executeJavaScript('!document.querySelector("main").hidden && document.querySelector("#total").offsetWidth > 0 && document.querySelector("#total").innerText'),
+			hud.webContents.executeJavaScript(`(() => {
+				const total = document.querySelector('#total');
+				return !document.querySelector('main').hidden && total.offsetWidth > 0 && total.innerText === '12K Token' && total.title;
+			})()`),
 			quick.webContents.executeJavaScript(`({
 				visible: document.hasFocus() && !document.querySelector('#back').hidden && document.querySelector('#back').offsetWidth > 0,
 				focus: document.activeElement.id,
@@ -317,16 +354,16 @@ async function run() {
 		assert.equal(detail.focus, 'back');
 		assert.equal(detail.tool, 'Codex');
 		assert.equal(detail.share, '100%');
-		return [hudTotal, detail.tokens];
+		return [hudTotal && hudTotal.match(/今日已知 Token ([\d,]+)/)?.[1], detail.tokens];
 	}
-	assert.deepEqual(await visibleTotals(), ['12.01K Token', '12,012']);
+	assert.deepEqual(await visibleTotals(), ['12,012', '12,012']);
 	fs.appendFileSync(path.join(source, 'rows'), '7\n');
 	let totals = await visibleTotals();
-	while ((totals[0] !== '12.02K Token' || totals[1] !== '12,019') && performance.now() < pollDeadline) {
+	while ((totals[0] !== '12,019' || totals[1] !== '12,019') && performance.now() < pollDeadline) {
 		await delay(50);
 		totals = await visibleTotals();
 	}
-	assert.deepEqual(totals, ['12.02K Token', '12,019']);
+	assert.deepEqual(totals, ['12,019', '12,019']);
 	assert.ok(performance.now() < pollDeadline, 'Both surfaces must update before the first three-second poll');
 	console.log('Live HUD and focused tray detail updated with main window hidden');
 	await quick.webContents.executeJavaScript('document.querySelector("#all").click()');
@@ -366,9 +403,12 @@ async function run() {
 	desktop = await startDesktop(data);
 	await shown(/无可用来源/);
 	await shown(/3 \/ 4/);
-	assert.equal(await evaluate('document.querySelector("#total").textContent'), '12.02K');
+	assert.equal(await evaluate('document.querySelector("#total [title]").title'), '12,019');
 	assert.notEqual(await evaluate('localStorage.getItem("monitorPeriod")'),'yesterday');
 	assert.ok(await evaluate('window.monitor.backups().then(result=>result.items.some(b=>b.kind==="restore" && b.count===4))'));
+	assert.equal(await theme(),'iris');
+	assert.equal(await hudTheme(),'sky');
+	assert.equal(await evaluate(activeColor),iris);
 	console.log("Reopened", await evaluate('document.querySelector("#coverage").textContent'));
 	fs.writeFileSync(path.resolve(__dirname, "../.tmp/monitor.png"), (await desktop.win.webContents.capturePage()).toPNG());
 	const stopped = evaluate(`new Promise(resolve => window.monitor.onChange(async () => {
@@ -381,7 +421,7 @@ async function run() {
 	await shown(/最后更新.*\d\d:\d\d/);
 	await click('[data-tab="sessions"]');
 	await click('[data-tab="overview"]');
-	assert.equal(await evaluate('document.querySelector("#total").textContent'), '12.02K');
+	assert.equal(await evaluate('document.querySelector("#total [title]").title'), '12,019');
 	await click('.periods [data-period="yesterday"]');
 	await shown(/未缓存/);
 	assert.equal(await evaluate('document.querySelector("#content").getAttribute("aria-busy")'), 'false');

@@ -108,11 +108,23 @@ test("DSH lineage alone does not make a conversation a subagent", async () => {
 	}
 });
 
+test('DSH records owned summaries without usage once, ignoring the lock, tool pruning and inherited summaries', async () => {
+	const header = {type:'session',id:'child',parentSession:'parent',origin:'subagent',version:4,createdAt:modified,isSeeded:true};
+	const summary = (seq:number) => ({seq,type:'compaction/summary',time:modified+seq,
+		data:{provider:'p',model:'m',summary:'PRIVATE',rawOutput:'PRIVATE',shadowedTokenCount:900}});
+	const rows = await collect('dsh','p/child/session.v4.jsonl',lines(header,summary(0),
+		{seq:1,type:'session/end-seed',data:{inherited:true}}, {seq:2,type:'compaction/start',data:{}},
+		summary(3), summary(3), {seq:4,type:'compaction/end',data:{}}, {seq:5,type:'compaction/prune',data:{}}));
+	expect(rows.slice(1)).toEqual([{kind:'compaction',id:'compaction:3',session:'child',parent:'parent',origin:'child',
+		entry:'CLI',time:modified+3,provider:'p',model:'m'}]);
+});
+
 test('DSH compaction is a separate request when an ordinary attempt fails on the same step', async () => {
 	const event = (seq:number,type:string,stream:unknown[]=[]) => ({seq,type,time:modified+seq,
 		data:{turn:1,step:2,usage:{inputTokens:3,outputTokens:2},stream}});
 	const events = await collect('dsh','p/s/session.v4.jsonl',lines({type:'session',id:'s',version:4,createdAt:modified},
 		event(1,'assistant/attempt',[{type:'chunk',chunk:{type:'finish',reason:{kind:'error'}}}]),event(2,'compaction/summary')));
+	expect(events.filter(e=>e.kind==='compaction')).toMatchObject([{id:'compaction:2',time:modified+2}]);
 	const db = openHistory(':memory:');
 	const key = {tool:'dsh',instance:'local',stream:'session.v4.jsonl',generation:1};
 	try {
@@ -130,11 +142,13 @@ test("DSH v0 keeps own calls across empty seed markers and settles each stream a
 		{type:"text-chunks",firstSeq:4,data:{}},chunk(8,5),event(9,"assistant/message",{usage:{inputTokens:5,outputTokens:2}}),
 		event(10,"session/end-seed"),event(11,"compaction/summary",{usage:{inputTokens:1,outputTokens:1}}));
 	const rows = await collect("dsh","p/session.jsonl.zstd",Bun.zstdCompressSync(lines(header)+body));
-	expect(rows.slice(1).map(e=>[e.id,e.total])).toEqual([["usage:0",3],["usage:9",7],["usage:11",2]]);
+	expect(rows.filter(e=>e.kind==='usage').map(e=>[e.id,e.total])).toEqual([["usage:0",3],["usage:9",7],["usage:11",2]]);
+	expect(rows.filter(e=>e.kind==='compaction')).toMatchObject([{id:'compaction:11'}]);
 	for (const version of [0,1]) {
 		const file = version ? "p/session.v1.jsonl" : "p/session.jsonl";
 		const own = await collect("dsh",file,lines({...header,version,seedLength:8})+body);
-		expect(own.slice(1).map(e=>[e.id,e.total,e.attempt])).toEqual([["usage:9",7,1],["usage:11",2,1]]);
+		expect(own.filter(e=>e.kind==='usage').map(e=>[e.id,e.total,e.attempt])).toEqual([["usage:9",7,1],["usage:11",2,1]]);
+		expect(own.filter(e=>e.kind==='compaction')).toMatchObject([{id:'compaction:11'}]);
 		await expect(collect("dsh",file,lines({...header,version,seedLength:-1})+body)).rejects.toThrow("malformed");
 	}
 });

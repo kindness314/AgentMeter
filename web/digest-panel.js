@@ -1,17 +1,18 @@
 import { button, display, el, list, options, time } from './monitor-panel.js';
 import { tokenValue } from './token-format.js';
+import { shortAmount } from './amount.js';
 
 const kinds = {day:'日报', week:'周报', month:'月报'};
-const fmt = value => value == null ? '—' : value.toLocaleString('zh-CN');
 const date = ms => {
 	const d = new Date(ms);
 	return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
 };
 const span = r => r.kind === 'day' ? date(r.from) : `${date(r.from)} 至 ${date(r.to-1)}`;
-const money = stats => stats.costs.map(c => `${display('amountType',c.amountType)} ${c.currency} ${c.amount}`).join(' / ') || '—';
+const costLabel = c => `${display('amountType',c.amountType)} ${c.currency}`;
+const money = stats => stats.costs.map(c => `${costLabel(c)} ${c.amount}`).join(' / ') || '—';
 const fields = ['工具','已知 Token','已知条数','用量条数','请求','请求错误','未计价','分币种金额'];
 const tool = row => row.tool === 'unknown' ? '未知' : display('tool',row.tool);
-const values = (row, total = row.total ?? '—') => [total, row.known, row.count, row.requests, row.errorCount, row.unpriced, money(row)];
+const values = row => [row.total ?? '—', row.known, row.count, row.requests, row.errorCount, row.unpriced, money(row)];
 
 // The archive contains only fixed tool identifiers, validated currencies and aggregate counts.
 export function digestText(data, format) {
@@ -27,20 +28,42 @@ export function digestText(data, format) {
 		'只合计已知用量，— 表示无样本。订阅等价单列。', '',line(fields),line(fields.map(() => '---')),...rows.map(line)].join('\n');
 }
 
+function count(n) {
+	const node = tokenValue(n);
+	node.className = 'numeric';
+	return node;
+}
+function amounts(stats) {
+	const result = el('span');
+	if (!stats.costs.length) result.append('—');
+	for (const c of stats.costs) {
+		if (result.firstChild) result.append(' / ');
+		const label = costLabel(c);
+		const amount = el('span','numeric',`${label} ${shortAmount(c.amount)}`);
+		amount.title = `${label} ${c.amount}`;
+		amount.setAttribute('aria-label',amount.title);
+		result.append(amount);
+	}
+	return result;
+}
+
 function preview(data) {
 	const summary = el('dl','metrics');
-	const total = el('dd','',tokenValue(data.total));
+	const total = el('dd','',count(data.total));
 	total.id = 'digest-total';
 	summary.append(el('div','',el('dt','','已知 Token'),total));
-	for (const [key,value] of [['已知 / 用量',`${fmt(data.known)} / ${fmt(data.count)}`],['请求',fmt(data.requests)],
-		['请求错误',fmt(data.errorCount)],['未计价',fmt(data.unpriced)],['工具数',fmt(data.tools.length)]]) {
+	const coverage = el('span','',count(data.known),' / ',count(data.count));
+	for (const [key,value] of [['总量已知 / 用量记录',coverage],['请求尝试',count(data.requests)],
+		['请求错误',count(data.errorCount)],['未计价记录',count(data.unpriced)],['工具数',count(data.tools.length)]]) {
 		summary.append(el('div','',el('dt','',key),el('dd','',value)));
 	}
-	return el('section','',summary,el('p','',`分币种金额　${money(data)}`),
-		el('p','muted',`生成于 ${time(data.generatedAt)} · 只合计已知用量，— 表示无样本。订阅等价单列。`),
+	const headers = ['工具','已知 Token','总量已知','用量记录','请求尝试','请求错误','未计价记录','分币种金额'];
+	return el('section','',summary,el('p','', '分币种金额　',amounts(data)),
+		el('p','muted',`生成于 ${time(data.generatedAt)} · 只合计已知用量，— 表示无样本。订阅等价单列。悬停可查看精确值。`),
 		el('div','heading',el('h2','','工具明细')),
-		data.tools.length ? list('自动报告工具明细',fields,data.tools,row => [tool(row), ...values(row,tokenValue(row.total)).map(n =>
-			el('span','numeric',typeof n === 'number' ? fmt(n) : n))]) : el('p','muted','该周期没有用量或请求错误记录。'));
+		data.tools.length ? list('自动报告工具明细',headers,data.tools,row => [tool(row), count(row.total), count(row.known),
+			count(row.count), count(row.requests), count(row.errorCount), count(row.unpriced), amounts(row)]) :
+			el('p','muted','该周期没有用量或请求错误记录。'));
 }
 
 // Remember explicit choices for this window. Unpinned periods follow the newest archive.

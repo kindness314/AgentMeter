@@ -38,10 +38,10 @@ function affected(directories: Set<string>, changes: Changes) {
 }
 
 const capabilities: Record<string, string[]> = {
-	omp: ["会话", "用量", "模型", "费用", "错误"], pi: ["会话", "用量", "模型", "费用", "错误"],
-	codex: ["会话", "用量", "缓存", "模型"], claude: ["会话", "用量", "缓存", "模型", "部分版本费用估算"],
+	omp: ["会话", "用量", "模型", "费用", "错误", "上下文压缩"], pi: ["会话", "用量", "模型", "费用", "错误", "上下文压缩"],
+	codex: ["会话", "用量", "缓存", "模型", "上下文压缩"], claude: ["会话", "用量", "缓存", "模型", "部分版本费用估算", "上下文压缩"],
 	gemini: ["会话", "用量", "模型"], cursor: ["会话线索"], antigravity: ["会话元数据", "部分版本用量"],
-	opencode: ["会话", "用量", "模型", "费用"], dsh: ["会话", "用量", "模型"],
+	opencode: ["会话", "用量", "模型", "费用", "上下文压缩"], dsh: ["会话", "用量", "模型", "上下文压缩"],
 };
 
 export function startMonitor(path: string, catalog: Catalog, onImport?: () => void, onChange?: () => void, listen?: WatchDirectory, connection?: ReturnType<typeof openHistory>) {

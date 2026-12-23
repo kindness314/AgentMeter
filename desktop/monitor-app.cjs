@@ -29,6 +29,41 @@ function startupGuard(fail, clock) {
 	};
 }
 
+// Bound the wait from the first change, even when a key is held down.
+function themeBatch(settings, save, publish) {
+	let pending;
+	function flush() {
+		if (!pending) return true;
+		const {timer, next, resolve} = pending;
+		clearTimeout(timer);
+		pending = undefined;
+		const {theme, hudTheme} = settings;
+		if (next.theme !== theme || next.hudTheme !== hudTheme) {
+			Object.assign(settings, next);
+			try { save(); }
+			catch {
+				settings.theme = theme;
+				settings.hudTheme = hudTheme;
+				resolve(false);
+				return false;
+			}
+			publish(theme, hudTheme);
+		}
+		resolve(true);
+		return true;
+	}
+	return {flush, set(field, key) {
+		if (!pending) {
+			if (settings[field] === key) return true;
+			pending = Promise.withResolvers();
+			pending.next = {theme: settings.theme, hudTheme: settings.hudTheme};
+			pending.timer = setTimeout(flush, 8);
+		}
+		pending.next[field] = key;
+		return pending.promise;
+	}};
+}
+
 function serialPreferences(save) {
 	let confirmed, queued, tail = Promise.resolve();
 	return (text, group) => {
@@ -169,7 +204,7 @@ function trayImage(nativeImage) {
 }
 
 async function startDesktop(directory, command = file => [worker, file, '--desktop-watch'], enhanced = false) {
-	const { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, net, Tray } = require("electron");
+	const { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, net, systemPreferences, Tray } = require("electron");
 	const botHeartToken = process.env.OMP_SEE_BOTHEART_TOKEN;
 	delete process.env.OMP_SEE_BOTHEART_TOKEN;
 	let tray, win, lifetime, surfaces, botHeart;
@@ -193,16 +228,49 @@ async function startDesktop(directory, command = file => [worker, file, '--deskt
 	const settingsPath = path.join(directory, "desktop.json");
 	const preferences = path.join(directory, 'renderer.json');
 	const restored = path.join(directory, 'renderer.restore.json');
-	const settings = { hud: true, quick: false };
+	const settings = { hud: true, quick: false, theme: 'system', hudTheme: 'panel' };
+	const themes = {
+		system: ['跟随系统'],
+		mint: ['薄荷', '#8de1bf', '#3ba7eb', '#ffb497'],
+		sky: ['晴蓝', '#66b5ff', '#9582fa', '#63e7c5'],
+		iris: ['鸢尾', '#aa92ff', '#e584ba', '#70dbe7'],
+		rose: ['玫瑰', '#fc86ad', '#e99963', '#bda2ff'],
+		apricot: ['杏橙', '#ff974f', '#45bdac', '#a5caff'],
+		lemon: ['柠黄', '#e9cf48', '#94c759', '#75daeb'],
+	};
+	const validTheme = key => typeof key === 'string' && Object.hasOwn(themes,key);
+	const floatingTheme = (theme,hudTheme) => hudTheme === 'panel' ? theme : hudTheme;
+	function accent(quick) {
+		const key = quick ? settings.theme : floatingTheme(settings.theme,settings.hudTheme);
+		const [,seed,secondary,tertiary] = themes[key];
+		return {key, seed, secondary, tertiary};
+	}
+	function sendTheme() {
+		win.webContents.send('monitor:theme', settings.theme, themes, settings.hudTheme);
+	}
+	function accentChanged(_, rgba) {
+		const seed = '#' + rgba.slice(0,6);
+		if (themes.system[1] === seed) return;
+		themes.system[1] = seed;
+		win.webContents.send('monitor:accent', seed);
+		surfaces.refreshAccent(settings.theme === 'system', floatingTheme(settings.theme,settings.hudTheme) === 'system');
+	}
 	let requireConsent;
 	function sync(kind, text) {
 		if (enhanced) connection.write(settingsFrame(kind,text));
 	}
 	function save() {
-		writeFileSync(settingsPath + ".new", JSON.stringify(settings));
+		const text = JSON.stringify(settings);
+		writeFileSync(settingsPath + ".new", text);
 		renameSync(settingsPath + ".new", settingsPath);
-		sync('desktop', JSON.stringify(settings));
+		sync('desktop', text);
 	}
+	const themeWrites = themeBatch(settings, save, (theme,hudTheme) => {
+		if (stopping) return;
+		sendTheme();
+		surfaces.refreshAccent(theme !== settings.theme,
+			floatingTheme(theme,hudTheme) !== floatingTheme(settings.theme,settings.hudTheme));
+	});
 	async function snapshot() {
 		return { ...await connection.request('dashboard'), hud: settings.hud, quick: settings.quick };
 	}
@@ -225,6 +293,8 @@ async function startDesktop(directory, command = file => [worker, file, '--deskt
 	let stopping = false;
 	async function cleanup() {
 		stopping = true;
+		themeWrites.flush();
+		systemPreferences.off('accent-color-changed', accentChanged);
 		botHeart?.close();
 		botHeart?.closeAllConnections();
 		surfaces?.destroy();
@@ -281,7 +351,10 @@ async function startDesktop(directory, command = file => [worker, file, '--deskt
 			if (end && !win.isDestroyed()) win.webContents.send('monitor:page', id, count, null);
 			return end && {append:end.append, cursor:end.cursor};
 		}
-		surfaces = createSurfaces({ register, snapshot: () => connection.request('today'),
+		themes.system[1] = '#' + systemPreferences.getAccentColor().slice(0,6);
+		if (!validTheme(settings.theme)) settings.theme = 'system';
+		if (!validTheme(settings.hudTheme)) settings.hudTheme = 'panel';
+		surfaces = createSurfaces({ register, accent, snapshot: () => connection.request('today'),
 			charges: (period, receive) => connection.request('charges', period, receive), settings, save, testDisplay, open(tool) {
 			lifetime.show();
 			win.webContents.send("monitor:filter", tool);
@@ -296,6 +369,14 @@ async function startDesktop(directory, command = file => [worker, file, '--deskt
 			} else console.warn('BotHeart 接口端口无效');
 		}
 		handle("snapshot", snapshot);
+		handle('theme', (key, field) => {
+			if (field !== 'theme' && field !== 'hudTheme') return false;
+			if (!validTheme(key) && !(field === 'hudTheme' && key === 'panel')) return false;
+			return !stopping && themeWrites.set(field,key);
+		});
+		systemPreferences.on('accent-color-changed', accentChanged);
+		win.webContents.on('did-finish-load', sendTheme);
+		sendTheme();
 		let catalog, downloading;
 		try { catalog = readCatalog(directory); } catch { catalog = false; }
 		if (enhanced && catalog) sync('prices', JSON.stringify(catalog));
@@ -336,7 +417,7 @@ async function startDesktop(directory, command = file => [worker, file, '--deskt
 		});
 		handle('digests', () => connection.request('digests'));
 		handle('backups', () => connection.request('backups'));
-		handle('backup', () => connection.request('backup'));
+		handle('backup', () => themeWrites.flush() && connection.request('backup'));
 		handle('chooseBackupCopy', async () => {
 			const selected = await dialog.showOpenDialog(win,{title:'选择加密副本所在目录',properties:['openDirectory','dontAddToRecent']});
 			if (selected.canceled || !selected.filePaths.length) return null;
@@ -396,4 +477,4 @@ async function startDesktop(directory, command = file => [worker, file, '--deskt
 		throw error;
 	}
 }
-module.exports = { startDesktop, startupGuard, serialPreferences, acceptsFrame };
+module.exports = { startDesktop, startupGuard, serialPreferences, themeBatch, acceptsFrame };

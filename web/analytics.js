@@ -17,11 +17,15 @@ export const fieldLabels = {
 		cursor: 'Cursor', antigravity: 'Antigravity', pi: 'Pi', dsh: 'dsh',
 	},
 	status: statuses, origin: sessionType, sessionType,
-	kind: { ...statuses, usage: '用量', session: '会话记录', error: '请求错误', tool: '工具调用', tool_error: '工具错误' },
+	kind: { ...statuses, usage: '用量', session: '会话记录', compaction: '上下文压缩', error: '请求错误', tool: '工具调用', tool_error: '工具错误' },
 	errorClass: { rate_limit: '限流', quota: '配额', auth: '认证', network: '网络', context: '上下文', model: '模型', service: '服务', tool: '工具', interrupted: '中断', unknown: '未知' },
 	amountType: { actual: '实际金额', estimated: '来源估算', subscription: '订阅等价', local: '本地估算' },
 	entry: { terminal: '终端', ide: 'IDE', desktop: '桌面应用', cli: '命令行' },
 };
+const errorCodes = new Map(Object.entries(fieldLabels.errorClass).map(([code,label])=>[label,code]));
+export function errorCode(value) {
+	return errorCodes.get(value) ?? (value || 'unknown');
+}
 // The raw value remains searchable. Resolve display names once per query, not once per event.
 const searchLabels = Object.entries(fieldLabels).flatMap(([field, names]) =>
 	Object.entries(names).map(([value, name]) => ({ index: textFields.indexOf(field), value, label: name.toLowerCase() }))
@@ -96,7 +100,7 @@ export function comparisonPeriod(from, to, compare, preset) {
 	return { from: a.getTime(), to: from };
 }
 
-function dateLabel(d, bucket) {
+export function dateLabel(d, bucket) {
 	if (bucket === 'week') d.setDate(d.getDate() - (d.getDay() + 6) % 7);
 	const pad = n => String(n).padStart(2, '0');
 	const month = `${d.getFullYear()}-${pad(d.getMonth() + 1)}`;
@@ -314,10 +318,12 @@ function sessionFor(histories, row, last) {
 function fieldValue(row, session, name) {
 	if (name === 'status' || name === 'sessionType') return session[name];
 	const value = row[name];
+	if (name === 'errorClass' && value) return errorCode(value);
 	return value == null && (name === 'project' || name === 'parent') ? session[name] : value;
 }
 function field(row, session, name) {
 	if (name === 'pricing') return pricingStatus(row);
+	if (name === 'errorClass') return errorCode(row.errorClass);
 	const value = fieldValue(row, session, name);
 	return value == null || value === '' ? unknown : String(value);
 }
@@ -708,6 +714,24 @@ function activityCollector() {
 	};
 }
 
+// A diagnostic reference needs the same inherited metadata and filters, without
+// building costs, trend buckets or a second dashboard for the earlier period.
+export function diagnosticSample(rows, { filters, search }, from, to) {
+	if (from >= to) return { events:[], sessions:[] };
+	const { candidates, histories } = indexPeriod(rows, from, to);
+	const criteria = Object.entries(filters), matches = search && searchMatcher(search.toLowerCase());
+	const sessions = new Set();
+	let session, kept = 0;
+	for (const row of candidates) {
+		session = sessionFor(histories,row,session);
+		if ((criteria.length && criteria.some(([key,value]) => field(row,session,key) !== value)) || (matches && !matches(row,session))) continue;
+		sessions.add(session);
+		candidates[kept++] = row;
+	}
+	candidates.length = kept;
+	return { events:candidates, sessions:[...sessions] };
+}
+
 function select(index, options, mode, visit) {
 	const activity = mode === 'activity' ? activityCollector() : null;
 	const totalsOnly = mode === 'totals' || !!activity || !!visit, detail = mode === 'detail';
@@ -1023,6 +1047,7 @@ function queryHistory(rows, options, mode) {
 	}
 	const metadata = { from, to, currentWindow, timeZone: zone, filters: Object.fromEntries(Object.entries(filters).filter(([k, v]) => dimensions.has(k) && v)),
 		groupBy: dimensions.has(groupBy) ? groupBy : 'tool', bucket, compare, comparisonRange, search: search.trim() };
+	if (metadata.filters.errorClass) metadata.filters.errorClass = errorCode(metadata.filters.errorClass);
 	const history = Array.isArray(rows) ? prepareHistory(rows) : rows;
 	const result = history.query(metadata, mode);
 	result.metadata = metadata;
@@ -1075,29 +1100,31 @@ export function report(result, format, modelRows = []) {
 	const info = [['区间', span(scope)], ['时区', zone], ['筛选', JSON.stringify(scope.filters)], ['搜索', scope.search],
 		['分组', scope.groupBy], ['粒度', scope.bucket], ['说明', scope.missing]];
 	if (scope.comparisonRange) info.push([scope.compare === 'year' ? '同比' : '环比', span(scope.comparisonRange)]);
-	const header = ['统计项', '名称', ...Object.values(columns)];
-	const keys = Object.keys(columns);
-	const cacheKeys = totals.cacheCosts.length || comparison?.cacheCosts.length ? Object.keys(cacheColumns) : [];
-	if (cacheKeys.length) {
-		header.push(...Object.values(cacheColumns));
+	const hasCacheCosts = totals.cacheCosts.length || comparison?.cacheCosts.length;
+	if (hasCacheCosts) {
 		info.push(['缓存费用', '按本地单价对同一批记录估算，含输出费用。净节省等于读取节省减去写入差额，负数表示多花费。']);
 	}
-	const data = [];
 	const types = { actual: '实际', estimated: '估算', subscription: '订阅等价', local: '本地估算' };
 	function value(stats, key) {
 		if (key === 'costs') return stats.costs.map(c => `${types[c.amountType]} ${c.currency} ${c.amount}`).join(' / ') || unknown;
 		return stats[key] ?? unknown;
 	}
-	function append(label, stats) {
-		const line = [label, stats.key ?? '全部', ...keys.map(k => value(stats, k))];
-		for (const key of cacheKeys) line.push(stats.cacheCosts.map(c => `${c.currency} ${c[key] ?? unknown}`).join(' / ') || unknown);
-		data.push(line);
+	function eachStats(visit) {
+		visit('合计', totals);
+		if (comparison) visit('对比', comparison);
+		for (const group of groups) visit('分组', group);
+		for (const point of trend) visit('趋势', point);
 	}
-	append('合计', totals);
-	if (comparison) append('对比', comparison);
-	for (const group of groups) append('分组', group);
-	for (const point of trend) append('趋势', point);
 	if (format === 'csv') {
+		const keys = Object.keys(columns);
+		const cacheKeys = hasCacheCosts ? Object.keys(cacheColumns) : [];
+		const header = ['统计项', '名称', ...Object.values(columns), ...cacheKeys.map(k => cacheColumns[k])];
+		const data = [];
+		eachStats((label, stats) => {
+			const line = [label, stats.key ?? '全部', ...keys.map(k => value(stats, k))];
+			for (const key of cacheKeys) line.push(stats.cacheCosts.map(c => `${c.currency} ${c[key] ?? unknown}`).join(' / ') || unknown);
+			data.push(line);
+		});
 		// Keep a single rectangular data table. Model details are a subset of the current total.
 		header.push('工具', '供应商');
 		for (const line of data) line.push('', '');
@@ -1120,18 +1147,70 @@ export function report(result, format, modelRows = []) {
 	}
 	if (format !== 'md') throw new RangeError('未知报告格式');
 	const escape = value => String(value).replace(/[\r\n]/g, ' ').replace(/[\\|`*[\]<>]/g, '\\$&');
-	const tableRow = line => `| ${line.map(escape).join(' | ')} |`;
-	const lines = ['# 用量报告', '', ...info.map(([label, value]) => `- ${label}　${escape(value)}`), '',
-		...[header, header.map(() => '---'), ...data].map(tableRow)];
+	const lines = ['# 用量报告', '', ...info.map(([label, value]) => `- ${label}　${escape(value)}`)];
+	const percent = new Intl.NumberFormat('zh-CN', { style: 'percent', maximumSignificantDigits: 17, useGrouping: false });
+	const rate = n => n == null ? unknown : percent.format(n);
+	function row(...cells) {
+		lines.push(`| ${cells.map(cell => escape(cell ?? unknown)).join(' | ')} |`);
+	}
+	function table(title, headers, labels, note) {
+		lines.push('', title, '');
+		if (note) lines.push(note, '');
+		row(...headers);
+		row(...headers.map((_, i) => i < labels ? '---' : '---:'));
+	}
+	function summary(label, s) {
+		row(label, s.total, s.count, s.requests, s.errorCount, s.unpriced, value(s, 'costs'));
+	}
+	table('## 摘要', ['区间', '已知 Token', '用量记录', '请求尝试', '请求错误', '未计价记录', '分币种费用'], 1);
+	summary('本期', totals);
+	if (comparison) summary('对比期', comparison);
+
+	function topic(title, headers, cells, note) {
+		table(`## ${title}`, ['统计项', '名称', ...headers], 2, note);
+		eachStats((label, s) => row(label, s.key ?? '全部', ...cells(s)));
+	}
+	topic('用量与输出速度', ['用量记录', '总量已知的记录', '已知 Token', '输出 Token/秒'],
+		s => [s.count, s.known, s.total, s.speed]);
+	topic('输入与输出', ['输入', '输出', '缓存读取', '缓存写入'], s => [s.input, s.output, s.cacheRead, s.cacheWrite],
+		'单位为 Token。各工具统计缓存的方式不同，总量以工具记录为准。');
+	topic('请求与错误', ['请求尝试', '请求错误', '错误率', '重试已恢复', '确认失败', '结果未知'],
+		s => [s.requests, s.errorCount, rate(s.errorRate), s.recovered, s.finalFailures, s.unresolved],
+		'错误率为请求错误次数占全部请求尝试的比例。');
+	topic('会话构成', ['会话总数', '主会话', '其中新增', '子任务', '类型未知'],
+		s => [s.sessionCount, s.sessions, s.newSessions, s.children, s.unknownSessions]);
+	topic('会话状态', ['运行中', '异常'], s => [s.active, s.failed]);
+	topic('费用与计价覆盖', ['未计价记录', '其中总量已知', '已知未计价 Token', '计价覆盖率', '分币种费用'],
+		s => [s.unpriced, s.unpricedKnown, s.unpricedTokens, rate(s.pricingRate), value(s, 'costs')],
+		'计价覆盖率为已计价记录占全部用量记录的比例。');
+	topic('缓存读取占比', ['样本数', '样本缓存读取 Token', '样本完整输入 Token', '缓存读取占比'],
+		s => [s.cacheSamples, s.cacheSampleRead, s.cacheSampleInput, rate(s.cacheReadRate)],
+		'缓存读取占比按同一批样本的缓存读取量除以完整输入量计算。');
+	if (hasCacheCosts) {
+		function cacheTable(title, headers, cells, note) {
+			table(`## ${title}`, ['统计项', '名称', '币种', ...headers], 3, note);
+			eachStats((label, s) => {
+				if (!s.cacheCosts.length) row(label, s.key ?? '全部', unknown, ...headers.map(() => unknown));
+				for (const cost of s.cacheCosts) row(label, s.key ?? '全部', cost.currency, ...cells(cost));
+			});
+		}
+		cacheTable('缓存费用估算', ['样本数', '无缓存估算', '有缓存估算'], c => [c.count, c.withoutCache, c.withCache]);
+		cacheTable('缓存净节省', ['读取节省', '写入差额', '净节省', '净节省率'],
+			c => [c.readSavings, c.writePremium, c.netSavings, rate(c.savingsRate)], '净节省率为净节省除以无缓存估算费用。');
+	}
 	if (modelRows.length) {
-		const fields = ['count', 'known', 'total', 'input', 'output', 'cacheRead', 'cacheWrite', 'unpriced', 'costs'];
-		const titles = ['时段', '工具', '供应商', '模型', ...fields.map(k => columns[k])];
-		lines.push('', '## 当前区间时段模型明细', '', tableRow(titles), tableRow(titles.map(() => '---')));
-		for (const row of modelRows) lines.push(tableRow([row.key, row.tool, row.provider, row.model, ...fields.map(k => value(row, k))]));
+		lines.push('', '## 当前区间时段模型明细');
+		function models(title, headers, cells) {
+			table(`### ${title}`, ['时段', '工具', '供应商', '模型', ...headers], 4);
+			for (const s of modelRows) row(s.key, s.tool, s.provider, s.model, ...cells(s));
+		}
+		models('用量', ['用量记录', '总量已知的记录', '已知 Token'], s => [s.count, s.known, s.total]);
+		models('输入与输出（Token）', ['输入', '输出', '缓存读取', '缓存写入'], s => [s.input, s.output, s.cacheRead, s.cacheWrite]);
+		models('费用', ['未计价记录', '分币种费用'], s => [s.unpriced, value(s, 'costs')]);
 	}
 	if (unpricedModels.length) {
-		lines.push('', '## 当前区间未计价明细', '', '| 工具 | 供应商 | 模型 | 已知 Token | 总量已知记录 | 未计价记录 |', '| --- | --- | --- | ---: | ---: | ---: |');
-		for (const row of unpricedModels) lines.push(tableRow([row.tool, row.provider, row.model, row.total ?? unknown, row.known, row.count]));
+		table('## 当前区间未计价明细', ['工具', '供应商', '模型', '已知 Token', '总量已知的记录', '未计价记录'], 3);
+		for (const s of unpricedModels) row(s.tool, s.provider, s.model, s.total, s.known, s.count);
 	}
 	return lines.join('\n');
 }

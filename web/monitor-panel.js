@@ -1,10 +1,12 @@
 import { activityYearBins, efficiency, efficiencyRows, fieldLabels, inputSize, pricingStatus, range } from './analytics.js';
 import { cacheCostSummary, inclusiveInput, supportsRates } from './pricing.js';
-import { budgetStatus, budgetWarning, intervalCosts, projectCosts } from './budget.js';
-import { budgetPercent, spendText } from './amount.js';
-import { changes, changeEvidence, changeValue, diagnostics, diagnosticRows } from './insights.js';
+import { budgetStatus, budgetWarning, budgetOutlook, canForecast, visibleBudgetStatus, intervalCosts, projectCosts } from './budget.js';
+import { budgetPercent, spendText, shortAmount } from './amount.js';
+import { changes, changeEvidence, changeValue, errorGroups, contextSummary, contextEvidence as contextEvents, repeatMinutes,
+	diagnostics, diagnosticRows, habitTrend, compressionFrequency, habitChange } from './insights.js';
+import { diagnose, evidenceRows, trackFindings } from './usage-diagnosis.js';
 import { sessionFlow } from './session-flow.js';
-import { formatTokens, tokenValue } from './token-format.js';
+import { tokenValue, shortTokens, shortPercent } from './token-format.js';
 
 export const dimensions = {
 	tool: '工具', instance: '实例', project: '项目', model: '模型', provider: '供应商', access: '接入方式',
@@ -194,13 +196,13 @@ export function outputSpeed(speed, output) {
 export function summary(stats, openOccupied, openCosts) {
 	const metrics = pairs([
 		['已知 Token', tokenValue(stats.total), 'total'], ['请求次数', num(stats.requests)],
-		[openOccupied ? '确认占用' : '会话记录', openOccupied ? button(num(stats.occupied),openOccupied,'link') : num(stats.sessionCount), 'session-count'],
+		[openOccupied ? '仍打开的会话' : '会话记录', openOccupied ? button(num(stats.occupied),openOccupied,'link') : num(stats.sessionCount), 'session-count'],
 		['其中子任务', num(openOccupied ? stats.occupiedChildren : stats.children)],
-		[openCosts ? '区间输出/秒' : '输出 Token/秒', outputSpeed(stats.speed,stats.output), 'average-speed'],
-		['请求错误率', rate(stats.errorRate)],
+		['平均输出 Token/s', outputSpeed(stats.speed,stats.output), 'average-speed'],
+		['请求错误率', briefRate(stats.errorRate)],
 	], 'metrics');
 	metrics.querySelector('#average-speed').parentElement.title = stats.speed == null ? '所选区间缺少同时记录输出量与有效耗时的请求' : '所选区间内，有效请求的输出 Token 总量除以这些请求的总耗时（秒）';
-	if (openOccupied) metrics.querySelector('#session-count button').title = `查看当前有占用证据的会话。区间内共 ${num(stats.sessionCount)} 条会话记录，含子任务和已退出会话。`;
+	if (openOccupied) metrics.querySelector('#session-count button').title = `仅统计能核实仍由工具打开的会话，包含已完成的会话。区间内共 ${num(stats.sessionCount)} 条记录，含子任务和已退出会话。`;
 	if (openCosts) {
 		const costs = intervalCosts(stats.costs);
 		const subscriptions = stats.costs.some(cost => cost.amountType === 'subscription');
@@ -221,7 +223,7 @@ export function countLine(stats, eventCount) {
 	count.id = 'count';
 	const output = numeric(stats.output == null ? '未记录' : tokenValue(stats.output));
 	output.id = 'interval-output';
-	return el('div', 'line footnote', '已知输出 Token',output,'已知用量', known, '事件数', count, stats.known < stats.count ? '— 表示缺失' : '');
+	return el('div', 'line footnote', '已知输出 Token',output,'总量已知 / 用量记录', known, '事件数', count, stats.known < stats.count ? '— 表示缺失' : '');
 }
 const measureValue = (row, key) => key === 'requests' ? num(row[key]) : tokenValue(row[key]);
 const measures = [
@@ -229,14 +231,16 @@ const measures = [
 	['cacheRead', '缓存读取'], ['cacheWrite', '缓存写入'], ['speed', '输出 Token/秒'],
 ];
 function amounts(stats, type) {
-	const text = stats.costs.filter(cost => cost.amountType === type)
-		.map(cost => `${cost.currency ?? '未知币种'} ${amountText(cost.amount)}`).join(' · ');
-	return text || '—';
+	const costs = stats.costs.filter(cost => cost.amountType === type);
+	if (!costs.length) return '—';
+	const format = fn => costs.map(cost => `${cost.currency ?? '未知币种'} ${fn(cost.amount)}`).join(' · ');
+	return reading(format(shortAmount),format(amountText));
 }
 const cacheTitle = '缓存读取占比';
 function cacheCell(stats) {
-	const value = rate(stats.cacheReadRate);
-	return numeric(stats.cacheSamples && stats.cacheSamples < stats.count ? `${value}（${stats.cacheSamples}/${stats.count} 条）` : value);
+	const value = numeric(briefRate(stats.cacheReadRate));
+	if (stats.cacheSamples && stats.cacheSamples < stats.count) value.append(`（${stats.cacheSamples}/${stats.count} 条）`);
+	return value;
 }
 function cacheNote(stats) {
 	if (!stats.cacheSamples) return note('没有可计算占比的记录。需要完整的输入和缓存数据，且输入总量大于零。');
@@ -246,7 +250,7 @@ const costHeaders = [...Object.values(labels.amountType), '已知未计价 Token
 const costCells = stats => [...Object.keys(labels.amountType).map(type => numeric(amounts(stats, type))),
 	numeric(tokenValue(stats.unpricedTokens)), numeric(num(stats.unpriced))];
 function pricingLine(stats, selected, change) {
-	const line = el('div', 'line footnote', '计价覆盖率', numeric(rate(stats.pricingRate)));
+	const line = el('div', 'line footnote', '计价覆盖率', numeric(briefRate(stats.pricingRate)));
 	line.id = 'pricing-coverage';
 	line.tabIndex = -1;
 	if (stats.count) line.append(`已计价 ${num(stats.count - stats.unpriced)} / ${num(stats.count)} 条用量记录`);
@@ -332,11 +336,11 @@ function cacheEconomics(stats, result) {
 			return;
 		}
 		for (const cost of period.cacheCosts) {
-			const net = numeric(amountText(cost.netSavings));
+			const net = numeric(briefCost(cost.netSavings));
 			if (cost.netSavings < 0) net.dataset.loss = 'true';
 			const cells = [cost.currency, numeric(`${num(cost.count)} / ${num(period.count)}`),
-				...[cost.withoutCache, cost.withCache, cost.readSavings, cost.writePremium].map(value => numeric(amountText(value))),
-				net, numeric(rate(cost.savingsRate))];
+				...[cost.withoutCache, cost.withCache, cost.readSavings, cost.writePremium].map(value => numeric(briefCost(value))),
+				net, numeric(briefRate(cost.savingsRate))];
 			if (previous) cells.unshift(label);
 			rows.push(cells);
 		}
@@ -350,12 +354,13 @@ function cacheEconomics(stats, result) {
 		note('两种费用均按本地单价估算，含相同的输出费用。净节省为读取节省减去写入差额，负数表示使用缓存更贵。'));
 }
 function cacheNet(stats) {
-	return numeric(stats.cacheCosts.map(cost => `${cost.currency} ${amountText(cost.netSavings)}`).join(' · ') || '—');
+	const format = fn => stats.cacheCosts.map(cost => `${cost.currency} ${fn(cost.netSavings)}`).join(' · ') || '—';
+	return numeric(reading(format(shortAmount),format(amountText)));
 }
 export function breakdown(result, change, drill, edit) {
 	const { totals: stats, unpricedModels, metadata } = result;
 	const section = el('section', '', heading('用量与费用'),
-		pairs([...measures.slice(2).map(([key, title]) => [title, measureValue(stats, key)]), [cacheTitle, rate(stats.cacheReadRate)]], 'metrics compact'),
+		pairs([...measures.slice(2).map(([key, title]) => [title, measureValue(stats, key)]), [cacheTitle, briefRate(stats.cacheReadRate)]], 'metrics compact'),
 		cacheNote(stats),
 		list('费用明细', costHeaders, [stats], costCells),
 		pricingLine(stats, metadata.filters.pricing === 'unpriced', change),
@@ -364,23 +369,37 @@ export function breakdown(result, change, drill, edit) {
 	section.append(cacheEconomics(stats, result));
 	return section;
 }
-export function equivalentCosts(stats, latest, change, quoteStatus) {
+function leadingCosts({currency,project,tool,model}) {
+	function item(name,entry) {
+		const label = name === '模型' ? [model.name || '未知', display('tool',model.tool),model.provider].filter(Boolean).join(' · ')
+			: name === '工具' ? display('tool',entry.key) : entry.key;
+		return el('span','line',name,groupLabel(label,name === '项目'),briefCost(entry.amount),entry.ties > 1 ? `（${entry.ties} 项并列）` : '');
+	}
+	return el('div','line cost-leaders',el('strong','',currency),item('项目',project),item('模型',model),item('工具',tool));
+}
+export function equivalentCosts(stats, latest, change, quoteStatus, totals, leaders) {
 	const mode = control('equivalent-mode', '计价方式', {historical:'历史时价', latest:'最新重算'},
 		latest ? 'latest' : 'historical', value => change(value === 'latest'));
-	const section = el('section', 'equivalent-costs', heading('官方 API 等价成本', mode));
+	const section = el('section', 'equivalent-costs', heading('费用概览', mode));
 	const { count, priced, officialCount, sourceCount } = stats;
 	if (count) {
-		const usd = value => `USD ${amountText(value)}`;
+		const usd = value => reading(`USD ${shortAmount(value)}`,`USD ${amountText(value)}`);
 		const supplementCount = priced - officialCount;
 		section.append(pairs([
-			['等价成本合计', priced ? usd(stats.amount) : '—', 'equivalent-total'],
+			['来源记录的实际金额', totals.costs.some(c => c.amountType === 'actual') ? amounts(totals,'actual') : '未记录'],
+			['API 等价成本' + (priced && priced < count ? '（部分）' : ''), priced ? usd(stats.amount) : '—', 'equivalent-total'],
+		], 'metrics compact cost-headline'), note('实际金额仅含来源明确标记的支出。API 等价成本按报价另算，两项不可相加。'));
+		if (leaders.length) section.append(heading('费用最高的项目、模型和工具'), ...leaders.map(leadingCosts),
+			note('同一批费用分别排名，包含实际金额和估算，排除订阅等价及未计价记录。'));
+		section.append(heading('API 等价成本明细'),pairs([
 			[`官方估算 · ${num(officialCount)} 条`, officialCount ? usd(stats.officialAmount) : '—', 'equivalent-official'],
 			[`补充估算 · ${num(supplementCount)} 条`, supplementCount ? usd(stats.supplementAmount) : '—', 'equivalent-supplement'],
 			[`来源已有估算 · ${num(sourceCount)} 条`, sourceCount ? usd(stats.sourceAmount) : '—', 'equivalent-source'],
 		], 'metrics compact'));
-		const covered = numeric(`${rate(priced/count)}（${num(priced)} / ${num(count)} 条）`);
+		const covered = numeric(briefRate(priced/count));
+		covered.append(`（${num(priced)} / ${num(count)} 条）`);
 		covered.id = 'equivalent-coverage';
-		const line = el('div', 'line footnote', '计价覆盖率', covered, '未计价 Token（已知）', numeric(num(stats.unpricedTokens)));
+		const line = el('div', 'line footnote', '计价覆盖率', covered, '未计价 Token（已知）', numeric(tokenValue(stats.unpricedTokens)));
 		if (stats.unknownTokens) line.append(el('span','warning',`另有 ${num(stats.unknownTokens)} 条缺少 Token 总量`));
 		section.append(line);
 		const reasons = Object.entries(stats.reasons).map(([reason,n]) => `${reason} ${num(n)} 条`);
@@ -395,14 +414,22 @@ export function comparison(result) {
 	if (!previous) return note('对比区间不可用。');
 	const { comparisonRange, compare } = result.metadata;
 	const title = compare === 'year' ? '上年同期' : '上一周期';
-	return el('section', '', heading(title), note(`${time(comparisonRange.from)} 至 ${time(comparisonRange.to - 1)}`),
+	const delta = result.totals.total == null || previous.total == null ? null : result.totals.total - previous.total;
+	const change = delta == null ? '缺少可比总量' : !delta ? '已知 Token 持平'
+		: el('span', '', `已知 Token 比${title}${delta > 0 ? '多' : '少'} `, tokenValue(Math.abs(delta)),
+			previous.total ? el('span', '', '（', briefRate(Math.abs(delta) / previous.total), '）') : '');
+	return el('section', '', heading(title,change), note(`${time(comparisonRange.from)} 至 ${time(comparisonRange.to - 1)}`),
 		list('区间对比', ['区间', 'Token 总量', '请求', '会话总数', '其中子任务', '请求错误率', cacheTitle, ...costHeaders],
-			[result.totals, previous], (stats, i) => [i ? title : '当前区间', numeric(tokenValue(stats.total)), ...[stats.requests, stats.sessionCount, stats.children].map(v => numeric(num(v))), numeric(rate(stats.errorRate)), cacheCell(stats), ...costCells(stats)]));
+			[result.totals, previous], (stats, i) => [i ? title : '当前区间', numeric(tokenValue(stats.total)), ...[stats.requests, stats.sessionCount, stats.children].map(v => numeric(num(v))), numeric(briefRate(stats.errorRate)), cacheCell(stats), ...costCells(stats)]));
 }
 const alertTitle = { spike: '今日用量突增', session: '高消耗会话', burst: '高频请求' };
 
 export function budgetNotice(watch, open) {
-	const warnings = watch.costs.filter(budgetWarning).map(cost => `${cost.currency} ${budgetStatus[cost.status]}`);
+	const warnings = [];
+	for (const cost of watch.costs) {
+		const status = visibleBudgetStatus(cost,watch);
+		if (budgetWarning({status})) warnings.push(`${cost.currency} ${budgetStatus[status]}`);
+	}
 	if (watch.alerts.length) warnings.push(`${num(watch.alerts.length)} 项用量提醒`);
 	const line = el('div', 'line month-notice', el('span', 'muted', '本月 · 全部工具'));
 	if (warnings.length) line.append(el('span', 'warning', warnings.join(' · ')));
@@ -410,7 +437,8 @@ export function budgetNotice(watch, open) {
 	return line;
 }
 
-function budgetRow(cost) {
+function budgetRow(cost,watch) {
+	const amount = value => numeric(budgetAmount(value));
 	const progress = el('div', 'budget-progress');
 	if (cost.limit && cost.count) {
 		const bar = el('progress');
@@ -421,10 +449,18 @@ function budgetRow(cost) {
 		bar.setAttribute('aria-valuetext', usage);
 		progress.append(bar, usage);
 	}
-	progress.append(el('span', budgetWarning(cost) ? 'warning' : 'muted', budgetStatus[cost.status]));
-	return [cost.currency, numeric(amountText(cost.limit)), numeric(amountText(cost.count ? cost.spent : null)), progress,
-		numeric(cost.remaining < 0 ? el('span', 'warning', amountText(cost.remaining)) : amountText(cost.remaining)),
-		...[cost.daily, cost.forecast].map(value => numeric(value == null ? '—' : amountText(Number(value.toPrecision(6)))))];
+	const predict = canForecast(cost,watch);
+	const status = visibleBudgetStatus(cost,watch);
+	progress.append(el('span', budgetWarning({status}) ? 'warning' : 'muted', budgetStatus[status]));
+	return [cost.currency, amount(cost.limit), amount(cost.count ? cost.spent : null), progress,
+		amount(cost.remaining), amount(cost.daily), amount(predict ? cost.forecast : null)];
+}
+
+function budgetAmount(value) {
+	const text = value < 0 ? `超支 ${shortAmount(-value)}` : shortAmount(value);
+	const label = reading(text, value == null ? '' : amountText(value));
+	if (value < 0) label.className = 'warning';
+	return label;
 }
 
 function sameAlert(a, b) {
@@ -434,7 +470,7 @@ function alertRow(alert) {
 	const { kind, events, value } = alert;
 	const first = events[0];
 	const scope = kind === 'spike' ? '全部工具' : `${display('tool', first.tool)} · ${first.session} · ${first.instance}`;
-	const detail = kind === 'spike' ? el('span', '', tokenValue(value), ` Token · 日均的 ${num(value / alert.baseline)} 倍`)
+	const detail = kind === 'spike' ? el('span', '', tokenValue(value), ' Token · 近期日均的 ', reading(Number((value / alert.baseline).toFixed(1)),amountText(value / alert.baseline)), ' 倍')
 		: kind === 'burst' ? `60 秒内 ${num(value)} 次` : el('span', '', '本月 ', tokenValue(value), ' Token');
 	const label = alertTitle[kind];
 	return [button(label, () => openRecords(label, events)), clipped(scope), detail, time(events.at(-1).time)];
@@ -447,15 +483,31 @@ export function budgetView(watch, policy, error, edit) {
 	const root = el('section', 'budget-view', heading('本月预算', el('span', 'muted', `${month.getFullYear()} 年 ${month.getMonth() + 1} 月 · 本地时间 · 全部工具`), settings));
 	if (error) root.append(el('p', 'warning', error));
 	if (watch.costs.length) {
-		root.append(list('月度预算', ['币种', '月限额', '已用', '预算进度', '剩余', '日均', '月底预计'], watch.costs, budgetRow, watch.costs.length));
+		for (const cost of watch.costs) {
+			const { daysLeft, allowance, coverage, balance, reason } = budgetOutlook(cost, watch);
+			const line = el('p', '', el('strong', '', cost.currency), cost.hasEstimate ? '（含估算）' : ' ');
+			if (cost.remaining < 0) line.append(el('span', 'warning', '已超支 '), budgetAmount(-cost.remaining));
+			else if (reason) line.append(reason);
+			else {
+				line.append('按本月日均推算，月底');
+				if (balance === 0) line.append('预计用完预算');
+				else line.append(balance < 0 ? el('span', 'warning', '预计超支 ') : '预计结余 ', budgetAmount(Math.abs(balance)));
+				line.append(balance >= 0 ? '，余额预计可用到月底' : coverage < 1 ? '，余额不足一天用量'
+					: `，余额约可用 ${Number(coverage.toFixed(1))} 天`);
+			}
+			if (allowance != null) line.append(daysLeft === 1 ? '，今天剩余 ' : `，余下 ${daysLeft} 天（含今天）日均额度约 `, budgetAmount(allowance));
+			root.append(line);
+		}
+		root.append(list('月度预算', ['币种', '月限额', '已用', '预算进度', '剩余', '日均', '月底预计'], watch.costs,
+			cost => budgetRow(cost,watch), watch.costs.length));
 		const breakdown = disclosure('budget-breakdown', '费用构成');
 		breakdown.append(list('预算费用构成', ['币种', '实际金额', '估算金额', '已计入记录'], watch.costs, cost => [cost.currency,
-			numeric(cost.count ? amountText(cost.actual) : '—'), numeric(cost.count ? amountText(cost.estimated) : '—'), numeric(num(cost.count))], watch.costs.length));
+			numeric(budgetAmount(cost.count ? cost.actual : null)), numeric(budgetAmount(cost.count ? cost.estimated : null)), numeric(num(cost.count))], watch.costs.length));
 		root.append(breakdown);
 	} else root.append(note('本月暂无可计入的金额。可以先设置预算，或在设置页补充模型单价。'));
 	root.append(el('p', 'muted', `计入 ${num(watch.count - watch.unpriced - watch.subscriptions)} / ${num(watch.count)} 条用量（实际金额、来源及本地估算）。排除`,
 		el('span', watch.unpriced ? 'warning' : '', `未计价 ${num(watch.unpriced)} 条`), `、订阅等价 ${num(watch.subscriptions)} 条。`),
-		note(`日均按本月已过 ${watch.elapsed} 天（含今天）计算，月底预计按 ${watch.days} 天推算。缺失记录可能导致低估。`),
+		note(`日均按本月已过 ${watch.elapsed} 天（含今天）计算，月底预计按 ${watch.days} 天推算。仅计入已知金额，缺失记录可能导致低估。`),
 		heading('用量提醒', el('span', 'muted', '仅在面板提示，不限制请求')),
 		pairs([['今日已知 Token', tokenValue(watch.todayTotal)], ['近期日均 Token', tokenValue(watch.baseline)], ['基准样本', `${watch.sampleDays} / 7 天`],
 			['本月提醒', num(watch.alerts.length)]], 'metrics compact'));
@@ -572,6 +624,56 @@ export function showDetail(dialog) {
 
 function heatLevel(value, peak) {
 	return value == null ? 'unknown' : value === 0 ? 'zero' : Math.ceil(4 * Math.sqrt(value / peak));
+}
+
+function heatLegend(peak, hasOutside) {
+	const legend = el('div', 'heat-legend');
+	if (hasOutside) legend.append(el('span','heat-cell heat-outside'),'范围外');
+	legend.append(el('span','heat-cell heat-empty'),'无记录');
+	if (activityUnit === 'total') legend.append(el('span', 'heat-cell heat-zero'), '零', el('span', 'heat-cell heat-unknown'), '未知');
+	if (!peak) return legend;
+	legend.append(activityUnit === 'total' ? '　Token' : '　条数');
+	// Invert the square-root scale. A small peak can skip entire colour levels.
+	let low = 1;
+	for (let i = 1; i <= 4; i++) {
+		const high = Math.floor(peak * (i*i/16));
+		if (high < low) continue;
+		const exact = low === high ? num(low) : `${num(low)}–${num(high)}`;
+		const label = el('bdi','',el('span',`heat-cell heat-${i}`),exact);
+		legend.append(label);
+		low = high + 1;
+	}
+	return legend;
+}
+
+function activityHighlights(year, scope) {
+	if (!year.count) return '';
+	const line = el('div','line activity-highlights');
+	const unit = activityUnit === 'total' ? ' Token' : ' 条';
+	function peak(label, bins, name) {
+		let best = 0, first, ties = 0;
+		for (const [key,bin] of bins) {
+			const value = bin[activityUnit];
+			if (value > best) { best = value; first = name(key,bin); ties = 1; }
+			else if (value === best) ties++;
+		}
+		if (best) line.append(el('span','',label,' ',el('strong','',first),' · ',tokenValue(best),unit,ties > 1 ? `（${ties} 项并列）` : ''));
+	}
+	peak('单日最高',year.days,(_,day)=>day.key);
+	peak('高峰时段',year.hours.entries(),hour=>`${hourLabels[hour]}–${hourLabels[hour].slice(0,2)}:59`);
+	const end = new Date(Math.min(scope.to,Date.now(),new Date(year.year+1,0,1).getTime()));
+	end.setHours(0,0,0,0);
+	const start = new Date(end);
+	start.setDate(start.getDate()-14);
+	if (start.getFullYear() === year.year && start.getTime() >= scope.from) {
+		const ordinal = (Date.UTC(year.year,start.getMonth(),start.getDate()) - Date.UTC(year.year,0,1))/86400000;
+		let recent = 0, prior = 0;
+		for (let i=0;i<14;i++) if (year.days.has(ordinal+i)) {
+			if (i < 7) prior++; else recent++;
+		}
+		line.append(el('span','',`最近 7 个完整日活跃 ${recent} 天，` + (recent === prior ? '与前 7 天持平' : `比前 7 天${recent > prior ? '多' : '少'} ${Math.abs(recent-prior)} 天`)));
+	}
+	return line.childElementCount ? line : '';
 }
 
 function emptyCell(label, outside, readout) {
@@ -697,13 +799,13 @@ function hourMap(year,scope) {
 			cells[index] = cell;
 			cell.title = activityText(label,bin);
 			cell.setAttribute('aria-label',cell.title);
-			cell.onpointerenter = cell.onfocus = () => { info.textContent = activityText(label,bin,formatTokens); info.title = cell.title; };
+			cell.onpointerenter = cell.onfocus = () => { info.textContent = activityText(label,bin,shortTokens); info.title = cell.title; };
 			grid.append(cell);
 		});
 	});
 	navigateHeatmap(grid, cells, '每周时段热力图', 1, 24, cells.length ? cells.findIndex(Boolean) : null);
 	restoreReadout(grid, info);
-	return el('section','hour-heatmap',heading('每周时段热力图',info),grid);
+	return el('section','hour-heatmap',heading('每周时段热力图',info),grid,heatLegend(peak,covered.size < 168));
 }
 
 function heatmap(year, scope) {
@@ -741,20 +843,14 @@ function heatmap(year, scope) {
 		cell.id = `day-${day.key}`;
 		cell.title = activityText(day.key, day);
 		cell.setAttribute('aria-label', cell.title);
-		cell.onpointerenter = cell.onfocus = () => { readout.textContent = activityText(day.key, day, formatTokens); readout.title = cell.title; };
+		cell.onpointerenter = cell.onfocus = () => { readout.textContent = activityText(day.key, day, shortTokens); readout.title = cell.title; };
 		cells[ordinal + pad] = cell;
 		week.append(cell);
 	}
 	navigateHeatmap(grid, cells, '每日用量热力图', 7, 1, cells.length ? cells.length - 1 : null, true);
 	if (!cells.length) readout.textContent = '无用量记录';
 	restoreReadout(grid, readout);
-	const legend = el('div', 'heat-legend');
-	if (hasOutside) legend.append(el('span','heat-cell heat-outside'),'范围外');
-	legend.append(el('span','heat-cell heat-empty'),'无记录','　少');
-	for (let i = 1; i <= 4; i++) legend.append(el('span', `heat-cell heat-${i}`));
-	legend.append('多');
-	if (activityUnit === 'total') legend.append(el('span', 'heat-cell heat-zero'), '零', el('span', 'heat-cell heat-unknown'), '未知');
-	return el('div', 'timeline calendar', grid, el('div', 'line', readout, legend));
+	return el('div', 'timeline calendar', grid, el('div', 'line', readout, heatLegend(peak,hasOutside)));
 }
 
 function distribution(title, bins, labels) {
@@ -783,7 +879,7 @@ function distribution(title, bins, labels) {
 			slot.tabIndex = 0;
 		}
 		slot.onpointerenter = slot.onfocus = () => {
-			hint.textContent = bin.count ? activityText(labels[i], bin, formatTokens) : slot.title;
+			hint.textContent = bin.count ? activityText(labels[i], bin, shortTokens) : slot.title;
 			hint.title = slot.title;
 		};
 		if (i === peak) slot.onfocus();
@@ -848,7 +944,7 @@ export function activityView(result, spanText) {
 		body.replaceChildren(pairs([
 			['已知 Token', tokenValue(year.total)], ['用量记录', num(year.count)], ['活跃天数', `${year.days.size} 天`],
 			['最长连续', `${year.longest} 天`], ['最近连续', `${year.latest} 天`], ['最后活跃', year.lastDate],
-		], 'metrics compact'), heatmap(year, metadata),
+		], 'metrics compact'), activityHighlights(year,metadata), heatmap(year, metadata),
 			note('方向键切换有用量的日期或时段，按 Enter 查看明细。连续天数限所选年份和筛选范围，最近连续计算到最后活跃日。'),
 			hourMap(year,metadata),
 			el('div', 'profiles', distribution('小时分布', year.hours, hourLabels), distribution('星期分布', year.weekdays, weekLabels)));
@@ -895,7 +991,7 @@ function timeline(rows) {
 			position.key = points[index] === rows.at(-1) ? undefined : points[index].key;
 			plot.style.setProperty('--cursor-x', `${(index + 0.5) * 100 / points.length}%`);
 			svg.children[index].classList.add('current');
-			readout.textContent = inspect(points[index], formatTokens);
+			readout.textContent = inspect(points[index], shortTokens);
 			readout.title = inspect(points[index], num);
 			plot.setAttribute('aria-valuenow', String(index + 1));
 			plot.setAttribute('aria-valuetext', readout.title);
@@ -1017,15 +1113,15 @@ export function projectView({ groups, totals }, drill) {
 			const tokens = numeric(tokenValue(item.total));
 			const unpriced = numeric(`${num(item.unpriced)} / ${num(item.count)}`);
 			if (!currency) return [link, tokens, unpriced];
-			const share = numeric(rate(item.share));
+			const share = numeric(briefRate(item.share));
 			if (item.share != null) {
 				const bar = el('progress', 'input-bar');
 				bar.value = item.share;
 				bar.setAttribute('aria-label', `费用占比 ${rate(item.share)}`);
 				share.append(bar);
 			}
-			return [link, numeric(amountText(item.spent)), share,
-				...['actual', 'estimated'].map(key => numeric(item.spent == null ? '—' : amountText(item[key]))),
+			return [link, numeric(briefCost(item.spent)), share,
+				...['actual', 'estimated'].map(key => numeric(item.spent == null ? '—' : briefCost(item[key]))),
 				tokens, unpriced];
 		}, 8));
 	}
@@ -1043,7 +1139,7 @@ export function projectView({ groups, totals }, drill) {
 export function groups(result, full, change, drill) {
 	const key = result.metadata.groupBy;
 	const occupied = !full && result.metadata.currentWindow && !result.metadata.filters.status && !result.metadata.search;
-	const headers = [dimensions[key], 'Token 总量', '请求', occupied ? '确认占用' : '会话记录', '其中子任务', '用量覆盖', '请求错误率'];
+	const headers = [dimensions[key], 'Token 总量', '请求', occupied ? '仍打开的会话' : '会话记录', '其中子任务', '用量覆盖', '请求错误率'];
 	const showNet = full && result.totals.cacheCosts.length > 0;
 	if (full) headers.push(...measures.slice(2).map(([, label]) => label), cacheTitle);
 	if (showNet) headers.push('缓存净节省');
@@ -1055,7 +1151,7 @@ export function groups(result, full, change, drill) {
 			link.dataset.group = row.key;
 			const cells = [link, numeric(tokenValue(row.total)), numeric(num(row.requests)),
 				numeric(num(occupied ? row.occupied : row.sessionCount)), numeric(num(occupied ? row.occupiedChildren : row.children)),
-				numeric(coverage(row)), numeric(rate(row.errorRate))];
+				numeric(coverage(row)), numeric(briefRate(row.errorRate))];
 			if (full) cells.push(...measures.slice(2).map(([field]) => numeric(measureValue(row, field))), cacheCell(row));
 			if (showNet) cells.push(cacheNet(row));
 			if (full) cells.push(...costCells(row));
@@ -1094,15 +1190,15 @@ export function sessions(result, open, showExited, showRecords, openFailed, togg
 	const stats = result.totals;
 	const canSwitch = result.metadata.currentWindow && !result.metadata.filters.status && !result.metadata.search;
 	const occupied = canSwitch && !showRecords;
-	const switchView = canSwitch ? button(occupied ? `查看会话记录（${num(stats.sessionCount)}）` : `只看确认占用（${num(stats.occupied)}）`,()=>toggle('records')) : '';
+	const switchView = canSwitch ? button(occupied ? `查看会话记录（${num(stats.sessionCount)}）` : `只看仍打开的会话（${num(stats.occupied)}）`,()=>toggle('records')) : '';
 	if (switchView) switchView.id = 'toggle-records';
 	if (occupied) {
 		const held = result.sessions.filter(row=>row.occupied);
-		return el('section','session-list',heading(`确认占用 · ${num(held.length)} 个，其中子任务 ${num(stats.occupiedChildren)} 个`,
+		return el('section','session-list',heading(`仍打开的会话 · ${num(held.length)} 个，其中子任务 ${num(stats.occupiedChildren)} 个`,
 			stats.failed ? failedSessions(stats.failed,openFailed,'查看区间异常（'+num(stats.failed)+'）') : '',switchView),
-			note('列出区间内有记录或跨日仍在运行的已占用会话。已完成的会话也可能仍被工具打开。',
+			note('只列出能核实仍由工具打开的会话，包括跨日运行和已完成但尚未关闭的会话。',
 				!result.metadata.filters.tool || result.metadata.filters.tool === 'antigravity' ? 'Antigravity 还需有写入证据，空闲会话可能未计入。' : ''),
-			held.length ? sessionTable(held,open) : note('当前没有确认占用的会话。可查看会话记录，或按状态筛选待处理、异常等会话。'));
+			held.length ? sessionTable(held,open) : note('当前未查到仍打开的会话。可查看会话记录，或筛选待处理、异常等状态。'));
 	}
 	const canToggle = stats.exited && !result.metadata.filters.status;
 	const hide = canToggle && !showExited;
@@ -1125,7 +1221,7 @@ export function sessions(result, open, showExited, showRecords, openFailed, togg
 	const title = waiting ? '待处理会话' : uncertain ? '待核实会话' : failed ? '异常会话' : active ? '运行中会话' : '会话记录';
 	const failure = failed ? num(stats.failed) : failedSessions(stats.failed,openFailed,num(stats.failed));
 	const counts = pairs([['主会话', num(main)], ['确认新开的主会话', num(newSessions)], ['子任务', num(children)], ['类型未知', num(rows.length-main-children)], ['运行中', num(stats.active)], ['异常', failure]], 'metrics compact');
-	const guidance = active && result.metadata.currentWindow ? '包含区间开始前启动、仍能核实占用的运行中会话。用量和请求只统计所选区间。'
+	const guidance = active && result.metadata.currentWindow ? '包含区间开始前启动、仍能核实在运行的会话。用量和请求只统计所选区间。'
 		: failed ? '区间结束时仍为异常。点会话查看最后一次失败和后续记录。'
 		: uncertain ? '上次记录仍在等待。请检查工具是否在线，或到监控设置查看数据源健康。'
 		: waiting ? result.metadata.currentWindow ? '请回到对应工具回答或授权。收到后续状态后，这里会自动更新。' : '所选区间结束时仍在等待。切换到全部历史查看最新状态。'
@@ -1141,7 +1237,7 @@ function sessionCost({ costs, unpriced }, compact = false) {
 	const node = el('span', 'session-cost');
 	function add(currency, amount, label) {
 		const type = compact ? el('span', 'muted', label) : `（${label}）`;
-		node.append(el('span', '', `${currency} ${amountText(amount)}`, type));
+		node.append(el('span', '', currency + ' ', compact ? briefCost(amount) : amountText(amount), type));
 	}
 	if (costs.length === 1) {
 		const { currency, amount, amountType } = costs[0];
@@ -1189,11 +1285,23 @@ function recordList(title, headers, rows, cells, options) {
 	container.onwheel = scrollRecords;
 	return container;
 }
+const clockTime = new Intl.DateTimeFormat('zh-CN',{hour:'2-digit',minute:'2-digit',hourCycle:'h23'});
 function sessionTable(rows,open) {
-	return recordList('会话记录', ['会话 / 项目', '工具', '最后状态', 'Token 总量', '费用', '请求', '状态时间', '类型', '最后活动', '首次记录', '实例'], rows,
-		row => [el('div','session-name',sessionLink(row,open),groupLabel(row.project ?? '未知', true)), display('tool',row.tool), sessionState(row),
-			numeric(tokenValue(row.total)), numeric(sessionCost(row, true)), numeric(num(row.requests)), time(row.statusTime),
-			display('sessionType',row.sessionType), time(row.lastTime), time(row.startTime), clipped(row.instance)], { same: sameSession });
+	const today = new Date();
+	today.setHours(0,0,0,0);
+	const yesterday = new Date(today).setDate(today.getDate()-1);
+	const tomorrow = new Date(today).setDate(today.getDate()+1);
+	function activity(ms) {
+		if (ms == null) return '—';
+		const date = new Date(ms);
+		const label = ms >= yesterday && ms < tomorrow ? (ms < today ? '昨天' : '今天')
+			: `${date.getFullYear() === today.getFullYear() ? '' : date.getFullYear()+'/'}${date.getMonth()+1}/${date.getDate()}`;
+		return reading(`${label} ${clockTime.format(date)}`, time(ms));
+	}
+	return recordList('会话记录', ['会话 / 项目', '工具', '最后状态', '已知 Token', '费用', '最后活动'], rows,
+		row => [el('div','session-name',sessionLink(row,open),groupLabel(row.project ?? '未知', true)),
+			reading(display('tool',row.tool), `${display('tool',row.tool)} · ${row.instance} · ${display('sessionType',row.sessionType)}`), sessionState(row),
+			numeric(tokenValue(row.total)), numeric(sessionCost(row,true)), activity(row.lastTime)], { same: sameSession });
 }
 function sessionState(row) {
 	const label = state('status',row.status);
@@ -1206,7 +1314,7 @@ export function errors(result, open, openFailed) {
 	const head = heading(title);
 	const toolErrors = result.errors.length - stats.errorCount;
 	const root = el('section', 'error-list', head,
-		pairs([['请求错误率', rate(stats.errorRate)], ['请求错误 / 尝试', `${num(stats.errorCount)} / ${num(stats.requests)}`],
+		pairs([['请求错误率', briefRate(stats.errorRate)], ['请求错误 / 尝试', `${num(stats.errorCount)} / ${num(stats.requests)}`],
 			['工具错误', num(toolErrors)], ['重试已恢复', num(stats.recovered)],
 			['最终失败', num(stats.finalFailures)], ['结果未知', num(stats.unresolved)]], 'metrics compact'));
 	if (stats.failed) head.append(failedSessions(stats.failed, openFailed));
@@ -1225,7 +1333,28 @@ export function errors(result, open, openFailed) {
 			body.replaceChildren(note('当前分类已无记录，可切换到“全部错误”查看其他结果。'));
 			return;
 		}
-		body.replaceChildren(recordList(title, ['时间（最新在前）', '请求结果', '会话', '分类', '工具', '类型', '请求', '尝试序号', '结果证据时间'], rows,
+		const summary = el('div','error-summary');
+		const groups = errorGroups(rows);
+		if (errorScope === 'all') {
+			const priority = stats.finalFailures ? 'failed' : stats.unresolved ? 'unknown' : toolErrors ? 'tool_error' : null;
+			if (priority) summary.append(button(`先看${choices[priority]}`, () => {
+				const scope = head.querySelector('#error-scope');
+				scope.value = priority;
+				scope.onchange();
+				scope.focus({preventScroll:true});
+			}));
+			else summary.append(el('span','good','这些请求错误均已重试恢复'));
+		}
+		if (groups.length) {
+			const top = groups.slice(0,3).map(({key,count,failed,top,hits}) => {
+				const details = [];
+				if (hits > count/2) details.push(`${display('tool',top)} ${num(hits)} 次`);
+				if (failed && errorScope === 'all') details.push(`最终失败 ${num(failed)} 次`);
+				return `${display('errorClass',key)} ${num(count)} 次` + (details.length ? `（${details.join('，')}）` : '');
+			});
+			summary.append(el('span','',`${groups.length > 3 ? '最常见的三类请求错误' : '请求错误分类'} · ${top.join('、')}`));
+		} else if (errorScope === 'tool_error') summary.append('工具执行出错。点击会话查看出错前后的记录。');
+		body.replaceChildren(summary,recordList(title, ['时间（最新在前）', '请求结果', '会话', '分类', '工具', '类型', '请求', '尝试序号', '结果证据时间'], rows,
 			row => [eventLink(row, result.events), row.kind === 'tool_error' ? '—' : state('outcome', row.outcome),
 				sessionLink(row, open), display('errorClass', row.errorClass), display('tool', row.tool), display('kind', row.kind),
 				clipped(row.request), num(row.attempt), eventTime(row.evidenceTime, row.kind)], { newestFirst: true, same: sameEvent }),
@@ -1242,6 +1371,17 @@ export function errors(result, open, openFailed) {
 }
 const rankOrder = { model: 'total', context: 'growth', currency: '' };
 const signed = (value, format = tokenValue, className = '') => el('span', className, value > 0 ? '+' : '', format(value));
+function reading(text, detail) {
+	const value = el('span', '', text);
+	if (detail) {
+		value.title = detail;
+		value.setAttribute('aria-label', detail);
+	}
+	return value;
+}
+const briefRate = n => reading(shortPercent(n), n == null ? '' : `${amountText(n * 100)}%`);
+const briefCost = n => reading(shortAmount(n), amountText(n));
+
 function withSample(value, count, all, label = '') {
 	const cell = numeric(value);
 	if (all) cell.append(el('small', 'sample', `${label}${num(count)} / ${num(all)}`));
@@ -1256,11 +1396,7 @@ function rankLink(text, source, action) {
 }
 function unitCost(cost) {
 	if (!cost) return '—';
-	const value = cost.perMillion;
-	const text = el('span', '', amountText(Number(value.toPrecision(6))));
-	text.title = amountText(value);
-	text.setAttribute('aria-label', text.title);
-	return text;
+	return briefCost(cost.perMillion);
 }
 function modelEvidence(rows, item) {
 	const title = '模型请求明细';
@@ -1311,13 +1447,13 @@ function ranking(kind, entries, currencies, events) {
 	if (hasCost) headers.push('费用 / 百万\u00a0Token');
 	function cells(item) {
 		const source = display('tool', item.tool);
-		const cache = withSample(rate(item.cacheRate), item.cacheSamples, item.count);
+		const cache = withSample(briefRate(item.cacheRate), item.cacheSamples, item.count);
 		if (!model) return [rankLink(item.session, `${source} · ${item.instance}`, () => contextEvidence(efficiencyRows(events, item), item)),
-			numeric(`${num(item.samples)} / ${num(item.count)}`), numeric(tokenValue(item.first)), numeric(tokenValue(item.last)), numeric(signed(item.growth)),
+			numeric(`${num(item.samples)} / ${num(item.count)}`), numeric(tokenValue(item.first)), numeric(tokenValue(item.last)), numeric(signed(item.growth,tokenValue)),
 			numeric(tokenValue(item.peak)), numeric(tokenValue(item.input)), cache];
 		const row = [rankLink(item.model ?? '未知模型', `${source} · ${item.provider ?? '未知供应商'}`, () => modelEvidence(efficiencyRows(events, item), item)),
 			numeric(num(item.requests)), withSample(tokenValue(item.total), item.known, item.count), withSample(tokenValue(item.average), item.samples, item.count),
-			withSample(tokenValue(item.speed), item.timed, item.count), cache, withSample(rate(item.errorRate), item.errors, item.requests, '错误 ')];
+			withSample(tokenValue(item.speed), item.timed, item.count), cache, withSample(briefRate(item.errorRate), item.errors, item.requests, '错误 ')];
 		if (hasCost) {
 			const cost = item.costs.get(currency);
 			row.push(withSample(unitCost(cost), cost?.count ?? 0, item.count));
@@ -1363,15 +1499,6 @@ function ranking(kind, entries, currencies, events) {
 
 const changeOptions = { dimension: 'project', unit: null, order: 'increase' };
 
-function changeAmount(value) {
-	const full = amountText(value);
-	if (full.length <= 12) return full;
-	const shorter = amountText(Number(value.toPrecision(8)));
-	const node = el('span', '', shorter.length <= 12 ? shorter : value.toExponential(5));
-	node.title = full;
-	node.setAttribute('aria-label', full);
-	return node;
-}
 
 function showChange(history, metadata, dimension, unit, item, label) {
 	const evidence = changeEvidence(history, metadata, dimension, item.key);
@@ -1419,7 +1546,7 @@ export function changeView(history, { metadata, totals, comparison }) {
 		const { dimension, unit, order } = changeOptions;
 		if (!data) data = changes(history, metadata, dimension, unit);
 		const { items, increase, decrease, net } = data;
-		const format = unit ? changeAmount : tokenValue;
+		const format = unit ? briefCost : tokenValue;
 		const figure = value => signed(value, format, value > 0 ? 'warning' : '');
 		if (order !== data.order) {
 			const orderBy = order === 'increase' ? -1 : 1;
@@ -1460,15 +1587,49 @@ export function changeView(history, { metadata, totals, comparison }) {
 		note('小字为匹配样本 / 用量条数。只计算已知项，费用含估算，不含订阅等价。单侧缺样本只计另一侧的贡献，不能据此认定实际消费从零开始或降至零。'));
 }
 
+function compressionInterval(ms) {
+	if (ms == null) return '—';
+	if (ms < 60000) return reading(ms > 0 && ms < 1000 ? '不到 1 秒' : `${Math.floor(ms / 1000)} 秒`, `${num(ms)} 毫秒`);
+	const minutes = Math.floor(ms / 60000), seconds = Math.floor(ms % 60000 / 1000);
+	return `${num(minutes)} 分${seconds ? ` ${seconds} 秒` : ''}`;
+}
+function showContext(rows, item) {
+	const title = '上下文记录';
+	pages.delete(title);
+	showRecords(title, note(`${display('tool', item.tool)} · ${item.instance} · ${item.session}`),
+		list(title, ['时间', '事件', '距上次压缩', '压缩前输入', '压缩后输入'], contextEvents(rows), entry => [
+			eventLink(entry.row, rows), entry.row.kind === 'compaction' ? '上下文压缩' : `${eventKind(entry.row)} · 上下文`,
+			numeric(compressionInterval(entry.interval)), numeric(tokenValue(entry.before)), numeric(tokenValue(entry.after)),
+		], 10),
+		note('输入取当前范围内压缩前后相邻请求的完整输入 Token。缺少数据或先后不明时显示“—”。两次输入之差不能直接当作节省量。'),
+		item.repeats || item.errors ? note('建议把独立任务分到新会话，只带入必要的结论和文件片段。长日志可以先筛出相关行。') : '');
+}
+function contextView(events, {items, compressions, compressedSessions, repeatedSessions, errorSessions}) {
+	const section = el('section', 'ranking', heading('上下文使用', el('span', 'muted', compressions
+		? `${num(compressedSessions)} 个会话共压缩 ${num(compressions)} 次` : '未见压缩记录')));
+	if (!items.length) {
+		section.append(note('当前筛选内没有压缩或上下文报错记录。部分工具不提供压缩标记。'));
+		return section;
+	}
+	const findings = [];
+	if (repeatedSessions) findings.push(`${num(repeatedSessions)} 个会话在 ${repeatMinutes} 分钟内重复压缩`);
+	if (errorSessions) findings.push(`${num(errorSessions)} 个会话出现上下文报错`);
+	if (findings.length) section.append(note(findings.join('，') + '。点会话查看时间和前后输入。'));
+	section.append(list('上下文使用', ['会话 · 工具 / 实例', '压缩次数', `${repeatMinutes} 分钟内再压缩`, '报错记录', '最近记录'], items, item => [
+		rankLink(item.session, `${display('tool', item.tool)} · ${item.instance}`, () => showContext(events.filter(row => sameSession(row,item)), item)),
+		numeric(num(item.compressions)), numeric(num(item.repeats)), numeric(num(item.errors)), time(item.time),
+	], 5, {same:sameSession}), note('只统计日志明确标记的压缩。工具可能自动压缩，次数本身不能判断会话质量。'));
+	return section;
+}
+
 function reasons(item) {
 	const lines = [];
-	const pair = (values, format) => values.map(format).join(' → ');
 	if (item.attempts >= 3) lines.push(`同一请求最多 ${num(item.attempts)} 次尝试`);
-	if (item.frequentErrors) lines.push(`请求错误 ${num(item.errors)} / ${num(item.requests)}（${rate(item.errors / item.requests)}）`);
+	if (item.frequentErrors) lines.push(`请求错误 ${num(item.errors)} / ${num(item.requests)}（${shortPercent(item.errors / item.requests)}）`);
 	if (item.toolErrors >= 3) lines.push(`工具错误 ${num(item.toolErrors)} 次`);
 	if (item.input) lines.push(el('span', '', '平均输入 ', tokenValue(item.input[0]), ' → ', tokenValue(item.input[1]), ' Token'));
-	if (item.cache) lines.push(`缓存读取占比 ${pair(item.cache, rate)}`);
-	if (item.cost) lines.push(`单次平均费用 ${item.currency} ${pair(item.cost, amountText)}`);
+	if (item.cache) lines.push(el('span', '', '缓存读取占比 ', briefRate(item.cache[0]), ' → ', briefRate(item.cache[1])));
+	if (item.cost) lines.push(el('span', '', `单次平均费用 ${item.currency} `, briefCost(item.cost[0]), ' → ', briefCost(item.cost[1])));
 	return el('div', 'reasons', ...lines.map(text => el('div', '', text)));
 }
 function showDiagnosis(events, item) {
@@ -1515,15 +1676,28 @@ function showDiagnosis(events, item) {
 	}
 	const filter = control('diagnostic-filter', '查看', choices, 'all', draw);
 	draw('all');
+	const tips = [];
+	if (item.attempts >= 3 || item.frequentErrors) tips.push('重试前先检查错误分类，遇到限流时延长重试间隔。');
+	if (item.toolErrors >= 3) tips.push('检查工具的路径、权限和参数，避免重复执行同一条失败命令。');
+	if (item.input) tips.push('只保留任务所需的文件片段，切换任务时考虑新建会话。');
+	if (item.cache) tips.push('检查是否频繁改动开头的长指令或切换模型。');
+	if (item.cost) tips.push('对比首尾请求的模型和输入量，确认费用增长的来源。');
 	showRecords('会话诊断依据', note(`${display('tool', item.tool)} · ${item.instance} · ${item.session}`), reasons(item),
-		el('div', 'line diagnostic-controls', filter, note('费用含估算。点时间查看原始事件。')), body);
+		note(tips.join('')), el('div', 'line diagnostic-controls', filter, note('费用含估算。点时间查看原始事件。')), body);
 }
-function diagnosticView(events) {
-	const items = diagnostics(events);
+function diagnosticView(events, items) {
 	const section = el('section', 'ranking', heading('会话诊断', el('span', 'muted', `${num(items.length)} 个会话触发排查规则`)));
-	if (items.length) section.append(note('任一规则满足即列出。箭头比较开头 3 条和结尾 3 条用量，点击会话核对样本。'),
-		list('会话诊断', ['会话 · 工具 / 实例', '排查依据', '最近记录'], items, item => [
-		rankLink(item.session, `${display('tool', item.tool)} · ${item.instance}`, () => showDiagnosis(events, item)), reasons(item), time(item.time)], 5, { same: sameSession }));
+	if (items.length) {
+		const counts = [['多次尝试', i=>i.attempts >= 3], ['频繁报错', i=>i.frequentErrors], ['工具错误', i=>i.toolErrors >= 3],
+			['输入翻倍', i=>i.input], ['缓存占比下降', i=>i.cache], ['费用翻倍', i=>i.cost]];
+		const summary = counts.map(([name, test]) => {
+			const count = items.reduce((n, item) => test(item) ? n + 1 : n, 0);
+			return count ? `${name} ${num(count)} 个` : '';
+		});
+		section.append(note(summary.filter(Boolean).join(' · ')),
+			list('会话诊断', ['会话 · 工具 / 实例', '排查依据', '最近记录'], items, item => [
+				rankLink(item.session, `${display('tool', item.tool)} · ${item.instance}`, () => showDiagnosis(events, item)), reasons(item), time(item.time)], 5, { same: sameSession }));
+	}
 	section.append(disclosure('diagnostic-rules', '查看排查规则与样本要求',
 		note('同一请求至少 3 次尝试，已知尝试序号去重。请求错误至少 3 次且占比达到 20%，或工具错误至少 3 次。'),
 		note('至少 6 条用量时比较开头和结尾各 3 条。平均完整输入翻倍且增加至少 4,096 Token、缓存读取占比下降至少 20 个百分点、同币种单次平均费用翻倍，分别提示。'),
@@ -1531,9 +1705,148 @@ function diagnosticView(events) {
 	return section;
 }
 
-export function evaluation(result, open) {
+function showHabitTrend(events, span) {
+	const title = '使用习惯趋势';
+	const bucket = span <= 86400000 ? 'hour' : span <= 31*86400000 ? 'day' : span <= 120*86400000 ? 'week' : 'month';
+	const body = el('div', 'ranking');
+	function draw(unit) {
+		const rows = habitTrend(events, unit);
+		pages.delete(title);
+		body.replaceChildren(list(title, [unit === 'week' ? '周一日期' : '时段', '可统计压缩的请求', '压缩次数', '压缩频率', '每 1K 输出所需输入', cacheTitle],
+			rows, item => [item.key, numeric(num(item.requests)), numeric(num(item.compressions)), frequency(item),
+				numeric(tokenValue(item.inputPerK)), numeric(briefRate(item.cacheRate))], 10, {newestFirst:true}));
+	}
+	draw(bucket);
+	showRecords(title, el('div', 'line diagnostic-controls', control('habit-bucket', '按', {hour:'小时',day:'天',week:'周',month:'月'}, bucket, draw),
+		note('仅展示有请求或压缩记录的时段，最新在前。')), body);
+}
+function showRetries({retries, all}, events) {
+	const title = '重试前的失败消耗';
+	pages.delete(title);
+	showRecords(title, note(`已确认 ${num(all.retried)} 次失败后又发起尝试，其中 ${num(all.measured)} 次有 Token 总量。只累加失败用量，后续成功的用量不计入。`),
+		list(title, ['失败时间','工具','会话','失败原因','失败 Token','下一次尝试'], retries, ({error, usage, next}) => [
+			eventLink(error, events), display('tool',error.tool), clipped(error.session), display('errorClass',error.errorClass),
+			numeric(tokenValue(usage?.total)), eventLink(next, events),
+		], 10), note('按工具、实例、会话和请求标识匹配。缺少尝试编号时，只认其后同一请求的成功记录。'));
+}
+function trackUsage(result, rows, report) {
+	const {from,split,to} = report;
+	const items = trackFindings(result,rows,report);
+	const ratio = (count,total) => total ? `${num(count)} / ${num(total)}` : '—';
+	showRecords('跟踪变化', note(`${time(from)} 至 ${time(to-1)}，以 ${time(split)} 为分界。两段分别诊断，跨分界的连续行为可能只在整体报告中出现。`),
+		items.length ? table('跟踪变化', ['检查项','前半段','后半段','涉及会话占比'], items.map(item=>[
+			item.label,numeric(ratio(item.before,item.a)),numeric(ratio(item.after,item.b)),item.trend,
+		])) : note('两个时段都没有独立触发检查项。可以扩大时间范围再看。'),
+		note('数字为涉及会话数 / 可观察会话数。每段至少需要 5 个样本才比较占比。任务类型和记录覆盖率变化也会影响结果。'),
+		note('压缩只看有压缩标记的会话，工具只看有工具记录的会话，重试要求请求标识，输出效率要求有输出记录。历史对比只看有可比样本的会话。'));
+}
+function showFinding(events, group, item) {
+	const rows = evidenceRows(events,item);
+	const {row,reason,from,time:end} = item;
+	const columns = [
+		['时间',event=>eventLink(event,rows)],['事件',eventKind],
+		['会话',event=>clipped(event.session),!!item.children],
+		['错误分类',event=>event.errorClass ? display('errorClass',event.errorClass) : '—',rows.some(r=>r.errorClass)],
+		['请求',event=>eventField(event.request),group.key === 'retry'],
+		['尝试序号',event=>numeric(num(event.attempt)),group.key === 'retry' && rows.some(r=>r.attempt != null)],
+		['模型',event=>eventField(event.model),rows.some(r=>r.model)],
+		['完整输入',event=>numeric(tokenValue(inputSize(event))),rows.some(r=>inputSize(r) != null)],
+		['缓存读',event=>numeric(tokenValue(event.cacheRead)),rows.some(r=>r.cacheRead != null)],
+		['输出',event=>numeric(tokenValue(event.output)),rows.some(r=>r.output != null)],
+		['Token 总量',event=>numeric(tokenValue(event.total)),rows.some(r=>r.total != null)],
+		['金额',event=>numeric(event.amount == null ? '—' : `${event.currency ?? ''} ${amountText(event.amount)} · ${display('amountType',event.amountType)}`),rows.some(r=>r.amount != null)],
+	].filter(([, , visible])=>visible !== false);
+	pages.delete('诊断依据');
+	showRecords(group.label, note(`${display('tool',row.tool)} · ${row.instance} · ${row.session}`),
+		note(`${time(from)} 至 ${time(end)} · ${reason}`),note(group.tip),
+		note('下表列出证据时段内的相关会话记录。点时间查看事件。'),
+		list('诊断依据',columns.map(([title])=>title),rows,event=>columns.map(([,cell])=>cell(event)),12));
+}
+function findingView(events,group) {
+	const {key,label,tip,items,tokens} = group;
+	const impact = tokens == null ? '' : ` · ${key === 'retry' ? '已知失败消耗' : key === 'children' ? '子任务用量' : '涉及用量'} ${shortTokens(tokens)} Token`;
+	const summary = el('span','habit-advice',el('strong','',label),
+		el('span','finding-impact',`${num(items.length)} 个${key === 'children' ? '主' : ''}会话${impact}`),
+		el('span','finding-reason',items.length > 1 ? '典型记录 · ' : '',items[0].reason), el('span','muted',tip));
+	const details = disclosure(`habit-${key}`,summary);
+	function expand() {
+		if (!details.open || details.childElementCount > 1) return;
+		details.append(list(`检查项 · ${label}`,['会话 · 工具 / 实例','判断依据','证据截至'],items, item => [
+			rankLink(item.row.session,`${display('tool',item.row.tool)} · ${item.row.instance}`,()=>showFinding(events,group,item)),
+			el('div','reasons',item.reason,el('span','sample',item.source,' · ',item.confidence === 'high' ? '证据较充分' : '建议核实',
+				item.tokens == null ? '' : ` · 已知 ${shortTokens(item.tokens)} Token`)),time(item.time),
+		],5,{same:(a,b)=>sameSession(a.row,b.row)}));
+	}
+	details.ontoggle = expand;
+	expand();
+	return details;
+}
+function priorityView(result,rows,{groups,coverage,report}) {
+	const track = button('跟踪变化',()=>trackUsage(result,rows,report));
+	track.id = 'track-findings';
+	const method = button('如何判断',()=>showRecords('诊断依据与范围',
+		note('只分析本地事件时间、计量、错误分类和会话关系。模型自动行为、服务故障和任务类型都可能影响结果。'),
+		note('按出现频率、持续时间、已知用量和证据强度综合排序，每类每个会话展示一组代表性证据。不同项可能涉及同一批记录，请勿相加。'),
+		note('涉及用量包含正常消耗，不能直接当作浪费。重试只计算有对应失败记录的已知用量。'),
+		note('分析时按当前筛选回看区间前 14 天，并使用区间内较早的样本。缓存、费用、用量突增和子任务扩张需要可比历史。'),
+		note(`满足计量条件的 ${num(coverage.samples)} 个会话中，${num(coverage.comparable)} 个有可比历史。按工具、实例、供应商、模型和项目分组，至少需要 5 个更早的有效样本。`),
+		note(`可比会话 · 缓存 ${num(coverage.eligible.cache)} · 费用 ${num(coverage.eligible.cost)} · 用量 ${num(coverage.eligible.burst)} · 子任务 ${num(coverage.eligible.children)}。`),
+		note('筛选可能排除部分事件。连续行为和错误次数仅针对筛选后可见的记录。')));
+	method.id = 'diagnosis-method';
+	const root = el('section','habit-actions ranking',heading('优先检查',track,method));
+	if (!groups.length) root.append(note('当前筛选内没有发现达到提示条件的重复行为或用量异常。'));
+	for (const group of groups.slice(0,3)) root.append(findingView(result.events,group));
+	if (groups.length > 3) root.append(disclosure('other-findings',`查看其余 ${num(groups.length-3)} 项`,
+		...groups.slice(3).map(group=>findingView(result.events,group))));
+	if (!coverage.comparable) root.append(note('可比历史不足，暂不判断缓存、费用、用量和子任务是否偏离个人水平。'));
+	return root;
+}
+function frequency(bin) {
+	return reading(compressionFrequency(bin), bin.requests
+		? `${num(bin.requests)} 次请求，压缩 ${num(bin.compressions)} 次，平均每百次请求压缩 ${amountText(bin.perHundred)} 次` : '');
+}
+function habits(result, context, report) {
+	const {events,totals} = result;
+	if (!totals.requests && !totals.count && !context.compressions) return '';
+	const {first, last, all, split, from, to} = report;
+	const trend = button('分时趋势', () => showHabitTrend(events,to-from));
+	trend.id = 'habit-trend';
+	const section = el('section','habits ranking',heading('使用习惯',trend));
+	const retry = all.retried ? button('重试前的失败消耗',()=>showRetries(report,events)) : '重试前的失败消耗';
+	const retryCoverage = all.retried ? `${num(all.measured)} / ${num(all.retried)} 次有总量` : !report.failureCount ? '未见请求错误'
+		: !report.identified ? '缺少请求标识' : '未确认后续尝试';
+	const retryTokens = b => b.retryTokens == null ? '—' : el('span','',tokenValue(b.retryTokens),' Token');
+	const input = b => b.inputPerK == null ? '—' : el('span','',tokenValue(b.inputPerK),' Token');
+	const retryChange = !all.retried ? retryCoverage : !all.measured ? '缺少用量记录' : all.measured !== all.retried ? '部分失败用量未知'
+		: !first.retried ? '仅后半段确认重试' : !last.retried ? '仅前半段确认重试' : habitChange(first.retryTokens,last.retryTokens);
+	const compressionChange = first.perHundred === 0 && last.perHundred > 0 ? '仅后半段有压缩'
+		: first.perHundred > 0 && last.perHundred === 0 ? '后半段未见压缩' : habitChange(first.perHundred,last.perHundred);
+	const compare = (label, value, change) => [label, el('strong','',value), el('span',change === '数据不足' ? 'muted' : '',change)];
+	const basis = (label, render, sample) => [label, render(first), render(last), el('span','muted',sample)];
+	section.append(table('使用习惯', ['指标','所选时段','后半段相比前半段'], [
+		compare('上下文压缩频率',frequency(all),compressionChange),
+		compare('每输出 1K Token 所需输入',input(all),habitChange(first.inputPerK,last.inputPerK)),
+		compare(cacheTitle,briefRate(all.cacheRate),habitChange(first.cacheRate,last.cacheRate,true)),
+		compare(retry, all.retryTokens == null ? (report.failureCount ? '无法确认' : '—')
+			: all.measured < all.retried ? el('span','','已知 ',retryTokens(all)) : retryTokens(all), retryChange),
+	]), disclosure('habit-method','查看前后段数据和统计口径',
+		note(`${time(from)} 至 ${time(to-1)}，以 ${time(split)} 为分界。变化按原始数值计算。`),
+		table('分段数据', ['指标','前半段','后半段','全段样本'], [
+			basis('压缩频率',frequency,`${num(all.compressions)} 次压缩 / ${num(all.requests)} 次请求`),
+			basis('每 1K 输出所需输入',input,`${num(all.paired)} / ${num(totals.count)} 条用量`),
+			basis(cacheTitle,b=>briefRate(b.cacheRate),`${num(all.cacheSamples)} / ${num(totals.count)} 条用量`),
+			basis('重试前的失败消耗',retryTokens,retryCoverage),
+		]),
+		note('压缩频率只计能识别压缩标记的工具。输入量按完整输入和输出均已知的记录计算，任务类型会影响比例。缓存占比按输入量加权。'),
+		note('只计后续确有重试的失败 Token，按失败时间归段。“—”表示缺少依据或分母为零。'),
+		report.failureCount ? note(`${num(report.failureCount)} 条请求错误中，${num(report.identified)} 条有请求标识。缺少标识或后续记录时无法确认重试。`) : ''));
+	return section;
+}
+export function evaluation(result, rows, open) {
 	const { models, contexts, currencies } = efficiency(result.events);
-	return el('section', '', diagnosticView(result.events), models.length ? ranking('model', models, currencies, result.events) : '',
+	const context = contextSummary(result.events), flagged = diagnostics(result.events);
+	const diagnosis = diagnose(result,rows);
+	return el('section', '', priorityView(result,rows,diagnosis), habits(result,context,diagnosis.report), contextView(result.events,context), diagnosticView(result.events,flagged), models.length ? ranking('model', models, currencies, result.events) : '',
 		contexts.length ? ranking('context', contexts, currencies, result.events) : '', heading('会话指标'),
 		pairs(result.evaluation.map(item => [item.title, item.detail]), 'evaluation'),
 		heading('指标依据', button('查看相关会话', open)), events(result.events, '指标事件'));
@@ -1569,9 +1882,11 @@ export function sessionDetails(row, rows, reading = {}) {
 	} else pages.delete('会话事件');
 	const records = events(rows, '会话事件', reading);
 	reading.events = rows.length ? lists.get(records) : undefined;
+	const context = contextSummary(rows).items[0];
 	return el('section', '', pairs([
 		['会话', row.session], ['工具', display('tool', row.tool)], ['Token 总量', tokenValue(row.total)], ['费用', sessionCost(row)],
 		['请求', num(row.requests)], ['计价覆盖率', rate(row.pricingRate)], ['状态', sessionState(row)], ['状态证据时间', time(row.statusTime)],
+		['上下文', context ? button(`压缩 ${num(context.compressions)} 次 · 报错 ${num(context.errors)} 条 · 查看明细`, () => showContext(rows, context)) : '未见压缩或报错记录'],
 		['实例', row.instance], ['项目', row.project ?? '未知'], ['类型', display('sessionType', row.sessionType)], ['父会话', row.parent ?? '—'],
 		['首次记录', time(row.startTime)], ['最后活动', time(row.lastTime)],
 		[cacheTitle, rate(row.cacheReadRate)], ['占比样本', `${num(row.cacheSamples)} / ${num(row.count)} 条`],

@@ -127,6 +127,40 @@ function forecast(cost, elapsed, days) {
 export const budgetStatus = { unset: '未设限额', empty: '暂无计价', ok: '预算内', near: '已用八成以上', forecast: '预计超支', reached: '已达限额', over: '已超支' };
 export const budgetWarning = cost => ['over', 'reached', 'forecast', 'near'].includes(cost.status);
 
+export function canForecast(cost, {elapsed,unpriced}) {
+	return elapsed >= 2 && cost.count >= 2 && !unpriced;
+}
+
+export function visibleBudgetStatus(cost, watch) {
+	if (cost.status !== 'forecast' || canForecast(cost,watch)) return cost.status;
+	return cost.spent >= rounded(cost.limit * 0.8) ? 'near' : 'ok';
+}
+
+export function budgetOutlook(cost, watch) {
+	const { days, elapsed, unpriced } = watch;
+	const daysLeft = days - elapsed + 1;
+	const result = { daysLeft, allowance: null, coverage: null, balance: null, reason: '' };
+	if (cost.limit == null) result.reason = '未设月限额，无法判断是否超支';
+	else if (!cost.count) result.reason = '本月暂无可计入的金额，无法计算日均和月底预计';
+	else if (cost.remaining < 0) result.reason = '已超支';
+	else if (cost.remaining === 0) result.reason = '已达月限额';
+	else if (unpriced) result.reason = '有未计价记录，暂不估算可用额度和天数';
+	else {
+		result.allowance = cost.remaining / daysLeft;
+		if (daysLeft === 1) result.reason = '今天是本月最后一天';
+		else if (!canForecast(cost,watch)) result.reason = '样本不足，暂不预测月底费用';
+		else if (!cost.daily) result.reason = '已计入金额为零，无法推算可用天数';
+		else {
+			result.coverage = cost.remaining / cost.daily;
+			const balance = new Amount();
+			balance.add(cost.limit);
+			balance.add(-cost.forecast);
+			result.balance = balance.number();
+		}
+	}
+	return result;
+}
+
 export function spending(budgets) {
 	const accounts = new Map(budgets.map(({ currency, limit }) => [currency, account(currency, limit)]));
 	let unpriced = 0, subscriptions = 0;

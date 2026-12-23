@@ -91,7 +91,7 @@ async function inspect(win) {
 	for (let i = 0; i < 80 && !/14 \/ 14/.test(await read()); i++) await delay(100);
 	assert.match(await read(), /14 \/ 14/);
 	assert.equal(await evaluate('document.querySelector("#total [title]").title'), '9,450');
-	assert.equal(await evaluate('document.querySelector("#total").textContent'), '9.45K');
+	assert.equal(await evaluate('document.querySelector("#total").textContent'), '9.5K');
 	assert.deepEqual(await evaluate(`Array.from(document.querySelector('#filter-tool').options,o=>o.value)`),['','omp','pi']);
 	assert.equal(await evaluate(`(async () => {
 		let count = 0, leaked = false;
@@ -111,8 +111,8 @@ async function inspect(win) {
 	assert.equal(await evaluate(selectedPeriod),'all');
 	assert.equal(await evaluate('document.querySelector("#hud-switch").getAttribute("aria-checked")'), 'true');
 	const hudTotal = () => floating[0].webContents.executeJavaScript(`document.querySelector('#total').textContent`);
-	for (let i=0; i<80 && await hudTotal() !== '2.25K Token'; i++) await delay(50);
-	assert.equal(await hudTotal(), '2.25K Token');
+	for (let i=0; i<80 && await hudTotal() !== '2.3K Token'; i++) await delay(50);
+	assert.equal(await hudTotal(), '2.3K Token');
 	assert.match(await floating[0].webContents.executeJavaScript(`document.querySelector('#total').title`), /2,250/);
 	const hud = floating[0], surface = script => hud.webContents.executeJavaScript(script);
 	assert.match(await surface(`document.getElementById('rate').title`),/输出 25 Token\/秒/);
@@ -147,7 +147,7 @@ async function inspect(win) {
 	await waitHudClass('strip');
 	const bar = hud.getBounds();
 	assert.ok(bar.height<50 && !hud.isFocused());
-	assert.equal(await surface(`document.querySelector('#strip').textContent`),'今日 2.25K Token');
+	assert.equal(await surface(`document.querySelector('#strip').textContent`),'今日 2.3K Token');
 	await checkIcons('header .hud-icon:not([hidden])',['切换浮窗模式，当前为悬停展开','停靠到屏幕边缘','隐藏浮窗']);
 	fs.writeFileSync(path.resolve(__dirname,'../.tmp/monitor-hover-bar.png'),(await checkCorners()).toPNG());
 	hoverAt(32,18);
@@ -225,7 +225,7 @@ async function inspect(win) {
 	assert.equal(await running(),'运行中 0');
 	assert.ok(await surface(`document.querySelector('#queue').hidden && document.querySelector('#failed').hidden && !document.body.innerText.includes('占用')`));
 	assert.equal(await evaluate(`document.querySelector('#session-count').textContent`),'0');
-	assert.deepEqual(await surface(`Array.from(document.querySelectorAll('.share'),n=>n.textContent)`),['65.6%','34.4%']);
+	assert.deepEqual(await surface(`Array.from(document.querySelectorAll('.share'),n=>n.textContent)`),['66%','34%']);
 	assert.ok(await surface(`document.querySelector('#daily').scrollWidth <= document.querySelector('#daily').clientWidth && document.querySelector('#tool-pi').getBoundingClientRect().bottom <= innerHeight`));
 	fs.writeFileSync(path.resolve(__dirname,'../.tmp/monitor-glass.png'),(await checkCorners()).toPNG());
 	const press = async (id, hold) => {
@@ -307,7 +307,12 @@ async function inspect(win) {
 	}
 	await surface(`document.getElementById('dock').click()`);
 	for (let i=0;i<40 && await surface(`document.getElementById('restore').hidden`);i++) await delay(50);
-	assert.ok(hud.getBounds().width<70);
+	assert.ok(await surface(`(() => {
+		const button = document.getElementById('restore');
+		const {width,height} = button.getBoundingClientRect();
+		return !button.innerText.trim() && !!button.querySelector('svg') && button.title.includes('展开浮窗') &&
+			button.getAttribute('aria-label').includes('展开浮窗') && width >= 24 && width <= 32 && height === width;
+	})()`));
 	await checkCorners();
 	await surface(`document.getElementById('restore').click()`);
 	for (let i=0;i<40 && !await surface(`document.body.dataset.glass`);i++) await delay(50);
@@ -330,7 +335,7 @@ async function inspect(win) {
 	assert.equal(desktopScreen.getDisplayMatching(startPin).id,display.id);
 	assert.ok(pin.isAlwaysOnTop() && !pin.isFocused());
 	if (reserved>=32) assert.ok(startPin.y>=bottom-1 && startPin.y+startPin.height<=bottom+reserved+1,JSON.stringify(startPin));
-	await until(()=>pinUI(`document.getElementById('taskbar').innerText.includes('2.25K')`),'taskbar usage populated');
+	await until(()=>pinUI(`document.getElementById('taskbar').innerText.includes('2.3K')`),'taskbar usage populated');
 	const pinState = () => pinUI(`['taskbar-label','taskbar-count'].map(id=>document.getElementById(id).textContent).join(' ')`);
 	assert.equal(await pinState(),'运行中 0');
 	assert.ok(await pinUI(`document.getElementById('taskbar').scrollWidth<=innerWidth && document.body.scrollHeight<=innerHeight`));
@@ -449,7 +454,7 @@ async function inspect(win) {
 		assert.equal(await evaluate(`${selectedPeriod}`),expected);
 		assert.equal(await evaluate(`document.querySelector('#total')?.textContent`),sum);
 	};
-	await checkPeriod('.periods [data-period="5h"]','5h','2.25K');
+	await checkPeriod('.periods [data-period="5h"]','5h','2.3K');
 	assert.match(await evaluate("document.querySelector('.range-title').innerText"),/近 5 小时/);
 	assert.match(await evaluate("document.querySelector('#live').innerText"),/450 Token\/分/);
 	assert.equal(await evaluate("document.querySelector('#bucket').value"),'hour');
@@ -464,7 +469,7 @@ async function inspect(win) {
 	await click('#model-trend summary');
 	await until(()=>evaluate("!document.querySelector('#model-trend').open"),'model report collapses');
 	await evaluate('document.querySelector("#query").scrollIntoView()');
-	await checkPeriod('#live [data-period="24h"]','24h','2.25K');
+	await checkPeriod('#live [data-period="24h"]','24h','2.3K');
 	assert.equal(await evaluate(`document.querySelector('#bucket').value`),'hour');
 	assert.match(await evaluate(`document.querySelector('.range-title').innerText`),/近 24 小时/);
 	const checkNavigation = async () => assert.ok(await evaluate(`document.documentElement.scrollWidth <= innerWidth && [...document.querySelectorAll('[data-tab]')].every(tab=>tab.offsetWidth && tab.scrollWidth<=tab.clientWidth && tab.getBoundingClientRect().bottom<=innerHeight)`));
@@ -472,7 +477,7 @@ async function inspect(win) {
 	fs.writeFileSync(path.resolve(__dirname,'../.tmp/monitor-day.png'),(await win.webContents.capturePage()).toPNG());
 	await checkCalendar(false);
 	for (let i=0;i<60 && !await evaluate(`!!document.querySelector('#total')`);i++) await delay(50);
-	await checkPeriod('.periods [data-period="all"]','all','9.45K');
+	await checkPeriod('.periods [data-period="all"]','all','9.5K');
 	const trend = key => evaluate(`(() => {
 		const plot=document.querySelector('.trend-plot');
 		plot.dispatchEvent(new KeyboardEvent('keydown',{key:${JSON.stringify(key)}}));
@@ -483,7 +488,7 @@ async function inspect(win) {
 	assert.equal(firstIndex,0);
 	assert.match((await trend('ArrowRight'))[0],/已知 Token 750/);
 	assert.match((await trend('End'))[0],/已知 Token 2,250/);
-	assert.match(await evaluate('document.querySelector(".trend-plot").closest(".timeline").querySelector(".readout").textContent'), /已知 Token 2\.25K/);
+	assert.match(await evaluate('document.querySelector(".trend-plot").closest(".timeline").querySelector(".readout").textContent'), /已知 Token 2\.3K/);
 	fs.writeFileSync(path.resolve(__dirname, "../.tmp/monitor-overview.png"), (await win.webContents.capturePage()).toPNG());
 	const capture = async name => {
 		await evaluate('new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve(true))))');
@@ -562,7 +567,8 @@ async function inspect(win) {
 	await click('#toggle-scenarios');
 	const input = (id,value) => evaluate(`(() => { const field=document.getElementById(${JSON.stringify(id)});field.value=${JSON.stringify(value)};field.dispatchEvent(new Event(field.tagName==='SELECT'?'change':'input',{bubbles:true})); })()`);
 	for (const key of ['input','cacheRead','cacheWrite','output']) await input(`scenario-${key}`,'1000');
-	assert.match(await read(), /模拟总额 USD 6\.125/);
+	assert.match(await read(), /模拟总额 USD 6\.13/);
+	assert.equal(await evaluate(`document.querySelector('#scenario-result p:nth-child(2) span').title`),'USD 6.125');
 	await input('subscription-price','3.0625');
 	assert.match(await read(), /没有符合条件的用量/);
 	await input('subscription-mode','simulated');
@@ -589,7 +595,7 @@ async function inspect(win) {
 	await click('#open-digests');
 	for (let i=0;i<60 && !await evaluate('!!document.querySelector("#digest-kind")');i++) await delay(50);
 	const digestTotal = () => evaluate('document.querySelector("#digest-total").innerText');
-	assert.equal(await digestTotal(),'1.95K');
+	assert.equal(await digestTotal(),'2K');
 	await capture('digests');
 	const archive = await evaluate('window.monitor.digests()');
 	assert.doesNotMatch(JSON.stringify(archive),/DO_NOT_FORWARD|example|session-|fixture|private|model/i);
@@ -651,7 +657,7 @@ async function inspect(win) {
 	const append = (id, session = 6, time = Date.now()) => fs.appendFileSync(path.join(sessions,`${session}.jsonl`),
 		JSON.stringify({type:'message',id,timestamp:new Date(time).toISOString(),message:{role:'assistant',usage:{input:4,output:6}}})+'\n');
 	async function total(expected) {
-		const value = () => evaluate('document.querySelector("#total")?.textContent');
+		const value = () => evaluate('document.querySelector("#total [title]")?.title');
 		for (let i=0; i<80 && await value() !== expected; i++) await delay(100);
 		assert.equal(await value(),expected);
 	}
@@ -662,7 +668,7 @@ async function inspect(win) {
 		return promise;
 	})()`);
 	append('added-after-cursor-loss');
-	await total('9.46K');
+	await total('9,460');
 	await click('[data-tab="activity"]');
 	const focusedHour = await evaluate(`(() => {
 		const buttons = document.querySelectorAll('.hour-map button');
@@ -685,7 +691,7 @@ async function inspect(win) {
 	await heatKey('Home');
 	assert.ok(await evaluate(`document.activeElement === document.querySelector('.hour-map button') && document.querySelectorAll('.hour-map button[tabindex="0"]').length === 1`));
 	await click('[data-tab="stats"]');
-	await total('9.47K');
+	await total('9,470');
 	assert.equal(await notices, 2);
 	async function search(text, expected) {
 		await evaluate(`(() => { const input = document.querySelector('#search'); input.value = ${JSON.stringify(text)};
@@ -702,17 +708,17 @@ async function inspect(win) {
 		field.dispatchEvent(new Event('input'));
 		document.querySelector('[data-group="pi"]').click();
 		document.getElementById('return-group').click();
-		return [field.value, document.getElementById('total').innerText];
+		return [field.value, document.querySelector('#total [title]').title];
 	})()`);
-	assert.deepEqual(restoredSearch,['session-6','2.27K']);
+	assert.deepEqual(restoredSearch,['session-6','2,270']);
 	await evaluate(`document.dispatchEvent(new KeyboardEvent('keydown',{key:'f',ctrlKey:true}))`);
 	assert.ok(await evaluate(`document.activeElement.id==='search' && document.activeElement.selectionEnd===9`));
 	await evaluate(`document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape'}))`);
-	await total('9.47K');
+	await total('9,470');
 	const loaded = once(win.webContents,'did-finish-load');
 	win.reload();
 	await loaded;
-	await total('9.47K');
+	await total('9,470');
 	assert.equal(await autoEnabled(),false);
 	await click('#auto-prices');
 	console.log('Cursor recovery and live incremental totals verified');
@@ -722,9 +728,9 @@ async function inspect(win) {
 	append('while-minimized');
 	for (let i=0; i<60 && await evaluate('window.monitor.snapshot().then(s=>s.total)') !== 9480; i++) await delay(100);
 	assert.equal(await evaluate('window.monitor.snapshot().then(s=>s.total)'),9480);
-	assert.equal(await evaluate('document.querySelector("#total").textContent'),'9.47K');
+	assert.equal(await evaluate('document.querySelector("#total [title]").title'),'9,470');
 	win.restore();
-	await total('9.48K');
+	await total('9,480');
 	console.log('Minimized collection and restored totals verified');
 	assert.ok(win.isVisible() && !win.isMinimized());
 	const choose = (id,value) => evaluate(`(() => {
@@ -768,10 +774,10 @@ async function inspect(win) {
 	assert.equal(await knownCount(),19);
 	await click('.periods [data-period="today"]');
 	assert.ok(await evaluate(`document.querySelector('#dates').hidden`));
-	await total('2.28K');
+	await total('2,280');
 	await choose('compare','previous');
-	await total('2.28K');
-	assert.match(await read(),/上一周期[\s\S]*1\.95K/);
+	await total('2,280');
+	assert.match(await read(),/上一周期[\s\S]*2K/);
 	await click('[data-tab="stats"]');
 	await choose('change-unit','');
 	assert.equal(await evaluate(`document.querySelector('#change-unit').closest('section').querySelector('dd').innerText`), '+330');
@@ -786,11 +792,11 @@ async function inspect(win) {
 	assert.equal(await evaluate(`${selectedPeriod}`),'30d');
 	await click('.periods [data-period="7d"]');
 	await click('.periods [data-period="today"]');
-	await total('2.28K');
+	await total('2,280');
 	const restored = once(win.webContents,'did-finish-load');
 	win.reload();
 	await restored;
-	await total('2.28K');
+	await total('2,280');
 	assert.equal(await autoEnabled(),true);
 	console.log('Automatic public price defaults and saved off/on choices verified');
 	assert.equal(await evaluate(selectedPeriod),'today');
@@ -821,12 +827,12 @@ async function inspect(win) {
 			resolve(total?.isConnected && group?.isConnected);
 		});
 	})`);
-	assert.equal(await evaluate('document.querySelector("#total").textContent'),'2.28K');
+	assert.equal(await evaluate('document.querySelector("#total [title]").title'),'2,280');
 	append('outside-today', 0, now - 6 * 86400000);
 	assert.equal(await outsideToday, true, 'An unrelated session replaced the current statistics');
-	assert.equal(await evaluate('document.querySelector("#total").textContent'),'2.28K');
+	assert.equal(await evaluate('document.querySelector("#total [title]").title'),'2,280');
 	append('inside-today');
-	await total('2.29K');
+	await total('2,290');
 	await click('[data-group="pi"]');
 	await click('[data-session="session-6"]');
 	const ids = () => evaluate('Array.from(document.querySelectorAll("#session-body [data-event]"),node=>node.dataset.event)');
@@ -853,7 +859,7 @@ async function inspect(win) {
 	await click('#close-session');
 	await click('[data-tab="overview"]');
 	await click('#reset');
-	await total('9.5K');
+	await total('9,500');
 	assert.equal(await evaluate(selectedPeriod),'all');
 	console.log('Period restore, comparison, quick changes, live update and reset verified');
 
@@ -863,15 +869,15 @@ async function inspect(win) {
 			JSON.stringify({type:'session', id, timestamp:new Date(now).toISOString(), cwd:'D:/example'}) + '\n');
 		append(`seed-${id}`, id);
 	}
-	await total('10.15K');
+	await total('10,150');
 	// A pending render can advance the DOM while a snapshot is in flight. Read the
 	// display first so a completed round is always checked against a subsequent snapshot.
 	const state = () => evaluate(`(async () => {
-		const displayed = document.querySelector('#total').textContent;
+		const displayed = document.querySelector('#total [title]').title;
 		const {status, known, total} = await window.monitor.snapshot();
 		return {status, known, total, displayed};
 	})()`);
-	const seeded = {status:'active', known:86, total:10150, displayed:'10.15K'};
+	const seeded = {status:'active', known:86, total:10150, displayed:'10,150'};
 	assert.deepEqual(await state(), seeded);
 	await ensurePanelVisible();
 	// Drain creation notifications, then anchor both rounds to a fresh three-second sweep interval.
@@ -882,7 +888,7 @@ async function inspect(win) {
 	const deadline = performance.now() + 2500;
 	await delay(350);
 	assert.deepEqual(await state(), seeded);
-	for (const [size, known, tokens, displayed] of [[64,150,10790,'10.79K'], [65,215,11440,'11.44K']]) {
+	for (const [size, known, tokens, displayed] of [[64,150,10790,'10,790'], [65,215,11440,'11,440']]) {
 		for (let i = 0; i < size; i++) append(`round-${size}-${i}`, logs[i]);
 		let current = await state();
 		while (current.displayed !== displayed && performance.now() < deadline) {
@@ -908,7 +914,7 @@ async function inspect(win) {
 	assert.equal(await evaluate('document.querySelector("#live").hidden'), false);
 	console.log('Live session alert and updated policy verified');
 	await click('#reset');
-	await total('11.44K');
+	await total('11,440');
 	await click('#session-count button');
 	assert.equal(await evaluate(`document.querySelectorAll('#content [data-session]').length`),0);
 	await click('#toggle-records');
@@ -965,7 +971,7 @@ async function inspect(win) {
 	assert.equal(await evaluate('document.activeElement.dataset.session'),visibleBurst);
 	await filterSessions('');
 	await click('[data-tab="overview"]');
-	await total('11.44K');
+	await total('11,440');
 	console.log('Exit, historical visibility and resume verified');
 	const prompts = [['omp','review-a',new Date(now).setHours(0,0,0,0)-1],['omp','review-b',now],['pi','review-c',now]];
 	const promptPath = (tool,id) => path.join(root,`.${tool}`,'agent','sessions',`${id}.jsonl`);
@@ -1046,7 +1052,7 @@ async function inspect(win) {
 	const runningIds = () => evaluate(`document.body.dataset.page==='sessions' && ${selectedPeriod}==='today' && !document.querySelector('#filter-tool').value && document.querySelector('#selection').textContent.includes('运行中') && Array.from(document.querySelectorAll('#content [data-session]'),e=>e.dataset.session).join(',')`);
 	await until(async()=>await runningIds()===visibleBurst,'running total opens only the resumed session');
 	await click('#reset');
-	const occupiedList = () => evaluate(`document.querySelector('.session-list h2')?.textContent.includes('确认占用') && Array.from(document.querySelectorAll('#content [data-session]'),e=>e.dataset.session).join(',')`);
+	const occupiedList = () => evaluate(`document.querySelector('.session-list #toggle-records')?.textContent.includes('查看会话记录') && Array.from(document.querySelectorAll('.session-list [data-session]'),e=>e.dataset.session).join(',')`);
 	for (let i=0;i<80 && await occupiedList()!=='review-d';i++) await delay(50);
 	assert.equal(await occupiedList(),'review-d');
 	assert.ok(await surface(`!document.body.innerText.includes('占用') && !document.querySelector('[title*="占用"]')`));
@@ -1220,9 +1226,9 @@ async function inspect(win) {
 	const longName = 'project-'+ 'long-name-'.repeat(18);
 	fs.writeFileSync(path.join(sessions,'long.jsonl'),[{type:'session',timestamp:now,id:longName,cwd:'D:/'+longName},
 		{type:'message',timestamp:now,id:'wide',message:{role:'assistant',model:longName,usage:{input:987654321234567,output:1}}}].map(row=>JSON.stringify(row)+'\n').join(''));
-	for (let i=0;i<80 && !/987.65T/.test(await hudTotal());i++) await delay(100);
-	if (!/987\.65T/.test(await hudTotal())) console.error('HUD update',await surface(`document.getElementById('status').innerText`),await evaluate(`window.monitor.snapshot().then(s=>[s.status,s.revision,s.total])`));
-	assert.match(await hudTotal(),/987\.65T/);
+	for (let i=0;i<80 && !/988T/.test(await hudTotal());i++) await delay(100);
+	if (!/988T/.test(await hudTotal())) console.error('HUD update',await surface(`document.getElementById('status').innerText`),await evaluate(`window.monitor.snapshot().then(s=>[s.status,s.revision,s.total])`));
+	assert.match(await hudTotal(),/988T/);
 	assert.deepEqual(await checkColumns(),beforeLarge,'numeric columns stay fixed when totals grow');
 	assert.ok(await surface(`Array.from(document.querySelectorAll('#rows strong,#rows span,#total,#rate b')).every(e=>e.scrollWidth<=e.clientWidth+1)`),'large numbers fit');
 	fs.writeFileSync(path.resolve(__dirname,'../.tmp/monitor-large.png'),(await checkCorners()).toPNG());
@@ -1256,7 +1262,7 @@ async function inspect(win) {
 				for (let j=Math.ceil(y*height);j<(y+h)*height;j++) {
 					for (let i=Math.ceil(x*width);i<(x+w)*width;i++) {
 						const offset=4*(j*width+i);
-						if (pixels[offset+1]>140 && pixels[offset+1]-pixels[offset+2]>30) linkPixels++;
+						if (Math.min(pixels[offset],pixels[offset+1],pixels[offset+2]) > 95 && Math.max(pixels[offset],pixels[offset+1],pixels[offset+2]) > 180) linkPixels++;
 					}
 				}
 				if (linkPixels>30) {
@@ -1523,7 +1529,8 @@ async function inspect(win) {
 	await click('[data-tab="sessions"]');
 	await filterSessions('isolated-tool-failure');
 	const retryCost = await evaluate(`document.querySelector('.session-list [data-session="isolated-tool-failure"]').closest('tr').querySelector('.session-cost').innerText`);
-	assert.deepEqual(retryCost.trim().split(/\n+/), ['USD 0.000005', '来源估算', '1 条未计价']);
+	assert.deepEqual(retryCost.trim().split(/\n+/), ['USD <0.001', '来源估算', '1 条未计价']);
+	assert.equal(await evaluate(`document.querySelector('.session-list [data-session="isolated-tool-failure"]').closest('tr').querySelector('.session-cost [title]').title`),'0.000005');
 	app.quit();
 }
 app.once("browser-window-created", (_, win) => inspect(win).catch(error => { console.error(error); app.exit(1); }));

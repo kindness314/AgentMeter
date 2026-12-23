@@ -5,7 +5,10 @@ const tools = ['omp','codex','claude','opencode','gemini','cursor','antigravity'
 const hoverMode = 4, taskbarMode = 5;
 const modes = [{width: 286,height: 134}, {width: 330,height: 248}, {width: 378,height: 368}, {width: 248,height: 44}, {width:330,height:44}];
 const validMode = mode => Number.isInteger(mode) && mode >= 0 && mode <= taskbarMode;
-const tab = {width: 56,height: 64};
+// Windows enforces a minimum frame larger than the icon. Keep the margin click-through.
+const tab = {width:40,height:40};
+const iconShape = [{x:6,y:6,width:28,height:28}];
+const taskbarWidth = 136;
 const quickSize = {width: 374,height: 520};
 const ratio = value => Math.max(0, Math.min(1, value));
 const defaults = {metrics:['total','health','rate','alerts','budget','tools'],fontSize:13,opacity:100,locked:false};
@@ -49,6 +52,21 @@ function drop(work, size, point) {
 		y: ratio((point.y - work.y) / Math.max(1, work.height - size.height))};
 }
 
+function hudDrop(displays, target, size, point, cursorY, docked) {
+	const state = drop(target.workArea,size,point);
+	if (docked) {
+		state.x = Math.round(state.x);
+		state.side = state.x ? 'right' : 'left';
+	} else if (state.side) {
+		// A screen seam is a passage. Only collapse at an exposed part of the desktop edge.
+		const left = state.side === 'left';
+		const edge = target.bounds.x + (left ? 0 : target.bounds.width);
+		if (displays.some(({id,bounds}) => id !== target.id && cursorY >= bounds.y && cursorY < bounds.y + bounds.height &&
+			Math.abs(edge - (bounds.x + (left ? bounds.width : 0))) <= 1)) state.side = null;
+	}
+	return {...state,display:target.id};
+}
+
 function place(work, size, state) {
 	const width = Math.min(work.width, size.width);
 	const height = Math.min(work.height, size.height);
@@ -68,7 +86,7 @@ function taskbarBounds({bounds,workArea:work}, x) {
 	const bottom = work.y + work.height;
 	const inset = bounds.y + bounds.height - bottom;
 	const height = inset >= 32 ? Math.min(inset,40) : 40;
-	const width = Math.min(136,work.width);
+	const width = Math.min(taskbarWidth,work.width);
 	const bar = {x:work.x+Math.round((work.width-width)*ratio(x)),
 		y:inset >= 32 ? bottom+Math.floor((inset-height)/2) : bottom-height-2,width,height};
 	const top = Math.min(bottom,bar.y)-4;
@@ -168,12 +186,16 @@ function createBudgetReader(charges) {
 			nextAt:Math.min(day.to,reply.nextAt ?? Infinity) };
 		return summary;
 	}
-	function limitSummary({costs,unpriced},budget) {
+	function limitSummary(watch,budget) {
+		const {costs,unpriced} = watch;
 		// Thresholds are shared by all currencies, so the highest usage fraction is the most urgent.
 		const fraction = cost => cost.count ? cost.spent / cost.limit : -1;
 		const top = costs.reduce((a,b) => fraction(b) > fraction(a) ? b : a);
+		const status = budget.visibleBudgetStatus(top,watch);
+		let warnings = 0;
+		for (const cost of costs) if (budget.budgetWarning({status:budget.visibleBudgetStatus(cost,watch)})) warnings++;
 		return { currency: top.currency, remaining: top.remaining, spent: top.spent, limit: top.limit,
-			status: top.status, label: budget.budgetStatus[top.status], warnings: costs.filter(budget.budgetWarning).length,
+			status, label: budget.budgetStatus[status], warnings,
 			unpriced, estimated: top.estimated, hasEstimate: top.hasEstimate };
 	}
 	return { configure, read };
@@ -211,7 +233,7 @@ function createTodayReader(snapshot, notify, budget) {
 	};
 }
 
-function createSurfaces({register,snapshot,charges,open,settings,save,testDisplay}) {
+function createSurfaces({register,snapshot,charges,open,settings,save,testDisplay,accent}) {
 	const {BrowserWindow,ipcMain,screen} = require('electron');
 	const file = path.join(__dirname,'../web/monitor-hud.html');
 	const url = pathToFileURL(file).href;
@@ -232,6 +254,7 @@ function createSurfaces({register,snapshot,charges,open,settings,save,testDispla
 		catch { style = defaults; }
 	}
 	const display = () => displays.find(d => d.id === position?.display);
+	const dragTarget = cursor => testDisplay ? display() : screen.getDisplayNearestPoint(cursor);
 	function taskbarX(id) {
 		const x = settings.taskbarPositions?.[id];
 		return Number.isFinite(x) ? ratio(x) : 0.14;
@@ -304,6 +327,14 @@ function createSurfaces({register,snapshot,charges,open,settings,save,testDispla
 		await budget.configure(policy, rules, catalog);
 		today.changed();
 	}
+	function sendAccent(win) {
+		win.webContents.send('surface:accent',accent(win === quick));
+	}
+	function refreshAccent(updateQuick, updateHud) {
+		if (updateQuick && quick) sendAccent(quick);
+		if (updateHud && hud) sendAccent(hud);
+		if (updateHud && pin) sendAccent(pin);
+	}
 	function make(rect) {
 		const win = new BrowserWindow({...rect,frame:false,transparent:true,alwaysOnTop:true,skipTaskbar:true,
 			useContentSize:true,backgroundColor:'#00000000',
@@ -318,7 +349,10 @@ function createSurfaces({register,snapshot,charges,open,settings,save,testDispla
 			win.webContents.send('surface:visibility', visible);
 		};
 		for (const event of ['show', 'hide', 'minimize', 'restore']) win.on(event, sendVisibility);
-		win.webContents.on('did-finish-load', sendVisibility);
+		win.webContents.on('did-finish-load', () => {
+			sendAccent(win);
+			sendVisibility();
+		});
 		win.on('close', e => {
 			e.preventDefault();
 			if (win === hud || win === pin) toggleHud(); else win.hide();
@@ -333,6 +367,7 @@ function createSurfaces({register,snapshot,charges,open,settings,save,testDispla
 			const glassScreen = testDisplay ? {getAllDisplays:available,dipToScreenRect:(win,rect) => screen.dipToScreenRect(win,rect)} : screen;
 			lens = attachGlass(hud,glassScreen,() => !!drag,() => mode === 3 || (mode !== taskbarMode && !!position?.side));
 		}
+		if (process.platform === 'win32') hud.setShape(mode !== taskbarMode && position.side ? iconShape : []);
 		if (mode === taskbarMode) {
 			hideDrawer();
 			const {bar} = taskbar();
@@ -410,18 +445,18 @@ function createSurfaces({register,snapshot,charges,open,settings,save,testDispla
 				if (action === 'start') {
 					clearTimeout(drawerTimer);
 					if (!style.locked) drag = {x:screen.getCursorScreenPoint().x-pin.getBounds().x};
-				} else if (drag && action === 'move') {
+				} else if (drag && (action === 'move' || action === 'end')) {
+					if (action === 'end' && !drag.moved) { drag = null; return; }
 					hideDrawer();
-					const {workArea:work} = display();
-					const {bar} = taskbar();
-					drag.fraction = ratio((screen.getCursorScreenPoint().x-drag.x-work.x)/Math.max(1,work.width-bar.width));
-					pin.setBounds(taskbarBounds(display(),drag.fraction).bar);
-				} else if (drag && action === 'end') {
-					if (drag.fraction !== undefined) {
-						(settings.taskbarPositions ??= {})[position.display] = drag.fraction;
-						save();
-					}
+					const cursor = screen.getCursorScreenPoint();
+					const target = dragTarget(cursor), work = target.workArea;
+					const fraction = ratio((cursor.x-drag.x-work.x)/Math.max(1,work.width-taskbarWidth));
+					pin.setBounds(taskbarBounds(target,fraction).bar);
+					if (action === 'move') { drag.moved = true; return; }
 					drag = null;
+					if (target.id !== position.display) remember(displayState(settings,displays,target.id));
+					(settings.taskbarPositions ??= {})[target.id] = fraction;
+					save();
 				}
 				return;
 			}
@@ -441,11 +476,11 @@ function createSurfaces({register,snapshot,charges,open,settings,save,testDispla
 				return;
 			}
 			if (action === 'start') {
-				if (style.locked || position.side) return;
+				if (style.locked) return;
 				const cursor = screen.getCursorScreenPoint();
 				const rect = hud.getBounds();
 				drag = {x:cursor.x-rect.x,y:cursor.y-rect.y,moved:false,barOffset:dropdown ? bounds().y-rect.y : 0,
-					size:dropdown ? {width:modes[mode].width,height:Math.min(display().workArea.height,modes[2].height)} : modes[mode]};
+					size:position.side ? tab : dropdown ? {width:modes[mode].width,height:Math.min(display().workArea.height,modes[2].height)} : modes[mode]};
 				return;
 			}
 			if (drag && (action === 'move' || action === 'end')) {
@@ -462,8 +497,8 @@ function createSurfaces({register,snapshot,charges,open,settings,save,testDispla
 					// At fractional DPI, reusing the rounded frame size can add a DIP on every move.
 					return hud.setBounds({...point,...size});
 				}
-				const target = testDisplay ? display() : screen.getDisplayNearestPoint(cursor);
-				remember({...drop(target.workArea,modes[mode],{x:point.x,y:point.y+drag.barOffset}),display:target.id});
+				remember(hudDrop(displays,dragTarget(cursor),position.side ? tab : modes[mode],
+					{x:point.x,y:point.y+drag.barOffset},cursor.y,!!position.side));
 				drag = null;
 			} else if (action === 'mode' && validMode(value) && mode !== value) {
 				setDropdown(false);
@@ -502,7 +537,7 @@ function createSurfaces({register,snapshot,charges,open,settings,save,testDispla
 	const changes = ['display-added','display-removed','display-metrics-changed'];
 	for (const name of changes) screen.on(name,reposition);
 	refreshHud();
-	return {toggleHud,toggleQuick,trayClick,configureBudget,layout,configureLayout,readToday:today.read,changed:today.changed,destroy() {
+	return {toggleHud,toggleQuick,trayClick,refreshAccent,configureBudget,layout,configureLayout,readToday:today.read,changed:today.changed,destroy() {
 		for (const name of changes) screen.off(name,reposition);
 		ipcMain.off('surface:command',command);
 		lens?.release();
@@ -513,4 +548,4 @@ function createSurfaces({register,snapshot,charges,open,settings,save,testDispla
 		quick?.destroy();
 	}};
 }
-module.exports = {acceptsFrame,createSurfaces,createTodayReader,createBudgetReader,place,drop,dropdownBounds,taskbarBounds,summarize,validateLayout,displayState,confinedPoint,tools};
+module.exports = {acceptsFrame,createSurfaces,createTodayReader,createBudgetReader,place,drop,hudDrop,dropdownBounds,taskbarBounds,summarize,validateLayout,displayState,confinedPoint,tools};

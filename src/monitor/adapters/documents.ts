@@ -172,9 +172,15 @@ function dsh(text: string, version: number): UsageEvent[] {
 		if (!chunk && !["assistant/attempt", "assistant/message", "compaction/summary"].includes(String(row.type))) continue;
 		const time = timestamp(row.time);
 		const source = object(data.message) && object(data.message.source) ? data.message.source : data;
+		const model = label(source.model), provider = label(source.provider);
+		const compact = row.type === 'compaction/summary';
+		if (compact) {
+			const id = `compaction:${seq}`;
+			events.set(id, {...common, id, time, model, provider, kind:'compaction'});
+		}
 		// Compaction has its own billable call even when turn and step match a failed assistant attempt.
-		const call = row.type === 'compaction/summary' && request ? `compaction:${seq}:${request}` : request;
-		const base = {...common, time, request:call, attempt, model: label(source.model), provider: label(source.provider)};
+		const call = compact && request ? `compaction:${seq}:${request}` : request;
+		const base = {...common, time, request:call, attempt, model, provider};
 		let usage = chunk ? chunk.usage : data.usage;
 		if (Array.isArray(data.stream)) {
 			for (const item of data.stream) {
@@ -197,7 +203,7 @@ function dsh(text: string, version: number): UsageEvent[] {
 		const total = input === undefined || output === undefined ? undefined : input + output + (cacheRead ?? 0) + (cacheWrite ?? 0);
 		if (chunk && !total) continue;
 		const id = `usage:${seq}`;
-		const key = request && row.type !== "compaction/summary" ? `usage:${request}:${attempt}` : id;
+		const key = request && !compact ? `usage:${request}:${attempt}` : id;
 		events.set(key, revisedUsage({...base, id, kind: "usage", input, output, cacheRead, cacheWrite, total,
 			metering: "输入不含缓存，缓存读写另计"}, events.get(key)));
 	}

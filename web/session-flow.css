@@ -23,7 +23,7 @@
 .flow-marks { font-size: 12px; font-weight: 600; }
 .flow-track { height: 100%; display: flex; align-items: flex-end; justify-content: center; }
 .flow-bar { font-family: var(--mono); color: var(--fg); }
-.flow-bar[style] { width: min(72%, 56px); min-height: 2px; background: #218469; }
+.flow-bar[style] { width: min(72%, 56px); min-height: 2px; background: var(--chart); }
 .flow-bar.flow-peak { background: var(--accent); }
 .flow-axis .scale { font-family: var(--mono); gap: 8px; }
 .flow-axis .scale span:last-child { text-align: right; }

@@ -1,13 +1,21 @@
-import { formatTokens } from './token-format.js';
-import { budgetPercent, spendText } from './amount.js';
+import { shortTokens, shortPercent } from './token-format.js';
+import { budgetPercent, shortAmount, spendText } from './amount.js';
 
 const api = window.surface;
+api.onAccent(({key,seed,secondary,tertiary}) => {
+	const root = document.documentElement;
+	root.dataset.theme = key;
+	root.style.setProperty('--seed',seed);
+	root.style.setProperty('--secondary',secondary ?? '');
+	root.style.setProperty('--tertiary',tertiary ?? '');
+});
 const $ = id => document.getElementById(id);
 const footer = document.querySelector('footer');
 const names = {omp:'omp',codex:'Codex',claude:'Claude',opencode:'OpenCode',gemini:'Gemini',cursor:'Cursor',antigravity:'Antigravity',pi:'Pi',dsh:'dsh'};
-const exact = n => n == null ? '未知' : n.toLocaleString('zh-CN');
-const number = n => n == null ? '未知' : formatTokens(n);
-const health = r => `运行中 ${number(r.active)}` + (r.failed ? ` · 异常 ${number(r.failed)}` : '');
+const precise = new Intl.NumberFormat('zh-CN',{maximumSignificantDigits:17});
+const exact = n => n == null ? '未知' : precise.format(n);
+const number = n => n == null ? '未知' : shortTokens(n);
+const health = (r,format = exact) => `运行中 ${format(r.active)}` + (r.failed ? ` · 异常 ${format(r.failed)}` : '');
 function sessionIndicator() {
 	if (data.waiting) return ['待处理',data.waiting];
 	if (data.unverified) return ['待核实',data.unverified];
@@ -15,7 +23,7 @@ function sessionIndicator() {
 	return ['运行中',data.active];
 }
 function waitingTitle(tools) {
-	return tools.filter(row=>row.waiting).map(row=>`${names[row.tool]} ${row.waiting}`).join(' · ');
+	return tools.filter(row=>row.waiting).map(row=>`${names[row.tool]} ${exact(row.waiting)}`).join(' · ');
 }
 let selected = '', detail = false, ordering = false, data, last = '', scroll = 0;
 let percent = localStorage.getItem('surfacePercent') === '1';
@@ -26,11 +34,11 @@ function element(tag,text,action) {
 	if (action) node.onclick = action;
 	return node;
 }
-function usage(row) {
-	if (!data.quick || !percent) return number(row.total);
-	if (row.total == null) return '未知';
-	if (!data.total) return '—';
-	return `${+(100*row.total/data.total).toFixed(1)}%`;
+function shareOfToday(total) {
+	return data.total && total != null ? shortPercent(total/data.total) : '—';
+}
+function shareTitle(total,share) {
+	return share === '—' ? '用量未知或合计为零，无法计算占比' : `占今日已知 Token ${share}（${exact(total)} / ${exact(data.total)}）`;
 }
 function state(row) {
 	if (row.status === 'failed') return '采集异常';
@@ -47,7 +55,7 @@ function renderBudget(cost) {
 	const { currency, limit, remaining, spent, warnings, label, unpriced, estimated } = cost;
 	const known = remaining != null;
 	const usage = budgetPercent(cost, true);
-	const amount = known ? Number(Math.abs(remaining).toPrecision(5)).toString() : '';
+	const amount = known ? shortAmount(Math.abs(remaining)) : '';
 	const state = !known || warnings ? label : '剩余';
 	const detail = warnings && remaining > 0 ? ` · 余 ${amount}` : remaining === 0 || !known ? '' : ` ${amount}`;
 	$('spent').textContent = `本月 ${currency} ${usage}`;
@@ -59,10 +67,8 @@ function renderBudget(cost) {
 }
 function renderMetrics(current) {
 	const {live,quick,layout,mode,budget} = data;
-	const {metrics,fontSize,opacity,locked} = layout;
-	document.body.style.fontSize = `${fontSize}px`;
-	document.body.style.opacity = opacity / 100;
-	$('handle').title = quick ? '本地时间' : locked ? '已锁定拖动' : '按住拖动，靠近左右边缘停靠';
+	const {metrics,locked} = layout;
+	$('handle').title = quick ? '本地时间' : locked ? '已锁定拖动' : '按住拖动可换屏，靠近桌面左右外缘停靠';
 	$('handle').dataset.locked = String(locked);
 	for (const id of ['total','health','rate','alerts','budget','tools']) {
 		const node = $(id === 'tools' ? 'rows' : id === 'total' ? 'today' : id);
@@ -91,30 +97,28 @@ function renderMetrics(current) {
 	const detail = quick || mode === 2 || mode === 5 || !!direction;
 	const outputOnly = live?.speed == null && live?.fiveOutput != null;
 	const outputLabel = outputOnly ? '5分输出' : '输出/秒';
-	const tooltip = [outputOnly ? `近5分已知输出 ${exact(live.fiveOutput)} Token，缺少有效请求耗时` : live?.speed == null ? '近5分暂无输出记录' : `近5分平均输出 ${exact(live.speed)} Token/秒`,
-		`平均消耗 ${exact(live?.perMinute)} Token/分`, `近5分 ${exact(live?.five)}`,
-		`近1小时 ${exact(live?.hour)}`, `近24小时 ${exact(live?.day)}`];
+	const tooltip = [outputOnly ? `近5分已知输出 ${exact(live.fiveOutput)} Token，缺少有效请求耗时` : live?.speed == null ? '近5分暂无输出记录' : `近5分平均输出 ${exact(live.speed)} Token/秒（仅计有输出量和有效耗时的请求）`,
+		`近5分平均消耗 ${exact(live?.perMinute)} Token/分`, `近5分 ${exact(live?.five)} Token`,
+		`近1小时 ${exact(live?.hour)} Token`, `近24小时 ${exact(live?.day)} Token`];
 	const text = [];
 	function addDetail(line) {
 		if (detail) text.push(line);
 		tooltip.push(line);
 	}
-	if (live?.top) addDetail(`近5分最高 ${names[live.top]}`);
+	if (live?.top) addDetail(`5分消耗最多 ${names[live.top]}`);
 	if (live?.count > live?.known) addDetail(`近1小时已知 ${live.known}/${live.count}`);
 	for (const {currency,amount} of live?.costs ?? []) tooltip.push(`近1小时费用（含估算）${currency} ${amount}`);
 	if (mode === 0 && !quick) {
-		const output = outputOnly ? `5分输出 ${number(live.fiveOutput)}` : `输出 ${number(live?.speed)} Token/秒`;
-		rate.textContent = `${output} · 近5分 ${number(live?.five)}`;
+		rate.textContent = `${outputText(live)} · 5分消耗 ${number(live?.five)}`;
 	} else {
 		rate.replaceChildren();
-		for (const [label,value] of [[outputLabel,live?.speed ?? live?.fiveOutput],['近5分',live?.five],['近1小时',live?.hour],['近24小时',live?.day]]) {
-			const day = label === '近24小时';
+		for (const [label,value,day] of [[outputLabel,live?.speed ?? live?.fiveOutput],['5分消耗',live?.five],['1小时消耗',live?.hour],['24小时消耗',live?.day,true]]) {
 			const metric = day ? element('button','',()=>api.open('24h')) : element('div','');
 			if (day) {
 				metric.id = 'rolling';
 				metric.title = `打开近 24 小时趋势 · ${exact(value)} Token`;
 			}
-			metric.append(element('small',label),element('b',formatTokens(value)));
+			metric.append(element('small',label),element('b',shortTokens(value)));
 			if (label === outputLabel) metric.title = tooltip[0];
 			rate.append(metric);
 		}
@@ -126,6 +130,10 @@ function renderMetrics(current) {
 	$('thresholds').hidden = !warnings.length;
 	alerts.className = warnings.length ? 'warning' : '';
 	alerts.hidden ||= !warnings.length && metrics.some(id => id !== 'alerts' && (id !== 'budget' || budget));
+}
+function outputText(live) {
+	if (live?.speed != null) return `输出 ${number(live.speed)} Token/秒`;
+	return live?.fiveOutput != null ? `5分输出 ${number(live.fiveOutput)} Token` : '暂无输出记录';
 }
 function labelIcon(button, label, alternate = false) {
 	const explanation = button.getAttribute('aria-description');
@@ -161,7 +169,7 @@ api.onDropdown(next => {
 	if (!next) closeModes();
 	if (data) render();
 });
-const shortNames = {codex:'Cod',claude:'Cla',opencode:'OC'};
+const shortNames = {codex:'Cod',claude:'Cla',opencode:'OC',gemini:'Gem',cursor:'Cur',antigravity:'AG'};
 function renderQueue(current,strip,sorted) {
 	const queue = $('queue'), mini = $('strip-tools');
 	const uncertain = (current || data).unverified;
@@ -183,8 +191,8 @@ function renderQueue(current,strip,sorted) {
 		button.append(element('b',number(uncertain)));
 		if (strip) button.dataset.short = '?';
 		button.id = 'unverified';
-		button.title = '查看来源失联或长时间没有新状态的会话';
-		button.setAttribute('aria-label',`待核实 ${uncertain}`);
+		button.title = `待核实 ${exact(uncertain)}，查看来源失联或长时间没有新状态的会话`;
+		button.setAttribute('aria-label',button.title);
 		(strip ? mini : queue).append(button);
 	}
 	mini.hidden = !mini.childElementCount;
@@ -192,18 +200,17 @@ function renderQueue(current,strip,sorted) {
 	if (!mini.hidden) mini.style.gridTemplateColumns = `repeat(${Math.ceil(mini.childElementCount/2)},1fr)`;
 	if (focus && (focus.startsWith('queue-') || focus === 'unverified')) $(focus)?.focus({preventScroll:true});
 }
-function renderStrip() {
+function renderStrip(hover) {
 	const {layout,live,budget,tools} = data;
 	const metric = layout.metrics[0];
 	const button = $('strip');
 	if (data.waiting || data.unverified) {
-		const pending = tools.filter(row=>row.waiting);
 		button.hidden = !data.waiting;
-		button.textContent = pending.length > 2 ? `共${number(data.waiting)}` : `待处理 ${number(data.waiting)}`;
+		button.textContent = `待处理 ${number(data.waiting)}`;
 		button.classList.add('warning');
-		button.title = `${waitingTitle(pending)}，查看待处理会话`;
+		button.title = `待处理会话 ${exact(data.waiting)} · ${waitingTitle(tools)}\n${hover ? '悬停或点击展开明细' : '查看全部待处理会话（含跨日）'}`;
 		button.setAttribute('aria-label',button.title);
-		button.onclick = () => api.open('waiting');
+		button.onclick = hover ? () => api.dropdown(true) : () => api.open('waiting');
 		// Measure only after the total and header controls have taken their space.
 		const mini = $('strip-tools');
 		if (mini.scrollWidth > mini.clientWidth) {
@@ -222,17 +229,18 @@ function renderStrip() {
 	let label, detail, target = '';
 	switch (showHealth ? 'health' : metric) {
 		case 'total': label = `今日 ${number(data.total)} Token`; detail = `今日已知 Token ${exact(data.total)}`; break;
-		case 'rate': label = live?.speed == null && live?.fiveOutput != null ? `5分输出 ${number(live.fiveOutput)}` : `${number(live?.speed)} Token/秒`; detail = $('rate').title; break;
+		case 'rate': label = outputText(live); detail = $('rate').title; break;
 		case 'health':
-			label = health(data);
+			label = health(data,number);
+			detail = health(data);
 			target = data.failed ? 'failed' : 'active';
 			if (metric === 'total') {
-				detail = `${label} · 今日已知 Token ${exact(data.total)}`;
+				detail += ` · 今日已知 Token ${exact(data.total)}`;
 				if (!data.failed && data.total != null) label += ` · 今日 ${number(data.total)}`;
 			}
 			break;
 		case 'alerts':
-			label = alerts.length ? `${alerts.length} 条提醒 · 查看阈值` : $('observed').textContent;
+			label = alerts.length ? `${alerts.length} 条提醒${hover ? '' : ' · 查看阈值'}` : $('observed').textContent;
 			target = 'budget';
 			break;
 		case 'budget':
@@ -253,9 +261,9 @@ function renderStrip() {
 	}
 	button.textContent = label;
 	const action = {budget:'查看预算',active:'查看运行中会话',failed:'查看异常会话'}[target];
-	button.title = [detail ?? label,...details,action || '打开完整统计'].filter(Boolean).join('\n');
+	button.title = [detail ?? label,...details,hover ? '悬停或点击展开明细' : action || '打开完整统计'].filter(Boolean).join('\n');
 	button.setAttribute('aria-label',button.title);
-	button.onclick = () => api.open(target);
+	button.onclick = hover ? () => api.dropdown(true) : () => api.open(target);
 }
 function renderTaskbar() {
 	const pin = $('taskbar');
@@ -265,16 +273,44 @@ function renderTaskbar() {
 	const unavailable = data.status === 'stopped' || data.status === 'scanning';
 	const [label,count] = sessionIndicator();
 	const issue = data.status === 'failed' ? '采集异常' : data.status === 'empty' ? '无来源' : '';
-	$('taskbar-total').textContent = issue || formatTokens(data.total);
+	const pending = data.tools.filter(row=>row.waiting).sort((a,b)=>b.waiting-a.waiting);
+	const tools = $('taskbar-tools');
+	tools.hidden = !pending.length || !!issue || unavailable;
+	$('taskbar-today').hidden = $('taskbar-total').hidden = !tools.hidden;
+	if (!tools.hidden) {
+		const preview = pending.slice(0,2);
+		const summary = compact => preview.map(({tool,waiting})=>{
+			const label = compact ? shortNames[tool] ?? names[tool] : names[tool];
+			return `${label} ${number(waiting)}`;
+		}).join(' · ') + (pending.length > preview.length ? ' …' : '');
+		tools.textContent = summary(false);
+		if (tools.scrollWidth > tools.clientWidth) tools.textContent = summary(true);
+		if (preview.length > 1 && tools.scrollWidth > tools.clientWidth) {
+			preview.pop();
+			tools.textContent = summary(true);
+		}
+	}
+	$('taskbar-total').textContent = issue || shortTokens(data.total);
 	$('taskbar-total').classList.toggle('warning',!!issue);
 	$('taskbar-label').textContent = unavailable ? (data.status === 'stopped' ? '已停止' : '扫描中') : label;
 	$('taskbar-count').textContent = unavailable ? '—' : number(count);
 	pin.classList.toggle('pending',!!(data.waiting || data.unverified || data.failed || unavailable));
-	pin.title = [issue,`今日 ${exact(data.total)} Token`,health(data),waitingTitle(data.tools),data.unverified ? `待核实 ${data.unverified}` : '',
+	pin.title = [issue,unavailable && $('taskbar-label').textContent,data.waiting && `待处理 ${exact(data.waiting)}`,waitingTitle(pending),
+		data.unverified && `待核实 ${exact(data.unverified)}`,health(data),`今日 ${exact(data.total)} Token`,
 		'悬停或点击向上展开',data.layout.locked ? '已锁定拖动' : '左右拖动调整位置'].filter(Boolean).join(' · ');
-	pin.setAttribute('aria-label',`AgentMeter · ${pin.innerText.replace(/\n/g,' ')} · 查看明细`);
+	pin.setAttribute('aria-label',`AgentMeter · ${pin.title}`);
 }
 $('taskbar').onclick = () => api.dropdown(true);
+function renderEdge(alerts) {
+	const button = $('restore');
+	const {metrics,locked} = data.layout;
+	const [label,count] = sessionIndicator();
+	const status = data.waiting || data.unverified || data.failed || (data.active && metrics.includes('health'));
+	button.title = ['AgentMeter',status && `${label} ${exact(count)}`,waitingTitle(data.tools),
+		alerts && data.live.alerts.join(' · '),metrics.includes('total') && `今日 ${exact(data.total)} Token`,
+		'点击展开浮窗',locked ? '已锁定拖动' : '拖动可换边或换屏'].filter(Boolean).join(' · ');
+	button.setAttribute('aria-label',button.title);
+}
 function render() {
 	if (data.trigger) return renderTaskbar();
 	const {quick,mode,docked,tools} = data;
@@ -290,20 +326,14 @@ function render() {
 	else delete document.body.dataset.hover;
 	$('restore').hidden = quick || !docked;
 	document.querySelector('main').hidden = !quick && docked;
-	const alert = data.layout.metrics.includes('alerts') && data.live?.alerts.length;
-	const showTotal = data.layout.metrics.includes('total');
-	$('restore').textContent = alert ? `提醒\n${alert}` : showTotal ? `今日\n${number(data.total)}` : '展开';
-	$('restore').title = alert ? data.live.alerts.join('\n') : showTotal ? `今日已知 Token ${exact(data.total)}，展开浮窗` : '展开浮窗';
-	$('restore').classList.toggle('pending',!!(data.waiting || data.unverified || data.failed));
-	if (docked && (data.waiting || data.unverified || data.failed || (!alert && data.active && data.layout.metrics.includes('health')))) {
-		const [label,count] = sessionIndicator();
-		$('restore').textContent = `${label}\n${number(count)}`;
-		$('restore').title = `${data.waiting ? waitingTitle(tools) : `${label} ${exact(count)}`}，展开浮窗`;
-	}
+	document.body.style.fontSize = `${data.layout.fontSize}px`;
+	document.body.style.opacity = data.layout.opacity / 100;
+	const alertCount = data.layout.metrics.includes('alerts') && data.live?.alerts.length;
+	if (!quick && docked) return renderEdge(alertCount);
 	const waiting = $('waiting');
 	waiting.hidden = strip || !summary.waiting;
 	waiting.textContent = `${tiny ? '待处理' : '待处理会话'} ${number(summary.waiting)}`;
-	waiting.title = `${waitingTitle(current ? [current] : tools)}，查看全部未处理会话（含跨日）`;
+	waiting.title = `待处理 ${exact(summary.waiting)} · ${waitingTitle(current ? [current] : tools)}，查看全部待处理会话（含跨日）`;
 	const sorted = current ? [current] : [...tools];
 	const ids = order.length ? [...new Set([...order,...tools.map(t=>t.tool)])] : [];
 	if (order.length) sorted.sort((a,b)=>ids.indexOf(a.tool)-ids.indexOf(b.tool));
@@ -311,7 +341,6 @@ function render() {
 	renderQueue(current,strip,sorted);
 	waiting.onclick = () => api.open(current ? `waiting:${current.tool}` : 'waiting');
 	renderMetrics(current);
-	if (!quick && docked) return;
 	$('strip').hidden = !strip;
 	$('metrics').hidden = $('status').hidden = strip;
 	$('handle').textContent = strip ? '' : current ? names[selected] : data.carried ? `含跨日 ${number(data.carried)}` : quick ? '今日速览' : '今日用量';
@@ -321,6 +350,7 @@ function render() {
 		$('handle').title = '拖动任务栏上的入口调整位置';
 		$('handle').dataset.locked = 'true';
 	}
+	if (!strip && !current && data.carried) $('handle').title += ` · 含跨日待处理 ${exact(data.carried)}`;
 	$('unit').hidden = !quick;
 	$('back').hidden = !detail;
 	footer.hidden = !quick;
@@ -330,9 +360,11 @@ function render() {
 		$('order').hidden = detail || tools.length < 2;
 		labelIcon($('order'),ordering ? '完成排序' : '调整顺序',ordering);
 	} else labelIcon($('mode'),`切换浮窗模式，当前为${modes.children[mode].getAttribute('aria-label')}`);
-	$('total').textContent = usage(summary);
-	if (!quick || !percent) $('total').append(element('span',' Token'));
-	$('total').title = `今日已知 Token ${exact(summary.total)}，打开完整统计`;
+	const showShare = quick && percent;
+	const total = $('total');
+	total.textContent = showShare ? shareOfToday(summary.total) : number(summary.total);
+	if (!showShare) total.append(element('span',' Token'));
+	total.title = `今日已知 Token ${exact(summary.total)}${showShare ? `\n${shareTitle(summary.total,total.textContent)}` : ''}，打开完整统计`;
 	const daily = $('daily');
 	daily.hidden = !!current || tiny || !data.daily;
 	if (!daily.hidden) {
@@ -349,22 +381,12 @@ function render() {
 	failed.textContent = `异常 ${number(summary.failed)}`;
 	failed.title = `查看今日异常会话 ${exact(summary.failed)} 个`;
 	failed.onclick = () => api.open(current ? `failed:${current.tool}` : 'failed');
-	status.title = `查看${current ? names[current.tool] : ''}运行中会话（${exact(summary.active)}），含已核实的跨日任务`;
+	status.title = `今日 ${exact(summary.requests)} 次请求\n查看${current ? names[current.tool] : ''}运行中会话（${exact(summary.active)}），含已核实的跨日任务`;
 	status.classList.toggle('active',summary.active > 0);
 	const warning = data.status === 'stopped' ? '采集已停止' : data.status === 'failed' ? '采集异常' : data.status === 'empty' ? '无可用来源' : data.status === 'scanning' ? '扫描中' : state(summary);
-	const note = quick && percent ? (data.total ? '占今日已知用量' : '今日无正数用量，无法计算占比') : summary.known < summary.count ? `已知 ${summary.known}/${summary.count}` : '';
+	const note = showShare ? (data.total && summary.total != null ? '占今日已知用量' : '用量未知或合计为零，无法计算占比') : summary.known < summary.count ? `已知 ${summary.known}/${summary.count}` : '';
 	$('status').textContent = [warning,note].filter(Boolean).join(' · ');
-	if (strip) {
-		renderStrip();
-		if (hover && !$('strip').hidden) {
-			const trigger = $('strip');
-			const description = data.waiting ? `待处理会话 ${exact(data.waiting)}` : trigger.textContent;
-			trigger.title = `${description}，悬停或点击展开明细${alert && !data.waiting ? `\n${$('observed').textContent}` : ''}`;
-			trigger.setAttribute('aria-label',trigger.title);
-			trigger.onclick = () => api.dropdown(true);
-		}
-		return;
-	}
+	if (strip) return renderStrip(hover);
 	const list = $('rows');
 	if (list.hidden) return;
 	const focused = list.contains(document.activeElement) ? document.activeElement.id : '';
@@ -397,7 +419,8 @@ function render() {
 			button.className = 'tool';
 			button.setAttribute('aria-pressed',String(tool === selected));
 			button.title = `${label} · ${exact(row.total)} Token · ${health(row)} ${state(row)}`;
-			const share = data.total && row.total != null ? `${+(100*row.total/data.total).toFixed(1)}%` : '—';
+			const share = shareOfToday(row.total);
+			const fraction = shareTitle(row.total,share);
 			const usageRow = element('div','');
 			usageRow.className = 'tool-usage';
 			usageRow.append(button);
@@ -415,14 +438,16 @@ function render() {
 				ratio.className = 'share';
 				button.append(ratio);
 			}
-			button.append(element('strong',usage(row)));
-			button.title += `\n占今日已知 Token ${share} · ${quick ? '查看工具明细' : '打开该工具的今日统计'}`;
+			button.append(element('strong',showShare ? share : number(row.total)));
+			button.title += `\n${fraction} · ${quick ? '查看工具明细' : '打开该工具的今日统计'}`;
 			if (!tiny && state(row)) usageRow.append(element('small',state(row)));
 			if ((quick || !tiny) && data.total && row.total != null) {
 				const bar = element('progress','');
 				bar.max = data.total;
 				bar.value = row.total;
-				bar.setAttribute('aria-label','占今日已知用量');
+				bar.title = fraction;
+				bar.setAttribute('aria-label',`${label} 占今日已知用量`);
+				bar.setAttribute('aria-valuetext',fraction);
 				usageRow.append(bar);
 			}
 			line.append(usageRow);
@@ -529,7 +554,7 @@ document.addEventListener('pointerdown', e => {
 	if (!data || data.quick) return;
 	if (!modes.contains(e.target)) closeModes();
 	const target = e.target.closest('button') || e.target;
-	const movable = !data.layout.locked && !data.docked && (!taskbarMode() || data.trigger);
+	const movable = !data.layout.locked && (!taskbarMode() || data.trigger);
 	press = {id:e.pointerId, x:e.screenX, y:e.screenY, at:e.timeStamp, movable};
 	target.setPointerCapture(e.pointerId);
 	if (movable) api.start();
@@ -585,6 +610,8 @@ async function refresh() {
 		last = '';
 		$('status').textContent = '读取失败，正在重试';
 		if (!$('taskbar').hidden) {
+			$('taskbar-tools').hidden = true;
+			$('taskbar-today').hidden = $('taskbar-total').hidden = false;
 			$('taskbar-total').textContent = '读取失败';
 			$('taskbar-total').classList.add('warning');
 			$('taskbar').title = $('status').textContent;

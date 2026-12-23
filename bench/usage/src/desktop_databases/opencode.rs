@@ -1,10 +1,14 @@
 use super::*;
 use databases::opencode::{part_sql, FIELDS};
 
-const ERRORS: &str = "coalesce(data ->> '$.error.name',data ->> '$.error.type') AS error_type,
+const METADATA: &str = "data ->> '$.path.root' AS project,
+ (data ->> '$.status' IS NULL OR data ->> '$.status'='completed') AS settled,
+ (json_type(data,'$.summary')='true' AND json_type(data,'$.finish')='text'
+    AND data ->> '$.finish' NOT IN ('','error')) AS finished_summary,
+ coalesce(data ->> '$.error.name',data ->> '$.error.type') AS error_type,
  coalesce(data ->> '$.error.status',data ->> '$.error.data.statusCode') AS status";
 
-fn message(r: &Value, mut e: Value) -> io::Result<Option<Value>> {
+fn message(r: &Value, mut e: Value, events: &mut Events) -> io::Result<()> {
     let id = key(&r["id"])?;
     let created = if r["created"].is_null() {
         &r["time_created"]
@@ -22,40 +26,59 @@ fn message(r: &Value, mut e: Value) -> io::Result<Option<Value>> {
             }
             .into();
             e["time"] = time(created)?.into();
-            return Ok(Some(e));
+            events.put(e);
+            return Ok(());
         }
         Some("assistant" | "compaction") => (),
-        _ => return Ok(None),
+        _ => return Ok(()),
     }
     let u = tokens(r)?;
     let failed = truth(&r["failed"]);
-    if !failed && u.total.unwrap_or_default() == 0 && r["completed"].is_null() {
-        return Ok(None);
+    let compact = !failed && truth(&r["settled"])
+        && (r["role"] == "compaction" || truth(&r["finished_summary"]));
+    let measured = if compact {
+        u != Usage::default() || r["cost"].as_f64().is_some_and(|v| v > 0.0)
+    } else {
+        failed || u.total.unwrap_or_default() > 0 || !r["completed"].is_null()
+    };
+    if !measured && (!compact || created.is_null()) {
+        return Ok(());
     }
     let start = time(created)?;
     let end = (!r["completed"].is_null())
         .then(|| time(&r["completed"]))
         .transpose()?;
     e["time"] = start.into();
-    e["kind"] = if failed { "error" } else { "usage" }.into();
-    e["request"] = id.into();
-    e["revision"] = u8::from(failed || end.is_some()).into();
     if e["project"].is_null() {
         e["project"] = label(&r["project"]).into()
     }
     e["model"] = label(&r["model"]).into();
     e["provider"] = label(&r["provider"]).into();
+    if compact {
+        e["kind"] = "compaction".into();
+        e["id"] = format!("compaction:{id}").into();
+        if !measured {
+            events.put(e);
+            return Ok(());
+        }
+        events.put(e.clone());
+        e["id"] = id.into();
+    }
+    e["kind"] = if failed { "error" } else { "usage" }.into();
+    e["request"] = id.into();
+    e["revision"] = u8::from(failed || end.is_some()).into();
     e["durationMs"] = end.filter(|&n| n > start).map(|n| n - start).into();
     e["errorClass"] = failed
         .then(|| error_class(&r["error_type"], &r["status"]))
         .into();
     set_tokens(&mut e, u, METERING);
     price(&mut e, &r["cost"], !truth(&r["cost"]));
-    Ok(Some(e))
+    events.put(e);
+    Ok(())
 }
 
 pub(super) fn legacy(path: &Path, session: &str, id: &str) -> io::Result<Vec<Value>> {
-    let sql=format!("SELECT data ->> '$.id' AS id,data ->> '$.sessionID' AS session,data ->> '$.role' AS role,{FIELDS},{ERRORS} FROM (SELECT ? AS data)");
+    let sql=format!("SELECT data ->> '$.id' AS id,data ->> '$.sessionID' AS session,data ->> '$.role' AS role,{FIELDS},{METADATA} FROM (SELECT ? AS data)");
     let bytes = fs::read(path)?;
     let mut row = Db::memory()?
         .query(&sql, &[&String::from_utf8_lossy(&bytes)])?
@@ -68,9 +91,9 @@ pub(super) fn legacy(path: &Path, session: &str, id: &str) -> io::Result<Vec<Val
         return Err(InvalidData.into());
     }
     row["id"] = id.into();
-    Ok(message(&row, json!({"session":session}))?
-        .into_iter()
-        .collect())
+    let mut events = Events::default();
+    message(&row, json!({"session":session}), &mut events)?;
+    Ok(events.rows)
 }
 
 pub(super) fn read(db: &Db) -> io::Result<Vec<Value>> {
@@ -109,12 +132,9 @@ pub(super) fn read(db: &Db) -> io::Result<Vec<Value>> {
         } else {
             "type"
         };
-        let sql=format!("SELECT id,session_id,{}, {role} AS role,{FIELDS},{ERRORS} FROM {table} WHERE {role} IN ('assistant','compaction','idle')",optional(&cols,"time_created"));
+        let sql=format!("SELECT id,session_id,{}, {role} AS role,{FIELDS},{METADATA} FROM {table} WHERE {role} IN ('assistant','compaction','idle')",optional(&cols,"time_created"));
         db.each(&sql, &[], |r| {
-            if let Some(e) = message(&r, context(key(&r["session_id"])?))? {
-                events.put(e)
-            }
-            Ok(())
+            message(&r, context(key(&r["session_id"])?), &mut events)
         })?;
     }
     if !recognized {
@@ -180,4 +200,29 @@ pub(super) fn read(db: &Db) -> io::Result<Vec<Value>> {
         }
     }
     Ok(events.rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compaction_can_finish_without_a_bill_or_have_one_separate_charge() {
+        let mut events = Events::default();
+        let ctx = json!({"session":"s"});
+        let mut row = json!({"role":"compaction","id":"m","created":10,"settled":1});
+        message(&row, ctx.clone(), &mut events).unwrap();
+        assert_eq!(events.rows.len(), 1);
+        assert_eq!(events.rows[0]["id"], "compaction:m");
+        row["cost"] = 0.12.into();
+        row["total_tokens"] = 22.into();
+        message(&row, ctx, &mut events).unwrap();
+        assert_eq!(events.rows.len(), 2);
+        assert_eq!(events.rows[0]["kind"], "compaction");
+        assert!(events.rows[0].get("request").is_none());
+        assert!(events.rows[0].get("amount").is_none());
+        assert!(events.rows[0].get("total").is_none());
+        assert_eq!(events.rows[1]["amount"], 0.12);
+        assert_eq!(events.rows[1]["total"], 22);
+    }
 }

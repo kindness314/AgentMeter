@@ -19,7 +19,7 @@ const left = { x: -1280, y: -200, width: 1280, height: 720 };
 const primary = { x: 0, y: 40, width: 1920, height: 1040 };
 const size = { width: 320, height: 360 };
 
-const { validateLayout, displayState, confinedPoint, dropdownBounds, taskbarBounds } = require('./monitor-hud.cjs');
+const { validateLayout, displayState, confinedPoint, dropdownBounds, taskbarBounds, hudDrop } = require('./monitor-hud.cjs');
 const screens = [{id:1,workArea:primary},{id:2,workArea:left}];
 test('layout accepts ordered subsets and rejects unusable or unavailable settings', () => {
 	const layout = {metrics:['rate','total'],fontSize:16,opacity:50,locked:true,display:2};
@@ -96,6 +96,32 @@ test('dock follows display edges and restores within a replacement work area', (
 	expect(state.side).toBe('right');
 	expect(place(primary, {width: 48, height: 56}, state)).toEqual({x: 1872, y: 1024, width: 48, height: 56});
 	expect(place(primary, size, {...state, side: null})).toEqual({x: 1600, y: 720, ...size});
+});
+
+test('releasing across a shared edge keeps the HUD open and inside the destination display', () => {
+	const right = {id:1,bounds:{...primary,y:0,height:1080},workArea:primary};
+	const other = {id:2,bounds:left,workArea:left};
+	const displays = [right,other];
+	const intoRight = hudDrop(displays,right,size,{x:-138,y:75},100,false);
+	expect(intoRight).toMatchObject({display:1,side:null});
+	expect(place(primary,size,intoRight)).toEqual({...size,x:0,y:75});
+	const intoLeft = hudDrop(displays,other,size,{x:-23,y:100},115,false);
+	expect(intoLeft).toMatchObject({display:2,side:null});
+	expect(place(left,size,intoLeft)).toEqual({...size,x:-320,y:100});
+	// Only the shared part of a staggered edge is a passage between displays.
+	expect(hudDrop(displays,right,size,{x:-5,y:600},655,false).side).toBe('left');
+	expect(hudDrop(displays,other,size,{x:-1272,y:-120},-110,false).side).toBe('left');
+	expect(hudDrop([right],right,size,{x:8,y:100},115,false).side).toBe('left');
+});
+
+test('a dragged side tab stays collapsed at the nearest edge and keeps its own vertical anchor', () => {
+	const small = {width:52,height:70};
+	const tab = hudDrop(screens,screens[1],small,{x:-160,y:290},320,true);
+	expect(tab).toMatchObject({display:2,side:'right'});
+	expect(place(left,small,tab)).toEqual({...small,x:-52,y:290});
+	const opposite = hudDrop(screens,screens[0],small,{x:300,y:1100},1070,true);
+	expect(opposite).toMatchObject({display:1,side:'left'});
+	expect(place(primary,small,opposite)).toEqual({...small,x:0,y:1010});
 });
 
 test('negative coordinates and resized modes stay visible', () => {

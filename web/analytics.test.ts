@@ -144,6 +144,16 @@ test('uncertain attention is isolated by session and instance without losing his
 	expect(summarizeHistory(history).totals).toMatchObject({ waiting: 1, unverified: 0 });
 });
 
+test('mixed collector labels and error codes share a group, search results and drilldown', () => {
+	const rows = ['网络','network','配额'].map((errorClass,i) => row(i+1,{kind:'error',errorClass}));
+	const result = analyze(rows,{groupBy:'errorClass'});
+	expect(result.groups.map(g=>[g.key,g.errorCount]).sort()).toEqual([['network',2],['quota',1]]);
+	for (const value of ['网络','network']) {
+		expect(analyze(rows,{filters:{errorClass:value}}).events).toEqual(rows.slice(0,2));
+		expect(analyze(rows,{search:value}).events).toEqual(rows.slice(0,2));
+	}
+});
+
 test('failed turn keeps its evidence under a usage filter and clears on recovery', () => {
 	const history = prepareHistory([row(1,{kind:'failed',errorClass:'配额'}),row(2,{total:7}),
 		row(3,{instance:'other',kind:'tool_error'}),row(4,{instance:'other',total:5})]);
@@ -556,7 +566,10 @@ test('manual model trend reports escape cells, hide identifiers and omit details
 	expect(line).toContain(`"'=a|b","1","1","8","未知","0","未知","3"`);
 	expect(line).toContain(`"omp","' @host","2024-06-01"`);
 	expect(line).toContain('本地估算 CNY 0.5');
-	expect(md).toContain('| 2024-06-01 | omp |  @host | =a\\|b | 1 | 1 | 8 | 未知 | 0 | 未知 | 3 | 0 | 本地估算 CNY 0.5 |');
+	const identity = '| 2024-06-01 | omp |  @host | =a\\|b |';
+	expect(md).toContain(`${identity} 1 | 1 | 8 |`);
+	expect(md).toContain(`${identity} 未知 | 0 | 未知 | 3 |`);
+	expect(md).toContain(`${identity} 0 | 本地估算 CNY 0.5 |`);
 	expect(JSON.parse(report(result, 'json')).modelTrend).toBeUndefined();
 	for (const format of ['csv', 'md']) expect(report(result, format)).not.toContain('时段模型明细');
 });
@@ -605,7 +618,7 @@ test('filtered pricing gaps survive narrowed search, late records, comparisons a
 		const text = report(updated, format);
 		expect(text).toContain('计价覆盖率');
 		expect(text).toContain('已知未计价 Token');
-		expect(text).toContain(format === 'csv' ? '"2","41","0"' : '| 2 | 41 | 0 |');
+		expect(text).toContain(format === 'csv' ? '"2","41","0"' : '| 2 | 41 | 0% |');
 	}
 });
 
@@ -851,7 +864,7 @@ test('missing counters, empty prompts and impossible inclusive reads never disto
 	for (const format of ['md','csv']) {
 		const output = report(latest,format);
 		expect(output).toContain('缓存读取占比');
-		expect(output).toContain('0.25');
+		expect(output).toContain(format === 'csv' ? '0.25' : '| 25% |');
 	}
 });
 
@@ -879,6 +892,27 @@ test('concurrent timed records contribute only their union inside the selected p
 	const result = analyze([row(5000, { durationMs: 4000 }), row(6000, { durationMs: 3000 })], { from: 2000, to: 7000 });
 	expect(result.evaluation.find(e => e.title === '请求活跃时长')?.detail).toContain('4.0 秒');
 });
+
+test('Markdown keeps comparison, groups and time buckets readable without rounding small charges or rates', () => {
+	const start = at(6, 2);
+	const result = analyze([row(at(6, 1), { total: 42 }),
+		row(start, { total: 1234567, amountType: 'actual', currency: 'USD', amount: 0.0000123456789123 }),
+		row(start + 1, { total: 0 }), row(start + 2, { kind: 'error' })],
+		{ from: start, to: at(6, 3), compare: 'previous' });
+	const md = report(result, 'md');
+	expect(md).toContain('环比');
+	expect(md).toContain('| 本期 | 1234567 |');
+	expect(md).toContain('| 对比期 | 42 |');
+	expect(md).toContain('| 分组 | omp | 2 | 2 | 1234567 |');
+	expect(md).toContain('| 趋势 | 2024-06-02 | 2 | 2 | 1234567 |');
+	expect(md).toContain('实际 USD 0.0000123456789123');
+	expect(md).toContain('33.33333333333333%');
+	expect(md).toContain('50%');
+	for (const line of md.split('\n')) {
+		if (line.startsWith('|')) expect(line.split('|').length - 2).toBeLessThanOrEqual(8);
+	}
+});
+
 test('reports preserve filtered totals without exporting event payloads or executable spreadsheet cells', () => {
 	const result = analyze([row(1, { model: '=1+2', prompt: 'PRIVATE', id: 'PRIVATE', total: 3 })],
 		{ from: 0, to: 10, filters: { tool: 'omp' }, groupBy: 'model' });

@@ -251,7 +251,8 @@ impl Batch<'_> {
                 self.replay = Some(Vec::new());
             }
         }
-        if let Some(legacy) = &mut self.legacy {
+        // Compactions never existed in the parent records eligible for legacy cleanup.
+        if let Some(legacy) = self.legacy.as_mut().filter(|_| row["type"] != "compacted") {
             for mut event in legacy.decode(self.tool, self.relative, &row, position, None)? {
                 order(&mut event, position);
                 self.replay.as_mut().unwrap().push(event);
@@ -280,7 +281,7 @@ impl Batch<'_> {
                 let fragment = self.tool == "claude"
                     && matches!(event["kind"].as_str(), Some("unknown" | "usage"));
                 if !fragment || !event["total"].is_null() {
-                    if self.tool == "claude" {
+                    if self.tool == "claude" || event["kind"] == "compaction" {
                         if self.recent.len() == 64 {
                             self.recent.pop_front();
                         }
@@ -555,6 +556,41 @@ mod tests {
     }
 
     #[test]
+    fn compaction_does_not_replace_billed_messages_or_copy_summaries() {
+        for tool in ["pi", "omp", "claude"] {
+            let mut batch = Batch {
+                tool,
+                relative: "log.jsonl",
+                ..Batch::default()
+            };
+            if tool == "claude" {
+                batch.scan(br#"{"sessionId":"s","type":"assistant","timestamp":1,"cwd":"work","message":{"id":"a","usage":{"input_tokens":1,"output_tokens":2}}}
+{"sessionId":"s","type":"system","timestamp":2,"uuid":"a","subtype":"compact_boundary","content":"private","costUSD":42}
+{"sessionId":"s","type":"system","timestamp":2,"uuid":"a","subtype":"compact_boundary"}
+"#).unwrap();
+            } else {
+                batch.scan(br#"{"type":"session","timestamp":1,"id":"s","cwd":"work","forkedAt":"fork"}
+{"type":"compaction","id":"fork","timestamp":2}
+{"type":"model_usage","id":"a","timestamp":1,"usage":{"input":1,"output":2}}
+{"type":"compaction","id":"a","timestamp":2,"tokensBefore":123,"summary":"private","usage":{"totalTokens":999}}
+{"type":"compaction","id":"a","timestamp":2}
+"#).unwrap();
+            }
+            batch.finish(false).unwrap();
+            let events = batch.events.rows();
+            let rows = events.as_array().unwrap();
+            let index = usize::from(tool != "claude");
+            assert_eq!(rows.len(), index + 2);
+            assert_eq!(rows[index]["total"], 3);
+            assert_eq!(
+                rows[index + 1],
+                json!({"session":"s","origin":"main","project":"work",
+                    "kind":"compaction","time":2,"id":"compaction:id:a"})
+            );
+        }
+    }
+
+    #[test]
     fn embedded_parent_has_separate_replay_and_seeds_child_delta() {
         let mut batch = Batch {
             tool: "codex",
@@ -564,20 +600,32 @@ mod tests {
         };
         let prefix=br#"{"type":"session_meta","timestamp":2000,"payload":{"id":"child","forked_from_id":"parent"}}
 {"type":"session_meta","timestamp":1000,"payload":{"id":"parent"}}
+{"type":"compacted","timestamp":2001,"payload":{"message":"private"}}
 {"type":"event_msg","timestamp":2000,"payload":{"type":"task_started","started_at":1}}
+{"type":"compacted","timestamp":2003,"payload":{"message":"private"}}
 {"type":"event_msg","timestamp":2001,"payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":15}}}}
 "#;
         batch.offset = prefix.len() as u64;
         batch.scan(prefix).unwrap();
         batch.scan(br#"{"type":"event_msg","timestamp":2002,"payload":{"type":"task_started","started_at":2}}
+{"type":"compacted","timestamp":2003,"payload":{"message":"private","replacement_history":[{"content":"private"}]}}
+{"type":"event_msg","timestamp":2003,"payload":{"type":"context_compacted"}}
+{"type":"response_item","timestamp":2003,"payload":{"type":"compaction"}}
+{"type":"compacted","timestamp":2003,"payload":{"message":"private"}}
 {"type":"event_msg","timestamp":2003,"payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":19}}}}
 "#).unwrap();
         batch.finish(false).unwrap();
         let events = batch.events.rows();
         assert_eq!(events[0]["stateOrder"], batch.offset + 1);
-        assert_eq!(events[1]["session"], "child");
-        assert_eq!(events[1]["total"], 4);
+        assert_eq!(events.as_array().unwrap().len(), 3);
+        assert_eq!(
+            events[1],
+            json!({"session":"child","origin":"main","parent":"parent",
+                "kind":"compaction","time":2003,"id":"compaction:time:2003"})
+        );
+        assert_eq!(events[2]["total"], 4);
         let replay = batch.replay.unwrap();
+        assert!(!replay.iter().any(|e| e["kind"] == "compaction"));
         assert_eq!(replay[2]["session"], "parent");
         assert_eq!(replay[2]["total"], 15);
     }

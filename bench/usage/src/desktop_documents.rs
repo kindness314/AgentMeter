@@ -302,6 +302,15 @@ fn dsh(text: &str, version: u64) -> io::Result<Vec<Value>> {
         let source = &data["message"]["source"];
         let source = if source.is_object() { source } else { data };
         let compact = ty == "compaction/summary";
+        put(&mut base, "model", label(&source["model"]));
+        put(&mut base, "provider", label(&source["provider"]));
+        if compact {
+            let id = format!("compaction:{seq}");
+            let marker = events.slot(id.clone());
+            *marker = base.clone();
+            marker["kind"] = "compaction".into();
+            marker["id"] = id.into();
+        }
         if let Some((turn, step)) = step {
             base["request"] = if compact {
                 format!("compaction:{seq}:{turn}:{step}")
@@ -311,8 +320,6 @@ fn dsh(text: &str, version: u64) -> io::Result<Vec<Value>> {
             .into();
         }
         put(&mut base, "attempt", attempt);
-        put(&mut base, "model", label(&source["model"]));
-        put(&mut base, "provider", label(&source["provider"]));
         let mut usage = if chunk {
             &data["chunk"]["usage"]
         } else {
@@ -572,6 +579,20 @@ mod tests {
         assert_eq!(rows[1]["revision"], 1);
         assert_eq!(rows[1]["output"], 3);
         assert!(rows[1].get("cacheRead").is_none());
+    }
+
+    #[test]
+    fn dsh_owned_summaries_are_unmetered_even_when_usage_is_present() {
+        let rows = dsh(r#"{"type":"session","id":"s","version":4,"createdAt":1,"isSeeded":true}
+{"seq":0,"type":"compaction/summary","time":2,"data":{}}
+{"seq":1,"type":"session/end-seed","data":{"inherited":true}}
+{"seq":2,"type":"compaction/summary","time":3,"data":{"summary":"PRIVATE"}}
+{"seq":3,"type":"compaction/summary","time":4,"data":{"turn":1,"step":2,"model":"m","usage":{"inputTokens":3,"outputTokens":1}}}"#, 4).unwrap();
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[1], json!({"session":"s","origin":"main","entry":"CLI","kind":"compaction","id":"compaction:2","time":3}));
+        assert_eq!(rows[2], json!({"session":"s","origin":"main","entry":"CLI","kind":"compaction","id":"compaction:3","time":4,"model":"m"}));
+        assert_eq!(rows[3]["request"], "compaction:3:1:2");
+        assert_eq!(rows[3]["total"], 4);
     }
 
     #[test]

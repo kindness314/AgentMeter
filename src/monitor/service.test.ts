@@ -76,6 +76,35 @@ test('dsh resumes unchanged lower logs after the higher generation disappears, i
 	} finally { await service.stop(); rmSync(home,{recursive:true}); }
 });
 
+test('an unchanged transcript backfills compression markers once, then appends without recounting usage', async () => {
+	const home = mkdtempSync(resolve('.tmp/desktop-context-'));
+	const root = resolve(home,'.pi/agent/sessions'), file = resolve(root,'sample.jsonl'), path = resolve(home,'db/history.db');
+	mkdirSync(root,{recursive:true});
+	const time = 1700000000000;
+	const marker = (n:number) => JSON.stringify({type:'compaction',id:`c${n}`,timestamp:time+n,summary:'PRIVATE_SUMMARY'})+'\n';
+	writeFileSync(file,JSON.stringify({type:'session',id:'ctx',timestamp:time})+'\n'+
+		JSON.stringify({type:'message',id:'a',timestamp:time+1,message:{role:'assistant',usage:{input:3,output:1}}})+'\n'+marker(2));
+	let monitor = startMonitor(path,discover(home));
+	try {
+		await monitor.refresh();
+		await monitor.stop();
+		const db = new Database(path);
+		try { db.exec("DELETE FROM events WHERE kind='compaction'; UPDATE checkpoints SET stamp='v5/' || substr(stamp,instr(stamp,'/')+1) WHERE tool='pi'"); }
+		finally { db.close(); }
+		monitor = startMonitor(path,discover(home));
+		await monitor.refresh();
+		const markers = () => monitor.events().filter(e=>e.kind==='compaction').map(e=>e.time).sort();
+		expect(markers()).toEqual([time+2]);
+		await monitor.refresh();
+		expect(monitor.snapshot().sources.find(s=>s.tool==='pi')?.filesSkipped).toBe(1);
+		appendFileSync(file,marker(3));
+		await monitor.refresh();
+		expect(markers()).toEqual([time+2,time+3]);
+		expect(monitor.snapshot()).toMatchObject({known:1,total:4});
+		expect(JSON.stringify(monitor.events())).not.toContain('PRIVATE_SUMMARY');
+	} finally { await monitor.stop(); rmSync(home,{recursive:true}); }
+});
+
 test('Codex quotas survive restart and one-time checkpoint replay without changing usage', async () => {
 	const root = mkdtempSync(resolve('.tmp/service-')), path = `${root}/db/history.db`;
 	const entries = ['one','two'].map(instance=>({tool:'codex',instance,root:resolve(root,instance)}));
@@ -95,7 +124,7 @@ test('Codex quotas survive restart and one-time checkpoint replay without changi
 		expect(monitor.events().map(e=>e.kind)).toEqual(['session','session']);
 		await monitor.stop();
 		const db = new Database(path);
-		try { db.exec("DROP TABLE quota_snapshots; UPDATE checkpoints SET stamp=replace(stamp,'v10q/','v10/')"); }
+		try { db.exec("DROP TABLE quota_snapshots; UPDATE checkpoints SET stamp=replace(stamp,'q/','/')"); }
 		finally { db.close(); }
 		monitor = startMonitor(path,catalog);
 		await monitor.refresh();

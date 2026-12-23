@@ -164,15 +164,15 @@ async function ingest(history: History, source: Report, item: Candidate, force: 
 	const incremental = reader.incremental && /\.jsonl$/i.test(relative);
 	// Revisit old checkpoints once when the decoding rules change.
 	// Reuse the existing walk. Keep the new stamp once upgraded, even if the log grows or ages out.
-	const quotaReplay = tool === 'codex' && incremental && (previous?.stamp.startsWith('v10q/') ||
+	const quotaReplay = tool === 'codex' && incremental && (previous?.stamp.startsWith('v11q/') ||
 		(info.size <= 16*1024*1024 && info.mtimeMs >= Date.now()-7*86400000));
-	const version = tool === 'claude' ? 'v10/' : tool === 'opencode' ? 'v3/' :
-		quotaReplay ? 'v10q/' : tool === 'codex' ? 'v10/' : tool === 'pi' ? 'v5/' :
-		// v7 also checkpointed lower generations that had never been decoded.
-		tool === 'dsh' ? 'v8/' :
+	// Backfill explicit compaction markers in transcripts, leaving the OMP usage index alone.
+	const version = tool === 'claude' ? 'v11/' : tool === 'opencode' ? 'v4/' :
+		quotaReplay ? 'v11q/' : tool === 'codex' ? 'v11/' : tool === 'pi' ? 'v6/' :
+		tool === 'dsh' ? 'v9/' :
 		tool === 'antigravity' && /\.db$/i.test(file) ? 'v6/' :
 		tool === 'gemini' && relative.endsWith('.jsonl') ? 'v4/' :
-		tool === 'omp' ? ompVersion :
+		tool === 'omp' ? (basename(file).toLowerCase() === 'stats.db' ? ompVersion : 'v8/') :
 		tool === 'gemini' ? 'v3/' :
 		incremental ? 'v2/' : '';
 	let stamp = version + fileStamp(info);
