@@ -234,7 +234,7 @@ function createTodayReader(snapshot, notify, budget) {
 }
 
 function createSurfaces({register,snapshot,charges,open,settings,save,testDisplay,accent}) {
-	const {BrowserWindow,ipcMain,screen} = require('electron');
+	const {BrowserWindow,ipcMain,screen,powerMonitor} = require('electron');
 	const file = path.join(__dirname,'../web/monitor-hud.html');
 	const url = pathToFileURL(file).href;
 	let hud, quick, pin, drag, lens, drawerTimer, hoveredWindow;
@@ -274,7 +274,7 @@ function createSurfaces({register,snapshot,charges,open,settings,save,testDispla
 		if (!pin?.isVisible() || drag || hud.isVisible()) return;
 		hud.setBounds(bounds());
 		hud.webContents.send('surface:layout',surfaceLayout(hud));
-		hud.showInactive();
+		present(hud);
 		lens?.sync();
 	}
 	// Only the bar is persisted. Hover never changes the saved display, position or mode.
@@ -335,10 +335,27 @@ function createSurfaces({register,snapshot,charges,open,settings,save,testDispla
 		if (updateHud && hud) sendAccent(hud);
 		if (updateHud && pin) sendAccent(pin);
 	}
+	// Only the bar (or the free HUD) is persistent. A closed drawer and tray preview stay hidden.
+	function present(win) {
+		// On Windows the default floating level can remain below the taskbar even after a re-show.
+		if (win === pin || !win.isAlwaysOnTop()) win.setAlwaysOnTop(true,'pop-up-menu');
+		if (win.isMinimized()) win.restore();
+		if (!win.isVisible()) win.showInactive();
+		if (win === pin) win.moveTop();
+	}
+	function recoverVisibility(win) {
+		// Let mode switches, explicit hides and shutdown finish before checking ownership.
+		setImmediate(() => {
+			if (win.isDestroyed() || !position || !settings.hud) return;
+			if (win !== (mode === taskbarMode ? pin : hud) && !(win === hud && win.isVisible())) return;
+			present(win);
+			if (win === hud) lens?.sync();
+		});
+	}
 	function make(rect) {
 		const win = new BrowserWindow({...rect,frame:false,transparent:true,alwaysOnTop:true,skipTaskbar:true,
 			useContentSize:true,backgroundColor:'#00000000',
-			resizable:false,maximizable:false,fullscreenable:false,show:false,hasShadow:false,
+			resizable:false,minimizable:false,maximizable:false,fullscreenable:false,show:false,hasShadow:false,
 			webPreferences:{sandbox:true,contextIsolation:true,nodeIntegration:false,preload:path.join(__dirname,'monitor-hud-preload.cjs')}});
 		win.webContents.setWindowOpenHandler(() => ({action:'deny'}));
 		win.webContents.on('will-navigate', e => e.preventDefault());
@@ -349,6 +366,25 @@ function createSurfaces({register,snapshot,charges,open,settings,save,testDispla
 			win.webContents.send('surface:visibility', visible);
 		};
 		for (const event of ['show', 'hide', 'minimize', 'restore']) win.on(event, sendVisibility);
+		for (const event of ['hide','minimize']) win.on(event, () => recoverVisibility(win));
+		win.on('always-on-top-changed', (_,top) => { if (top === false) recoverVisibility(win); });
+		let lastRecovery = -Infinity;
+		win.webContents.on('render-process-gone', () => {
+			if (win === hud || win === pin) {
+				drag = null;
+				clearTimeout(drawerTimer);
+				hoveredWindow = null;
+				if (win === hud && dropdown) {
+					dropdown = false;
+					if (position) hud.setBounds(bounds());
+				}
+			}
+			// Avoid a restart loop if the page itself repeatedly crashes.
+			const now = performance.now();
+			if (now - lastRecovery < 30000) return;
+			lastRecovery = now;
+			win.reload();
+		});
 		win.webContents.on('did-finish-load', () => {
 			sendAccent(win);
 			sendVisibility();
@@ -371,17 +407,14 @@ function createSurfaces({register,snapshot,charges,open,settings,save,testDispla
 		if (mode === taskbarMode) {
 			hideDrawer();
 			const {bar} = taskbar();
-			if (!pin) {
-				pin = make(bar);
-				pin.setAlwaysOnTop(true,'pop-up-menu');
-			}
+			if (!pin) pin = make(bar);
 			pin.setBounds(bar);
-			if (!pin.isVisible()) pin.showInactive();
+			present(pin);
 			pin.webContents.send('surface:layout',surfaceLayout(pin));
 		} else {
 			pin?.hide();
 			hud.setBounds(bounds());
-			if (!hud.isVisible()) hud.showInactive();
+			present(hud);
 		}
 		lens?.sync(reset);
 		hud.webContents.send('surface:layout',surfaceLayout(hud));
@@ -390,8 +423,15 @@ function createSurfaces({register,snapshot,charges,open,settings,save,testDispla
 		setDropdown(false);
 		settings.hud = !settings.hud;
 		drag = null;
-		if (settings.hud) refreshHud();
-		else { hideDrawer(); pin?.hide(); hud?.hide(); }
+		if (settings.hud) {
+			if (hud?.webContents.isCrashed()) hud.reload();
+			refreshHud();
+		} else {
+			hideDrawer();
+			pin?.destroy();
+			pin = undefined;
+			hud?.hide();
+		}
 		save();
 		return settings.hud;
 	}
@@ -536,9 +576,13 @@ function createSurfaces({register,snapshot,charges,open,settings,save,testDispla
 	}
 	const changes = ['display-added','display-removed','display-metrics-changed'];
 	for (const name of changes) screen.on(name,reposition);
+	powerMonitor.on('resume',reposition);
+	powerMonitor.on('unlock-screen',reposition);
 	refreshHud();
 	return {toggleHud,toggleQuick,trayClick,refreshAccent,configureBudget,layout,configureLayout,readToday:today.read,changed:today.changed,destroy() {
 		for (const name of changes) screen.off(name,reposition);
+		powerMonitor.off('resume',reposition);
+		powerMonitor.off('unlock-screen',reposition);
 		ipcMain.off('surface:command',command);
 		lens?.release();
 		if (lens) require('@hicccc77/electron-liquid-glass').shutdown();

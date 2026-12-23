@@ -327,7 +327,8 @@ async function inspect(win) {
 	}
 	const trigger = () => BrowserWindow.getAllWindows().find(w=>w!==hud && w!==win && w.isVisible());
 	await until(()=>trigger() && !hud.isVisible(),'taskbar trigger visible alone');
-	const pin = trigger(), pinUI = script=>pin.webContents.executeJavaScript(script);
+	let pin = trigger();
+	const pinUI = script=>pin.webContents.executeJavaScript(script);
 	const display = desktopScreen.getDisplayMatching(freeBounds);
 	const bottom = work.y+work.height;
 	const reserved = display.bounds.y+display.bounds.height-bottom;
@@ -347,7 +348,7 @@ async function inspect(win) {
 	movePin();
 	await until(()=>hud.isVisible(),'hover opens taskbar drawer');
 	await waitHudClass('expanded');
-	assert.ok(!hud.isFocused() && hud.getBounds().y+hud.getBounds().height<=startPin.y+1);
+	assert.ok(hud.isAlwaysOnTop() && !hud.isFocused() && hud.getBounds().y+hud.getBounds().height<=startPin.y+1);
 	assert.deepEqual(pin.getBounds(),startPin);
 	leavePin(); await delay(80); hoverAt(80,200); await delay(400);
 	assert.ok(hud.isVisible(),'crossing between windows keeps the drawer open');
@@ -378,13 +379,29 @@ async function inspect(win) {
 	const savedPin = JSON.parse(fs.readFileSync(path.join(root,'omp-see-monitor','history','desktop.json'),'utf8'));
 	assert.equal(savedPin.hudMode,5);
 	assert.ok(Math.abs(work.x+savedPin.taskbarPositions[display.id]*(work.width-dragged.width)-dragged.x)<2);
+	pin.setAlwaysOnTop(false);
+	await until(()=>pin.isAlwaysOnTop(),'taskbar recovers lost topmost state');
+	pin.hide();
+	await until(()=>pin.isVisible() && !pin.isFocused(),'unexpected hide restores the trigger without focus');
+	const gone = once(pin.webContents,'render-process-gone');
+	pin.webContents.forcefullyCrashRenderer();
+	await gone;
+	await until(async()=>!pin.webContents.isCrashed() && !pin.webContents.isLoading() && await pinState()==='运行中 0','taskbar redraws after renderer loss');
 	for (const visible of [false,true]) {
 		await click('#hud-switch');
-		await until(()=>pin.isVisible() === visible && evaluate(`['hud-switch','toggle-hud'].every(id=>{
+		await until(()=>!!trigger() === visible && evaluate(`['hud-switch','toggle-hud'].every(id=>{
 			const control=document.getElementById(id);
 			return !control.disabled && control.getAttribute('aria-checked')==='${visible}';
 		})`),`both HUD switches ready after setting visibility to ${visible}`);
+		if (!visible) {
+			require('electron').powerMonitor.emit('resume');
+			await delay(100);
+			assert.ok(!trigger() && !hud.isVisible(),'resume respects explicit disable');
+		}
 	}
+	pin = trigger();
+	await until(async()=>!pin.webContents.isLoading() && await pinState()==='运行中 0','re-enabled trigger shows live state');
+	assert.ok(pin.isAlwaysOnTop() && !pin.isFocused());
 	assert.deepEqual(pin.getBounds(),dragged);
 	await click('[data-tab="settings"]'); await click('#edit-layout');
 	await until(()=>evaluate(`document.getElementById('layout-dialog').open`),'layout opens');
@@ -403,7 +420,12 @@ async function inspect(win) {
 	await waitHudClass('standard');
 	assert.deepEqual(hud.getBounds(),freeBounds,'free-floating position survives taskbar mode');
 	assert.ok(!pin.isVisible());
-	console.log('Taskbar anchoring, pointer crossing, drag, slider, Escape and original position verified');
+	hud.setAlwaysOnTop(false);
+	await until(()=>hud.isAlwaysOnTop(),'free HUD recovers lost topmost state');
+	hud.hide();
+	await until(()=>hud.isVisible() && !pin.isVisible(),'only the free HUD returns after a native hide');
+	assert.deepEqual(hud.getBounds(),freeBounds);
+	console.log('Taskbar anchoring, pointer crossing, drag, slider, Escape, original position and HUD recovery verified');
 	await click('[data-tab="settings"]');
 	await click('#add-rate');
 	await evaluate(`document.querySelector('#rate-model').value='draft-model'`);
@@ -1074,7 +1096,9 @@ async function inspect(win) {
 		try {
 			await backdrop.loadURL('data:text/html,'+encodeURIComponent('<style>body{background:#111820}</style>'));
 			assert.equal(screen.getDisplayMatching(backdrop.getBounds()).id,display.id);
+			backdrop.setAlwaysOnTop(true,'pop-up-menu');
 			backdrop.showInactive();
+			assert.ok(backdrop.isAlwaysOnTop(),'synthetic background is in the same window layer as the HUD');
 			hud.moveTop();
 			for (const state of ['dark','bright']) {
 				if (state==='bright') await backdrop.webContents.executeJavaScript(`document.body.style.background='#f5f9ff'`);
@@ -1120,7 +1144,8 @@ async function inspect(win) {
 		assert.equal(await surface(`document.getElementById('mode').title`),`切换浮窗模式，当前为${['紧凑','简洁','详细','极简','悬停展开','任务栏抽屉'][index]}`);
 	}
 	await surface(`document.getElementById('mode').click();document.getElementById('mode-5').click()`);
-	await until(()=>pin.isVisible() && !hud.isVisible(),'taskbar with pending sessions');
+	await until(()=>trigger() && !hud.isVisible(),'taskbar with pending sessions');
+	pin = trigger();
 	await until(async()=>await pinState()==='待处理 5','pending sessions take priority over running sessions');
 	fs.writeFileSync(path.resolve(__dirname,'../.tmp/monitor-taskbar-pending.png'),(await pin.webContents.capturePage()).toPNG());
 	movePin(); await until(()=>hud.isVisible(),'reopening the taskbar by hovering');
@@ -1369,7 +1394,9 @@ async function inspect(win) {
 	if (!await failedToday()) console.error('Failed shortcut state',await evaluate(`[${selectedPeriod},document.body.dataset.page,document.visibilityState,document.querySelector('#content').getAttribute('aria-busy'),document.querySelector('#selection').textContent]`));
 	assert.ok(await failedToday(),'HUD opens today’s failed sessions');
 	await surface(`document.getElementById('mode').click();document.getElementById('mode-5').click()`);
-	await until(async()=>pin.isVisible() && await pinState()==='异常 1','unresolved failure on taskbar');
+	await until(()=>trigger() && !hud.isVisible(),'taskbar with unresolved failure');
+	pin = trigger();
+	await until(async()=>!pin.webContents.isLoading() && await pinState()==='异常 1','unresolved failure on taskbar');
 	fs.appendFileSync(failureFile,terminal(null));
 	for (let i=0;i<100 && await evaluate(`!!document.querySelector('[data-session]')`);i++) await delay(50);
 	assert.equal(await evaluate(`document.querySelectorAll('[data-session]').length`),0);
